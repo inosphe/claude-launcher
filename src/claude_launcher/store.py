@@ -1341,6 +1341,14 @@ DAEMON_DEFAULTS = {
     # until it has been measured. Read by every run, so a change applies to
     # the next one.
     "window_setup": False,
+    # A detached window run (``claunch window run --detach``, claunch-0wuyj)
+    # outlives a daemon restart, so the calls it makes to the daemon --
+    # asking for the window, reporting its result, releasing the grant --
+    # are repeated for up to this many seconds when no daemon answers. The
+    # CLI that asks for the detached run waits as long for a daemon to take
+    # the request. A restart measured on 2026-12-17 left no daemon for
+    # about 45 s. Read when a detached run is started.
+    "window_detach_retry": 180,
     # Base URL of a prompter server (daemon/prompter.py) whose prompt
     # snippets the web UI lists beside the footer's prompt presets. None =
     # off. Read LIVE on every request, so the settings page's PUT applies

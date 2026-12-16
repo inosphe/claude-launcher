@@ -360,7 +360,7 @@ OPEN_WINDOWS_PER_SESSION = 20
 OPEN_WAITING = "waiting"
 OPEN_RUNNING = "running"
 OPEN_DONE = "done"
-_TRACK_TEXT = {"cwd": 1024, "fingerprint": 64, "summary": 200, "commit": 64}
+_TRACK_TEXT = {"cwd": 1024, "fingerprint": 64, "summary": 200, "commit": 64, "task": 32}
 _TRACK_ARGV_MAX = 256
 
 
@@ -403,6 +403,10 @@ def open_window_line(record: dict) -> str:
             f"{_short(record.get('commit'))}) -- told once, then dropped from "
             "the list; 'claunch window history' keeps the row"
         )
+    if record.get("task"):
+        # A detached run (claunch-0wuyj): its task process holds the place.
+        return (f"{head} (asked at {_short(record.get('commit'))}, detached run "
+                f"{record['task']}) -- to follow it: `claunch window wait {record['task']}`")
     return (f"{head} (asked at {_short(record.get('commit'))}) -- to wait for "
             f"it again: `claunch window wait {rid}`")
 
@@ -1451,7 +1455,7 @@ class WindowManager:
                 "instance": entry.get("instance") or "",
                 "enqueued_at": entry.get("enqueued_at") or entry.get("requested_at"),
             }
-            for key in ("summary", "cwd", "fingerprint", "commit", "argv"):
+            for key in ("summary", "cwd", "fingerprint", "commit", "argv", "task"):
                 if key in track:
                     rec[key] = track[key]
             rows.append(rec)

@@ -81,6 +81,13 @@ def _kernel32():
     k32.QueryInformationJobObject.restype = wintypes.BOOL
     k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenJobObjectW.restype = wintypes.HANDLE
+    k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE,
+                                   ctypes.POINTER(wintypes.BOOL)]
+    k32.IsProcessInJob.restype = wintypes.BOOL
+    k32.GetCurrentProcess.argtypes = []
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
     return k32
 
 
@@ -127,6 +134,15 @@ def _extended_limit_struct():
 _JobObjectExtendedLimitInformation = 9
 _JobObjectBasicProcessIdList = 3
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_LIMIT_JOB_MEMORY = 0x0200
+_JOB_OBJECT_ALL_ACCESS = 0x1F001F
+
+#: Limit flags read by :func:`own_job_flags` (claunch-0wuyj).
+KILL_ON_JOB_CLOSE = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+BREAKAWAY_OK = 0x0800
+SILENT_BREAKAWAY_OK = 0x1000
+#: ``CreateProcess`` flag: start the child outside the creator's job.
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -155,6 +171,36 @@ def pid_running(pid: int) -> bool:
             k32.CloseHandle(proc)
     except Exception:
         return False
+
+
+def own_job_flags() -> Optional[int]:
+    """The limit flags of the innermost job this process is in, 0 when it
+    is in a job whose limits could not be read, None when it is in none (or
+    not Windows).
+
+    Only the innermost job can be read: Windows gives a process no handle to
+    the jobs it is in, and ``QueryInformationJobObject(NULL, ...)`` answers
+    for the innermost one alone. A job further out stays unseen
+    (claunch-0wuyj MEASURE)."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        k32 = _kernel32()
+        inside = wintypes.BOOL(0)
+        if not k32.IsProcessInJob(k32.GetCurrentProcess(), None, ctypes.byref(inside)):
+            return 0
+        if not inside.value:
+            return None
+        info = _extended_limit_struct()()
+        if not k32.QueryInformationJobObject(None, _JobObjectExtendedLimitInformation,
+                                             ctypes.byref(info), ctypes.sizeof(info), None):
+            return 0
+        return int(info.BasicLimitInformation.LimitFlags)
+    except Exception:
+        return 0
 
 
 class ProcessJob:
@@ -192,6 +238,80 @@ class ProcessJob:
         except Exception as exc:
             _warn_once(f"job object unavailable ({exc}); process trees will not be "
                        "ended as a unit")
+            return None
+
+    @classmethod
+    def create_named(cls, name: str, *, memory_limit: int = 0) -> Optional["ProcessJob"]:
+        """A job called ``name`` *without* kill-on-close, optionally with a
+        job memory limit in bytes; ``None`` when not Windows or the OS
+        refuses. Never raises.
+
+        A detached window task lives in one (claunch-0wuyj): closing this
+        handle ends nothing, and a later process reaches the tree with
+        :meth:`open_named` as long as some process still holds a handle on
+        the job. The task holds its own: a job whose last handle closed
+        cannot be opened by name again, even with members left (MEASURE)."""
+        if sys.platform != "win32":
+            return None
+        import ctypes
+
+        try:
+            k32 = _kernel32()
+            job = k32.CreateJobObjectW(None, name)
+            if not job:
+                return None
+            if memory_limit > 0:
+                info = _extended_limit_struct()()
+                info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_JOB_MEMORY
+                info.JobMemoryLimit = int(memory_limit)
+                if not k32.SetInformationJobObject(
+                    job, _JobObjectExtendedLimitInformation,
+                    ctypes.byref(info), ctypes.sizeof(info),
+                ):
+                    k32.CloseHandle(job)
+                    return None
+            return cls(job, k32)
+        except Exception:
+            return None
+
+    @classmethod
+    def open_named(cls, name: str) -> Optional["ProcessJob"]:
+        """The job called ``name``, or ``None`` when none is reachable."""
+        if sys.platform != "win32" or not name:
+            return None
+        try:
+            k32 = _kernel32()
+            job = k32.OpenJobObjectW(_JOB_OBJECT_ALL_ACCESS, False, name)
+            return cls(job, k32) if job else None
+        except Exception:
+            return None
+
+    def assign_self(self) -> bool:
+        """Put this process in the job (its later children follow)."""
+        if self._handle is None:
+            return False
+        try:
+            return bool(self._k32.AssignProcessToJobObject(
+                self._handle, self._k32.GetCurrentProcess()))
+        except Exception:
+            return False
+
+    def limits(self) -> Optional[dict]:
+        """``{"flags", "job_memory"}`` of the job, or None."""
+        if self._handle is None:
+            return None
+        import ctypes
+
+        try:
+            info = _extended_limit_struct()()
+            if not self._k32.QueryInformationJobObject(
+                self._handle, _JobObjectExtendedLimitInformation,
+                ctypes.byref(info), ctypes.sizeof(info), None,
+            ):
+                return None
+            return {"flags": int(info.BasicLimitInformation.LimitFlags),
+                    "job_memory": int(info.JobMemoryLimit)}
+        except Exception:
             return None
 
     def assign(self, pid: int) -> bool:

@@ -157,9 +157,12 @@ class Action:
 
 
 def trees(roots: Dict[str, int], snap: proc_memory.Snapshot,
-          members: Optional[Callable[[int], Optional[Set[int]]]] = None) -> List[Tree]:
+          members: Optional[Callable[[int], Optional[Set[int]]]] = None,
+          extra: Optional[Callable[[str], Iterable[int]]] = None) -> List[Tree]:
     """Each session's tree: ``roots[name]`` and its descendants in ``snap``,
-    plus the processes ``members(root)`` names (and theirs)."""
+    plus the processes ``members(root)`` names (and theirs), plus the
+    processes ``extra(name)`` names (and theirs): the session's detached
+    window runs, which live outside its harness's tree (claunch-0wuyj)."""
     kids: Dict[int, List[int]] = {}
     for proc in snap.values():
         kids.setdefault(proc.ppid, []).append(proc.pid)
@@ -171,6 +174,11 @@ def trees(roots: Dict[str, int], snap: proc_memory.Snapshot,
         if members is not None:
             try:
                 start.extend(sorted(members(root) or ()))
+            except Exception:  # noqa: BLE001
+                pass
+        if extra is not None:
+            try:
+                start.extend(sorted(extra(name) or ()))
             except Exception:  # noqa: BLE001
                 pass
         tree = Tree(name, root)
@@ -337,7 +345,8 @@ class SessionMemoryWatch:
         from . import memory_limit
 
         snap = proc_memory.snapshot()
-        found = trees(roots, snap, memory_limit.backend().members)
+        self._snap = snap
+        found = trees(roots, snap, memory_limit.backend().members, self._detached_pids)
         now = time.monotonic()
         with self._lock:
             self.passes += 1
@@ -368,8 +377,16 @@ class SessionMemoryWatch:
             cmd = proc_memory.command(action.pid)
             with self._lock:
                 self._resting[action.session] = now + COOLDOWN
-            threading.Thread(target=self._kill, args=(action.pid,), daemon=True,
-                             name=f"session-memory-kill-{action.pid}").start()
+            task = self._detached_task_of(action.session, action.pid)
+            if task is not None:
+                # The process is in a detached window run (claunch-0wuyj):
+                # the run ends as a whole, the way a session kill ends it.
+                threading.Thread(target=self._end_detached,
+                                 args=(action.session, task, action.reason), daemon=True,
+                                 name=f"session-memory-kill-{task}").start()
+            else:
+                threading.Thread(target=self._kill, args=(action.pid,), daemon=True,
+                                 name=f"session-memory-kill-{action.pid}").start()
         event = {
             "at": time.time(), "session": action.session, "pid": action.pid,
             "cmd": cmd[:300], "rss": action.rss, "tree": action.tree_total,
@@ -386,6 +403,43 @@ class SessionMemoryWatch:
             self.recent.appendleft(event)
         self._record(event)
         self._tell(action.session, message(action, cmd, cfg, used))
+
+    @staticmethod
+    def _detached_pids(session: str) -> List[int]:
+        from . import window_tasks
+
+        tasks = window_tasks.current()
+        return tasks.pids(session) if tasks is not None else []
+
+    def _detached_task_of(self, session: str, pid: int) -> Optional[str]:
+        from . import window_tasks
+
+        tasks = window_tasks.current()
+        snap = getattr(self, "_snap", None)
+        if tasks is None or snap is None:
+            return None
+
+        def parent(p: int) -> Optional[int]:
+            proc = snap.get(p)
+            return proc.ppid if proc is not None else None
+
+        try:
+            return tasks.task_of_pid(session, pid, parent)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _end_detached(session: str, task_id: str, reason: str) -> None:
+        from . import window_tasks
+
+        tasks = window_tasks.current()
+        if tasks is None:
+            return
+        try:
+            tasks.end(session, task_id, by="session memory watch",
+                      reason=f"ended by the session memory watch ({reason})")
+        except Exception:  # noqa: BLE001
+            log.exception("session memory watch: could not end detached run %s", task_id)
 
     @staticmethod
     def _end_tree(pid: int) -> None:

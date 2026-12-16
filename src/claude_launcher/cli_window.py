@@ -17,7 +17,10 @@ its retry wrong, so the two do not share a code -- the same discipline
 own refusals keep out of the codes a command uses: ``75`` deferred, ``86``
 the command left processes behind, ``87`` (:data:`REATTACH_AMBIGUOUS_EXIT`)
 two or more waiting requests of this session could be taken back and none
-was chosen (claunch-yoqw5), ``127`` command not found.
+was chosen (claunch-yoqw5), ``127`` command not found. A detached run
+(``run --detach``, claunch-0wuyj) adds ``69``
+(:data:`window_task.DETACH_UNAVAILABLE_EXIT`): no daemon took the run, and
+``70`` (:data:`window_task.TASK_LOST_EXIT`): ``wait`` found it dead.
 
 ``prioritize``, ``force``, ``acquire --force`` and ``limits --set/--clear``
 (claunch-k7x63) are the operator's queue overrides (claunch-8kald). They are refused inside a managed session
@@ -589,6 +592,8 @@ def _cmd_run(args) -> int:
         print("window run wants a command: claunch window run [options] -- <command>",
               file=sys.stderr)
         return 2
+    if getattr(args, "detach", False):
+        return _run_detached(args, command)
     # The tree's environment, before the window is asked for (claunch-fdb2r):
     # on with daemon.window_setup, a slot is never held while uv sync / npm ci
     # runs. A deferred runner comes here again, finds the stamp fresh and only
@@ -655,6 +660,11 @@ def _cmd_run(args) -> int:
     except test_window.WindowUnavailable as exc:
         print(f"window run: {exc}", file=sys.stderr)
         return 1
+    if grant.source == "daemon":
+        # Run for a detached run (claunch-0wuyj): its record learns the grant.
+        from . import window_task
+
+        window_task.note_grant(grant.grant_id, test_window.head_commit(Path.cwd()))
     if getattr(grant, "adopted", False) and not test_window.is_runner():
         _measured_lines("window run", grant, Path.cwd())
     if defer_aware and grant.source == "daemon" \
@@ -687,6 +697,167 @@ def _cmd_run(args) -> int:
     finally:
         grant.release()
     return test_window.runner_exit(code)
+
+
+def _detach_retry() -> float:
+    """How long ``run --detach`` waits for a daemon to take the run:
+    ``CLAUNCH_WINDOW_DAEMON_RETRY``, else ``daemon.window_detach_retry``."""
+    from . import window_task
+
+    try:
+        from . import store
+
+        configured = float(store.daemon_config().get(
+            "window_detach_retry", window_task.DEFAULT_RETRY))
+    except Exception:  # noqa: BLE001
+        configured = window_task.DEFAULT_RETRY
+    return window_task.retry_budget(configured)
+
+
+def _run_detached(args, command: list) -> int:
+    """``window run --detach`` (claunch-0wuyj): hand the run to the daemon,
+    which starts a task process outside the session's job, and print its id.
+
+    The run waits for the window, runs and keeps its result in the
+    session's ``window-tasks`` directory; ``claunch window wait <id>``
+    follows it or reads its result, after a daemon restart or a harness
+    exit too. The same session, cwd and command while one is live answer
+    that run instead of starting another."""
+    import time
+
+    from . import test_window, window_task
+
+    session = os.environ.get("CLAUNCH_SESSION", "").strip()
+    if not session:
+        print("window run --detach: a detached run belongs to a session; "
+              "$CLAUNCH_SESSION is not set", file=sys.stderr)
+        return 2
+    cwd = Path.cwd()
+    body = {
+        "session": session,
+        "cwd": str(cwd),
+        "argv": list(command),
+        # Handed to the task process; the daemon writes none of it to disk.
+        "env": dict(os.environ),
+        "fingerprint": test_window.command_fingerprint(command),
+        "commit": test_window.head_commit(cwd),
+        "options": {
+            "cls": args.cls, "wait": args.wait, "label": args.label,
+            "workers": args.workers, "no_lend": bool(getattr(args, "no_lend", False)),
+            "no_setup": bool(getattr(args, "no_setup", False)),
+        },
+    }
+    budget = _detach_retry()
+    deadline = time.monotonic() + budget
+    told = False
+    answer = None
+    while True:
+        client = daemon_client.connect()
+        if client is not None:
+            try:
+                answer = client.post("/api/window/detached", body, timeout=30.0)
+                break
+            except daemon_client.DaemonClientError as exc:
+                why = str(exc)
+        else:
+            why = "no daemon answers"
+        if time.monotonic() >= deadline:
+            print(f"window run --detach: DETACH UNAVAILABLE: {why} (waited "
+                  f"{budget:.0f}s); nothing was started", file=sys.stderr)
+            return window_task.DETACH_UNAVAILABLE_EXIT
+        if not told:
+            told = True
+            print(f"window run --detach: {why}; trying for up to {budget:.0f}s",
+                  file=sys.stderr, flush=True)
+        time.sleep(min(3.0, max(0.05, deadline - time.monotonic())))
+    if answer.get("ambiguous"):
+        print("window run --detach: REATTACH AMBIGUOUS: two or more live detached "
+              "runs of this session match this command and cwd", file=sys.stderr)
+        for cand in answer["ambiguous"]:
+            print(f"  {cand.get('id')}  {cand.get('state')}  since "
+                  f"{cand.get('created_at') or '?'}  at {str(cand.get('commit') or '?')[:12]}",
+                  file=sys.stderr)
+        print("window run --detach: follow one with `claunch window wait <id>`",
+              file=sys.stderr, flush=True)
+        return REATTACH_AMBIGUOUS_EXIT
+    if answer.get("error") or not answer.get("id"):
+        print(f"window run --detach: {answer.get('error') or 'no id in the answer'}",
+              file=sys.stderr)
+        return 1
+    task_id = answer["id"]
+    if answer.get("reattached"):
+        print(f"window run --detach: this command already runs as {task_id} "
+              f"({answer.get('state')}); nothing new was started", file=sys.stderr)
+    withheld = answer.get("env_withheld") or []
+    if withheld:
+        print(f"window run --detach: {len(withheld)} secret-looking variable(s) handed "
+              "to the run and kept out of its files", file=sys.stderr)
+    print(task_id, flush=True)
+    print(f"window run --detach: follow it or read its result with "
+          f"`claunch window wait {task_id}`", file=sys.stderr, flush=True)
+    return 0
+
+
+def _wait_detached(args) -> int:
+    """``window wait <wd-id>``: follow a detached run's output to its end,
+    or print a finished one's (claunch-0wuyj). Exits with the command's
+    code; 70 for a dead run; 1 when ``--wait`` ran out first."""
+    import time
+
+    from . import window_task
+
+    session = os.environ.get("CLAUNCH_SESSION", "").strip()
+    task_id = str(args.request_id)
+    if not window_task.valid_id(task_id):
+        print(f"window wait: {task_id!r} is not a detached run id (wd- and 12 hex "
+              "digits); nothing was read", file=sys.stderr)
+        return 2
+    directory = window_task.tasks_dir(session)
+    st = window_task.status(directory, task_id)
+    if st["state"] is None:
+        print(f"window wait: {st['why']} in session {session}", file=sys.stderr)
+        return 1
+    out = window_task.files(directory, task_id)["out"]
+    offset = 0
+    deadline = time.monotonic() + max(0.0, float(args.wait))
+    sink = getattr(sys.stdout, "buffer", None)
+
+    def drain() -> None:
+        nonlocal offset
+        data, offset, skipped = window_task.read_output(out, offset)
+        if skipped:
+            sys.stderr.write(f"window wait: [{skipped} bytes of output were cut]\n")
+        if data:
+            if sink is not None:
+                sink.write(data)
+                sink.flush()
+            else:
+                sys.stdout.write(_stdout_writable(data.decode("utf-8", "replace")))
+                sys.stdout.flush()
+
+    if st["state"] in window_task.LIVE_STATES:
+        print(f"window wait: {task_id} is {st['state']}; following its output",
+              file=sys.stderr, flush=True)
+    while st["state"] in window_task.LIVE_STATES:
+        drain()
+        if time.monotonic() >= deadline:
+            print(f"window wait: {task_id} still {st['state']} after {args.wait:.0f}s; "
+                  "it goes on", file=sys.stderr)
+            return 1
+        time.sleep(0.5)
+        st = window_task.status(directory, task_id)
+    drain()
+    rec = st["record"] or {}
+    if st["state"] == window_task.LOST or rec.get("outcome") in ("killed", "not_durable"):
+        why = st.get("why") or rec.get("reason") or rec.get("outcome")
+        print(f"window wait: DETACHED RUN LOST: {task_id}: {why}", file=sys.stderr)
+        return window_task.TASK_LOST_EXIT
+    commit = rec.get("commit")
+    print(f"window wait: {task_id} ended ({rec.get('outcome') or 'done'}, exit "
+          f"{rec.get('exit_code')}); it measured {str(commit or '?')[:12]}",
+          file=sys.stderr, flush=True)
+    code = rec.get("exit_code")
+    return int(code) if isinstance(code, int) else 1
 
 
 def _print_candidates(who: str, exc) -> None:
@@ -727,6 +898,8 @@ def _cmd_wait(args) -> int:
         print("window wait: names a request of this session; $CLAUNCH_SESSION is not set",
               file=sys.stderr)
         return 2
+    if str(args.request_id).startswith("wd-"):
+        return _wait_detached(args)
     try:
         grant = test_window.acquire("targeted", wait=args.wait, adopt=args.request_id)
     except test_window.WaitedRequestEnded as exc:
@@ -1271,6 +1444,10 @@ def register(sub) -> None:
     p.add_argument("--no-lend", action="store_true",
                    help="wait for this machine's window: the request is never lent to "
                    "the worker pool or a peer (claunch-yoqw5)")
+    p.add_argument("--detach", action="store_true",
+                   help="hand the run to the daemon and print its id at once: it waits, "
+                   "runs and keeps its result past a daemon restart or this session's "
+                   "harness exiting; `claunch window wait <id>` follows it (claunch-0wuyj)")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="-- then the command and its arguments")
     p.set_defaults(func=_cmd_run)
@@ -1281,7 +1458,8 @@ def register(sub) -> None:
         "its command in its cwd, or show the result of one that ended (claunch-yoqw5)",
     )
     p.add_argument("request_id", help="the request (the open window lines of a "
-                   "reminder, or the candidates `window run` printed)")
+                   "reminder, or the candidates `window run` printed), or a detached "
+                   "run's wd- id")
     p.add_argument("--wait", type=float, default=5400.0, metavar="SECONDS",
                    help="how long to queue for the grant (default 5400)")
     p.set_defaults(func=_cmd_wait)

@@ -1687,6 +1687,13 @@ def build_app(
     # reason: a holder that dies must release without a human noticing.
     window = window if window is not None else window_mod.WindowManager(manager)
     app["window"] = window
+    # Detached window runs (claunch-0wuyj): started here, kept in files of
+    # the sessions' directories, ended with a session kill.
+    from . import window_tasks as window_tasks_mod
+
+    detached = window_tasks_mod.DetachedTasks(instance=paths.instance())
+    window_tasks_mod.install(detached)
+    app["window_tasks"] = detached
     # Flush the window's off-loop state writer before the process ends. The
     # writer itself is started by the daemon bootstrap (``__main__``), so a
     # test that builds the app directly keeps the inline write and no thread
@@ -1732,6 +1739,7 @@ def build_app(
     r.add_post("/api/window/verdict", h_window_verdict)
     r.add_get("/api/window/verdict", h_window_verdict_get)
     r.add_post("/api/window/handoff", h_window_handoff)
+    r.add_post("/api/window/detached", h_window_detached)
     r.add_get("/api/window/history", h_window_history)
     # Remote borrowing (daemon/window_borrow.py, claunch-ohsyx): a waiter's
     # client awaits a borrowed run here; this daemon's operator lists the
@@ -4323,6 +4331,44 @@ async def h_window_verdict_get(request: web.Request) -> web.Response:
     if not grant_id:
         return json_error(400, "verdict wants a grant_id")
     return json_response({"verdict": request.app["window"].verdict_of(grant_id)})
+
+
+async def h_window_detached(request: web.Request) -> web.Response:
+    """Start a detached window run (``claunch window run --detach``,
+    claunch-0wuyj) or answer the live one it matches.
+
+    ``{session, cwd, argv, env, options, fingerprint, commit}``. The task
+    process is started on this machine, so a remote caller is refused (403).
+    ``env`` is handed to the process and not written to any file.
+    """
+    if request.remote not in ("127.0.0.1", "::1"):
+        return json_error(403, "a detached run starts a process on this machine")
+    body = await _json_body(request)
+    session = str(body.get("session") or "")
+    argv = body.get("argv")
+    env = body.get("env")
+    if not session or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+        return json_error(400, "a detached run wants a session and argv (strings)")
+    if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                            for k, v in env.items()):
+        return json_error(400, "env must map names to strings")
+    manager = request.app["manager"]
+    try:
+        rec = manager.get(session)
+    except KeyError:
+        return json_error(404, f"no session {session}")
+    if getattr(rec, "exited", False):
+        return json_error(409, f"session {session} has ended")
+    options = body.get("options") if isinstance(body.get("options"), dict) else {}
+    answer = await asyncio.to_thread(
+        request.app["window_tasks"].create,
+        session=session, cwd=str(body.get("cwd") or ""), argv=list(argv), env=env,
+        options=options, fingerprint=str(body.get("fingerprint") or ""),
+        commit=body.get("commit") or None,
+    )
+    if answer.get("error"):
+        return json_response(answer, status=409)
+    return json_response(answer)
 
 
 async def h_window_handoff(request: web.Request) -> web.Response:
