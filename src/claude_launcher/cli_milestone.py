@@ -1405,7 +1405,10 @@ def register(sub) -> None:
              "9 export refused by the permissions table (an agent; no request is sent), "
              "10 decision answer or new refused with 409 (gds6's current state is printed; "
              "nothing is written), 11 design held by a prerequisite mismatch (nothing sent), "
-             "12 gds6 answered 5xx (resources --ensure), 64 usage; "
+             "12 gds6 answered 5xx (resources --ensure), 64 usage "
+             "(resources --ensure: a measurement that ended with a last_error whose time, or "
+             "the run's started_at, cannot be read as a timestamp is exit 0, result unconfirmed "
+             "-- like --wait 0 -- with the error printed); "
              "decision answer --decision <id> --option <number> --revision <n> --ref <where>: "
              "answers a gds6 card; decision new --question <q> --option label=proposal (2 to 4) "
              "--rule <lineage id> --ref <where>: opens a card the scheduler raised")

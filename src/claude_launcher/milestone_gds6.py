@@ -738,18 +738,39 @@ ENSURE_TRIGGER = "scheduler"
 ENSURE_UNCONFIRMED = "실측 시작됨 — 결과 미확인"
 
 
+def _ts(value) -> Optional[datetime.datetime]:
+    """An ISO 8601 instant as an aware UTC datetime, or None when missing or
+    unparseable (claunch-v8hpq). Z and +00:00, and any number of fractional
+    digits, are the same instant; a value without a zone is read as UTC."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.astimezone(datetime.timezone.utc)
+
+
 def _unsecured_count(conn: dict, *, opener, timeout: float):
-    """``counts.unsecured`` of ``GET /api/resource-needs/unsecured``, or None
-    when this gds6 has no such list (404, an older gds6) or did not say."""
+    """``(count, note)`` from ``GET /api/resource-needs/unsecured``: the
+    count is ``counts.unsecured`` or None; ``note`` is None, or ``"HTTP <n>"``
+    when gds6 refused the read with a 4xx (other than 404): the count is
+    then unknown, and the measurement goes on (claunch-v8hpq). A 5xx or an
+    unreachable server raises as before. 404 (an older gds6) is (None, None)."""
     try:
         r = _call(conn, "GET", "/api/resource-needs/unsecured", opener=opener, timeout=timeout)
     except Refused as exc:
-        if exc.status == 404:
-            return None
+        if 400 <= exc.status < 500:
+            return None, (None if exc.status == 404 else f"HTTP {exc.status}")
         raise
     counts = r.get("counts") if isinstance(r.get("counts"), dict) else {}
     n = counts.get("unsecured")
-    return n if isinstance(n, int) else None
+    return (n if isinstance(n, int) else None), None
 
 
 def resources_ensure(conn: dict, out: Out, err: Out, *, as_json: bool = False,
@@ -771,13 +792,22 @@ def resources_ensure(conn: dict, out: Out, err: Out, *, as_json: bool = False,
 
     Exit 0 fresh or measured, 1 refused (4xx), skipped, or the measurement
     failed, 2 unreachable, 5 still measuring when the wait ran out,
-    :data:`EXIT_SERVER_ERROR` gds6 answered 5xx."""
+    :data:`EXIT_SERVER_ERROR` gds6 answered 5xx.
+
+    A ``last_error`` counts as this measurement's failure only when its
+    ``at`` and the run's ``started_at`` both read as instants and
+    ``at >= started_at``; an older one is ignored. When either cannot be
+    read the failure is neither counted nor cleared: result is
+    ``unconfirmed`` (exit 0, like a run without waiting), the error is
+    reported as it is, and no after count is read (claunch-v8hpq). A 4xx
+    reading of the unsecured count leaves that count unknown (``before_note``
+    / ``after_note`` ``"HTTP <n>"``) and does not stop the measurement."""
     rec: dict = {"op": "ensure", "trigger": ENSURE_TRIGGER, "state": None, "fresh": False,
                  "waited": wait_timeout > 0, "result": None, "started_at": None,
                  "measure": None, "triggers": None, "finished_at": None,
                  "measured_ref": None, "measured_sha": None, "catalog_id": None,
                  "unsecured": {"before": None, "after": None}, "last_error": None,
-                 "reason": None}
+                 "last_error_attribution": None, "reason": None}
 
     def emit(code: int, lines) -> int:
         if as_json:
@@ -787,7 +817,10 @@ def resources_ensure(conn: dict, out: Out, err: Out, *, as_json: bool = False,
                 out(line)
         return code
     try:
-        rec["unsecured"]["before"] = _unsecured_count(conn, opener=opener, timeout=timeout)
+        before, before_note = _unsecured_count(conn, opener=opener, timeout=timeout)
+        rec["unsecured"]["before"] = before
+        if before_note:
+            rec["unsecured"]["before_note"] = before_note
         r = _call(conn, "POST", "/api/catalog/ensure", {"trigger": ENSURE_TRIGGER},
                   opener=opener, timeout=timeout)
         state = str(r.get("state") or "")
@@ -820,24 +853,45 @@ def resources_ensure(conn: dict, out: Out, err: Out, *, as_json: bool = False,
                                               f"({wait_timeout:g}초 안에 끝나지 않음)"])
             sleep(poll)
         failure = st.get("last_error") if isinstance(st.get("last_error"), dict) else None
-        if failure and str(failure.get("at") or "") >= str(rec["started_at"] or ""):
-            rec["result"], rec["last_error"] = "failed", failure
-            err(f"gds6 실측 실패: {failure.get('message')}")
-            return emit(EXIT["refused"], [head, f"실측 실패: {failure.get('message')}"])
+        if failure:
+            started_ts = _ts(rec["started_at"])
+            at_ts = _ts(failure.get("at"))
+            if started_ts is None or at_ts is None:
+                # This run's start (or the error's time) cannot be compared:
+                # not this run's failure, and not a confirmed measurement
+                # either (claunch-v8hpq, s1433 decision). The error is shown
+                # as it is; the after count is not read.
+                rec.update(result="unconfirmed", last_error=failure,
+                           last_error_attribution="unknown")
+                note = f"이번 측정의 오류인지 알 수 없음: {failure.get('at') or '-'} {failure.get('message') or ''}".rstrip()
+                err(note)
+                return emit(EXIT["ok"], [head, ENSURE_UNCONFIRMED, note])
+            if at_ts >= started_ts:
+                rec["result"], rec["last_error"] = "failed", failure
+                err(f"gds6 실측 실패: {failure.get('message')}")
+                return emit(EXIT["refused"], [head, f"실측 실패: {failure.get('message')}"])
         last = st.get("last") if isinstance(st.get("last"), dict) else {}
         rec.update(finished_at=last.get("finished_at"), measured_ref=last.get("measured_ref"),
                    measured_sha=last.get("measured_sha"), catalog_id=last.get("catalog_id"),
                    result="measured")
-        rec["unsecured"]["after"] = _unsecured_count(conn, opener=opener, timeout=timeout)
+        after, after_note = _unsecured_count(conn, opener=opener, timeout=timeout)
+        rec["unsecured"]["after"] = after
+        if after_note:
+            rec["unsecured"]["after_note"] = after_note
     except Refused as exc:
         if exc.status >= 500:
             err(f"gds6 서버 오류(HTTP {exc.status}): {exc}")
             rec.update(result="server_error", reason=str(exc))
             return emit(EXIT_SERVER_ERROR, [])
         raise
-    before, after = rec["unsecured"]["before"], rec["unsecured"]["after"]
-    change = ("미확보 " + ("?" if before is None else str(before)) + " → "
-              + ("?" if after is None else str(after)))
+    def _count_text(key: str) -> str:
+        value = rec["unsecured"][key]
+        note = rec["unsecured"].get(key + "_note")
+        if note:
+            return f"알 수 없음({note})"
+        return "?" if value is None else str(value)
+
+    change = f"미확보 {_count_text('before')} → {_count_text('after')}"
     return emit(EXIT["ok"], [head, f"실측 끝남 {rec['finished_at'] or '-'} · 기준 "
                                    f"{rec['measured_ref'] or '-'}@{str(rec['measured_sha'] or '-')[:12]}",
                              change])
