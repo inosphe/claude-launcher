@@ -541,6 +541,22 @@ unchanged; these are the parts that differ.
    only to a task you were given before (an earlier visit); a task on its
    first visit stops the batch and comes in the reply. Do not batch a step
    whose task you have not done yet, or a pick that needs the reply first.
+10. **Response schema v3 (when the daemon sets `flow_reply_schema: v3`).**
+   Every flow_* reply carries `schema: "cflow2.mcp.v3"`, `run`, `scope`,
+   `status` and a schema-validated `next`; `tasks[].returns` and
+   `next.returns` are JSON Schema. The default is a summary (current task or
+   choice prompt, open ids, waits/asks, terminal state); `flow_report`,
+   `flow_select` and `flow_call` answer with a receipt (`recorded`, `open`,
+   `next`). Read the run state back with `sections=[...]` (e.g. `tasks`,
+   `choices`, `data`, `result`, `collections`), `results=[keys]` or
+   `full=true`; these always read the current run state, not a stored
+   snapshot. Every reply carries `as_of` (`observed_at`, `state_revision`,
+   `run_seq`) and `changed_since_reference` (`true`/`false`/`unknown`) with
+   its comparison target in `reference` (`reference` when you passed
+   `observed_at`/`state_revision`, `session_last` for this session's last
+   reply, `unavailable` when there is nothing to compare). `unknown` does
+   not mean unchanged: re-read with `sections` before acting on an old view.
+   The v2 rules above (text ids, recall, delta) still hold.
 
 ## Rules
 

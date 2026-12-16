@@ -221,6 +221,17 @@ def read_state(path: Path) -> dict:
     return parsed if parsed is not None else json.loads(text)
 
 
+def revision(path: Path) -> int:
+    """The committed revision of ``path`` (every commit and receipt bumps it).
+    Used by the MCP reply envelope's ``as_of.state_revision``."""
+    with connect(path) as conn:
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT revision FROM snapshot WHERE id=1").fetchone()
+        if row is None:
+            raise CheckpointError("checkpoint has no committed state")
+        return int(row[0])
+
+
 def read_state_text(path: Path) -> str:
     return _state(path)[0]
 

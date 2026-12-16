@@ -107,6 +107,7 @@ from . import expr as expr_mod
 from . import collections as col_mod
 from . import question as q_mod
 from . import resources as res_mod
+from . import reply_schema as reply_schema_mod
 from .inputs import RULES_HEADER
 from claude_launcher import git_identity, posix_shell, request_context
 
@@ -989,6 +990,14 @@ def validate_result(schema: Dict[str, Any], outcome: str, value: Any, *,
         qname = q_mod.return_type(ftype)
         if qname is not None:
             errors.extend(_question_field(name, qname, value[name], qtypes, params))
+            continue
+        if base in reply_schema_mod.RETURN_TYPE_SCHEMA:
+            # one definition for engine validation and the v3 response schema
+            # (claunch-kj99i.1 invariant 4): reply_schema.type_schema(ftype)
+            if not reply_schema_mod.field_accepts(ftype, value[name]):
+                errors.append(
+                    f"field {name!r} must be {base}, got {type(value[name]).__name__}"
+                )
             continue
         check = _TYPES.get(base)
         if check is not None and not check(value[name]):

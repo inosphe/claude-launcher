@@ -5012,6 +5012,92 @@ kill-on-end는 끝난 런의 id와 같은 `after_run` 기록이 있으면 세션
 - `flow_status(results=[키])`는 그 키의 레코드를 전문으로, `flow_status(full=true)`는
   전체 payload를 돌려준다.
 
+### 5.1 MCP 응답 스키마 버전과 v3 계약 (claunch-kj99i.1)
+
+`cflow2/reply_schema.py`가 응답 스키마 버전을 정한다. 버전은 도구 응답의 모양만
+바꾸고 `runtime.status`·웹 UI·CLI·데몬의 payload는 바꾸지 않는다.
+
+| 버전 | 의미 |
+|---|---|
+| `v1` | `runtime.status`의 전체 payload 그대로(봉투·`next`·요약 없음). 대시보드·CLI·데몬 소비자와 workflow 내부 `value`·`result`·`call_result`가 읽는 모양이다. |
+| `v2` (기본값) | 지금까지의 에이전트 응답: 맨 앞 `next`, `mcp.brief` 요약, `text_id`·`recall`, `daemon.flow_reply_reduce`가 켜졌을 때의 delta·fold, `RECEIPT_TOOLS`의 receipt. |
+| `v3` (선택) | 같은 현재 상태 데이터에 버전 봉투와 도구별 레지스트리 정책을 씌운 응답. `daemon.flow_reply_schema: v3`로 켠다. |
+
+전환·폴백: `claunch daemon config flow_reply_schema v3`(또는 `v2`)로 바꾸며 모든
+`flow_*` 호출이 설정을 LIVE로 읽는다. 키가 없거나 모르는 값이면 `v2`로 폴백한다.
+기본값을 `v3`로 올리는 시점은 `flow_reply_reduce`의 기본값 전환과 함께 별도로 정한다.
+v1로의 폴백은 설정에 없고 소비자가 `runtime.status`를 직접 읽는 것이다.
+
+**v3 봉투.** v3 적용 도구의 응답은 `schema`(`"cflow2.mcp.v3"`), `run`, `scope`,
+`status`, `next`를 항상 싣는다. 유휴 슬롯(`status: idle`)은 `run: null`이며 이
+때만 `run`이 null이다. `next`는 discriminated union JSON Schema
+(`reply_schema.NEXT_SCHEMA`, `do`: `report`·`select`·`person`·`wait`·`delegate`·
+`done`·`start`)로 검증한다. `flow_report`/`flow_select`/`flow_call`의 응답 `next`와
+`tasks[].returns`·`next.returns`는 YAML `returns` 단축 표기를 컴파일 단계의 같은
+타입 표(`reply_schema.RETURN_TYPE_SCHEMA`)로 JSON Schema로 바꿔 싣는다. 엔진
+검증(`runtime.validate_result`)도 같은 표를 쓰므로 결과 스키마와 엔진 검증이
+같은 정의에서 나온다. 엔진이 선언 없이도 받는 `fail` outcome은 변환 스키마에도
+항상 branch로 포함된다(선언이 없으면 value는 어떤 값이든 받는다). `flow_status`
+의 `recall=[...]` 응답도 v3에서는 예외 없이 이 봉투 안에 `recall`·`of_run`을
+담고 `as_of`를 싣는다(v2 recall 응답 모양은 유지).
+
+**값 규약.** 값 기반 `null`/`[]` 후처리로 필드를 지우지 않는다. 선택 필드는
+값이 없으면 키를 넣지 않고, 필수 배열은 비어 있으면 `[]`로 싣는다. `null`은
+의미가 정의된 자리(유휴 슬롯의 `run`, 선택형 `returns` 필드 `str?` 등)에만 쓴다.
+요약에서 빠지거나 잘린 목록은 구조화된 `truncated` 맵(예: `truncated.result.
+{total, see}`, `truncated.tasks.{shown, total, see}`)으로 알린다.
+
+**도구 레지스트리.** `reply_schema.TOOL_REGISTRY`는 정규 도구 이름 → `summary_schema`,
+`default_sections`, `selectable_sections`, `receipt`, `inline_max`를 명시한 표다.
+`mcp__claunch__call(tool=...)`과 `mcp__claunch__` 접두사는 내부 도구 이름으로
+정규화한다. regex로 도구 이름을 판별하지 않는다. 미등록 도구(`flow_rule`,
+`flow_asks` 등)는 `reply_schema.DEFAULT_POLICY`에 따라 v2 응답을 그대로 돌려준다.
+`inline_max`는 응답 객체 저장소(5단계, 조건부)가 인라인으로 둘 크기 기준이다.
+`flow_move`(부모가 자식 런의 move/report 요청에 답하는 쓰기 도구)도 v3에서는
+등록되어 receipt로 응답하고 `full`/`sections`/`results` selector 인자를 받는다.
+
+**기본 요약과 `sections`.** v3에서 읽기 도구(`flow_status`, `flow_start`,
+`flow_fork`, `flow_input`, `flow_request_move`)의 기본 응답은 요약이다: 현재
+행동에 필요한 현재 task의 prompt·returns·rules(또는 선택해야 할 choice의 prompt·
+options), 열린 id(`open.tasks/choices/asks/waits/verifying/calls/delegations`),
+waits·asks·loop/visit limit·verifying, 종료·오류 상태(outcome/value/note/reason/
+halted)만 싣는다. `data`·`result`·`collections`·`inputs`·`context`·`active` 등 나머지
+섹션은 뺀다. 내용이 있는데 빠진 섹션은 구조화된 `truncated.omitted_sections`에
+이름이 오른다. `sections=[...]`는 현재 run 상태에서 요청한 섹션을 통째로 계산해
+싣고, `results=[키]`는 그 result 레코드를 전문으로 싣고, `full=true`는 모든 섹션을
+봉투 안에 싣는다. 오래된 호출 시점 스냅샷은 저장하지 않는다 — `flow_*`에는 응답
+객체 저장소가 없고, 모든 상세 조회는 그 순간의 현재 run 상태를 읽는다. 응답 객체
+저장소(5단계)는 실측과 coordinator 승인 전까지 보류하고 `flow_*`에 적용하지 않는다.
+
+**쓰기 receipt (2단계).** v3에서 `flow_report`·`flow_select`·`flow_call`의 기본
+응답은 receipt다: 기록 결과(`recorded`: node/outcome/value 등), 열린 작업 id
+(`open`), `next`, 그리고 있으면 `called`/`verifying`를 싣는다. `flow_approve`,
+`flow_extend`, `flow_collection`(쓰기), `flow_delegate`(제출), `flow_move`(부모의 자식 move/report 요청 응답)도 receipt 규칙을
+따르며 봉투로 감싼다. `sections=[...]`·`results=[...]`·`full=true`를 주면
+receipt 대신 현재 상태를 돌려준다. workflow 내부의 `value`·`result`·`call_result`와
+`_next` 계산은 전체 payload를 그대로 쓴다. v3는 `brief`·`shape`·`fold_*`·receipt를
+다시 만들지 않고 그 위에 봉투와 레지스트리 정책만 더한다(축약 계층 단일화).
+
+**현재 상태 표시(`as_of`·`changed_since_reference`).** v3의 모든 상태 응답은
+`as_of`(`observed_at`, `state_revision`, `run_seq`)를 싣는다. `changed_since_reference`는
+`"true"`/`"false"`/`"unknown"`이고 비교 대상은 `reference`(`"reference"`/
+`"session_last"`/`"unavailable"`)에 적는다.
+- 호출자가 `state_revision` 또는 `observed_at`을 주면 그 값과 비교한다(`reference`).
+- 인자가 없으면 서버가 세션별로 기억한 「이 세션에 마지막으로 응답한 revision」과
+  비교한다(`session_last`). 그 기록은 `reply_delta`의 세션별 전송 기록(`flow-text-ids.json`)
+  옆 `flow-last-reply.json`에 둔다.
+- 둘 다 없으면 `changed_since_reference: "unknown"`, `reference: "unavailable"`,
+  「참조 시점과 달라졌을 수 있음」 안내(`reference_note`)를 싣는다. 비교 불가를
+  같은 상태(`false`)로 적지 않는다.
+
+**압축·재시작·`recall` 유지.** v3도 기존 `reply_delta`의 판정을 그대로 쓴다:
+데몬이 압축을 감지하면(`compaction`) 다음 응답은 sent 기록을 비우고 prompt·rule
+전문을 다시 싣고, 감지할 수 없으면(`uncertain`·데몬 무응답) 전문을 싣고,
+재시작 뒤 첫 응답이나 `full_every` 전체 응답은 이미 보낸 prompt를 `prompt_omitted:
+true`와 `reply.note`의 `recall` 안내와 함께 싣는다. `flow_status {recall: [<text_id>]}`는
+현재 전문이나 `stale_id`를 답한다. `runtime.status` 직접 소비자는 이 모든 전환의
+영향을 받지 않는다.
+
 런 중단(abort), 보관(archive), 강제 이동(move), 사람의 강제 결과 보고는 MCP 툴이
 없다. 사람이 CLI나 웹 UI로 한다(2.11). 드라이버는 이동과 결과 보고를 요청만 할 수
 있다(`flow_request_move`). 이동·보고 요청에 답하는 길은 하나 열려 있다: 자식 런의

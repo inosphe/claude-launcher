@@ -23,7 +23,7 @@ import json
 from typing import Any, Dict, Optional
 
 from .. import mcp_rpc
-from . import ir, reply_delta, reply_next, runtime, store
+from . import ir, reply_delta, reply_next, reply_schema, runtime, store
 from claude_launcher import request_context
 
 AUTHORITY = (
@@ -150,7 +150,13 @@ TOOLS = [
             "the text from your conversation. When it is not there (a compaction "
             "this process did not see), recall=[<text_id>] answers each id's "
             "current full text (title, prompt, done_when), or 'stale_id' with the "
-            "ids open now; a recall does not move the run."
+            "ids open now; a recall does not move the run. With the daemon's "
+            "flow_reply_schema v3 on, every reply carries schema ('cflow2.mcp.v3'), "
+            "run, scope, status and a schema-validated next, defaults to a summary "
+            "(current task/choice, open ids, waits/asks, terminal state), and takes "
+            "sections=[...] or full=true to read the current run state whole plus "
+            "as_of and changed_since_reference ('true'/'false'/'unknown' against "
+            "observed_at/state_revision or this session's last reply)."
         ),
         "inputSchema": {"type": "object",
                         "properties": {
@@ -183,7 +189,10 @@ TOOLS = [
             "opens a verify, ask, wait or a person's choice, and before a later "
             "report of a task on its first visit (its brief comes in the reply). "
             "'batch' in the reply "
-            "says how many applied and where it stopped."
+            "says how many applied and where it stopped. With flow_reply_schema v3 "
+            "on the default reply is a receipt (recorded result and open ids) plus "
+            "next; sections=[...], results=[...] or full=true reads the current run "
+            "state back."
         ),
         "inputSchema": {
             "type": "object",
@@ -216,7 +225,9 @@ TOOLS = [
             "not take is yours to take, as flow_gates lists. Your answer is "
             "journaled as the parent's; the user may still answer it too. An "
             "option that lists 'fields' needs 'value': an object with those "
-            "fields (a list type names the strings it may be; '?' is optional)."
+            "fields (a list type names the strings it may be; '?' is optional). "
+            "With flow_reply_schema v3 on the default reply is a receipt plus next; "
+            "sections=[...], results=[...] or full=true reads the current run state."
         ),
         "inputSchema": {
             "type": "object",
@@ -344,7 +355,9 @@ TOOLS = [
             "why) and you drive it. Otherwise you drive it with the flow_* tools. "
             "Meanwhile the task waits ('calling'); when the callee finishes, the "
             "task is active again with 'call_result' (outcome, value) and you "
-            "report it as usual. One open call per task."
+            "report it as usual. One open call per task. With flow_reply_schema v3 "
+            "on the reply is a receipt (called scope/procedure) plus next; "
+            "sections=[...], results=[...] or full=true reads the run state back."
         ),
         "inputSchema": {
             "type": "object",
@@ -643,18 +656,46 @@ TOOLS = [
 
 # The reply-shaping arguments of the write tools (claunch-2ybw3.8): with
 # daemon.flow_reply_reduce on, a reply carries only what changed since the
-# previous one; these ask for it whole.
+# previous one; these ask for it whole.  v3 (reply_schema.py) uses the same
+# arguments to read the current run state back from the summary default.
 _REPLY_ARGS = {
     "full": {"type": "boolean", "description": "return the whole payload: "
              "every result value, rule text and data.inputs, and nothing "
-             "left out as unchanged since the previous reply"},
+             "left out as unchanged since the previous reply (v3: all sections "
+             "whole in the envelope)"},
     "results": {"type": "array", "items": {"type": "string"},
                 "description": "result keys (node label or id) to return whole"},
 }
+_SECTION_ARGS = {
+    "sections": {"type": "array", "items": {"type": "string"},
+                 "description": "v3 only: current run-state sections to return whole "
+                 "instead of the summary (e.g. tasks, choices, data, result, collections, "
+                 "waits, calls); full=true returns every section"},
+    "observed_at": {"type": "string",
+                    "description": "v3 only: reference observation timestamp to compare "
+                    "the run state against for changed_since_reference"},
+    "state_revision": {"type": "integer",
+                       "description": "v3 only: reference run state revision (as_of."
+                       "state_revision of an earlier reply) to compare against"},
+}
+#: Status-returning flow_* tools: every one takes the reply/section selectors.
+_STATUS_TOOLS = ("flow_start", "flow_status", "flow_report", "flow_select", "flow_call",
+                 "flow_fork", "flow_approve", "flow_extend", "flow_input",
+                 "flow_collection", "flow_request_move", "flow_move")
 for _tool in TOOLS:
-    if _tool["name"] in ("flow_report", "flow_select", "flow_call", "flow_approve", "flow_fork"):
-        _tool["inputSchema"]["properties"].update(_REPLY_ARGS)
-del _tool
+    if _tool["name"] in _STATUS_TOOLS:
+        props = _tool["inputSchema"]["properties"]
+        for _k, _v in {**_REPLY_ARGS, **_SECTION_ARGS}.items():
+            props.setdefault(_k, _v)
+_V3_TOOL_NOTE = (
+    " With daemon.flow_reply_schema v3 on the reply is the cflow2.mcp.v3 envelope "
+    "(schema, run, scope, status, schema-validated next), defaults to a summary "
+    "or receipt, and takes sections=[...], results=[...] or full=true for the "
+    "current run state plus as_of and changed_since_reference.")
+for _tool in TOOLS:
+    if _tool["name"] in _STATUS_TOOLS and "flow_reply_schema" not in _tool["description"]:
+        _tool["description"] += _V3_TOOL_NOTE
+del _tool, _k, _v
 
 
 def _scope(args: dict) -> Any:
@@ -943,8 +984,11 @@ def _foreign_run(args: dict) -> bool:
 
 
 def call_tool(name: str, args: dict) -> Dict[str, Any]:
+    name, args = reply_schema.normalize_call(name, args)
+    v3 = reply_schema.policy()["schema"] == "v3"
     if name == "flow_status" and args.get("recall"):
-        return _recall(args)
+        return _recall_v3(args) if v3 else _recall(args)
+    entry = reply_schema.registry_entry(name)
     # claunch-2ybw3.15: the runtime tells the driver's own calls (which show it
     # the run) from everybody else's (whose time moves the clock announces).
     with runtime.acting_as(_session()):
@@ -958,27 +1002,52 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
             raise runtime.FlowError(f"{exc}\n{reply_next.fix_line(fix)}") from None
         if name == "flow_report" and isinstance(out, dict) and out.get("verifying"):
             out = _await_verify(args, out)
-    if name in ("flow_start", "flow_status", "flow_report", "flow_select", "flow_fork",
-                "flow_move", "flow_call", "flow_extend",
-                "flow_approve", "flow_delegate", "flow_collection", "flow_input") and isinstance(out, dict) and "run" in out:
-        if not _foreign_run(args):
-            cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
+    status_tools = ("flow_start", "flow_status", "flow_report", "flow_select", "flow_fork",
+                    "flow_move", "flow_call", "flow_extend",
+                    "flow_approve", "flow_delegate", "flow_collection", "flow_input")
+    handled = name in status_tools or (v3 and name in _STATUS_TOOLS)
+    if handled and isinstance(out, dict) and ("run" in out or (v3 and "status" in out)):
+        cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
+        if "run" in out and not _foreign_run(args):
             out = _route(cwd, _scope(args), out)
         # claunch-1uvx5.1: what the driver does next, first in the reply
         nxt = _next(name, args, out)
-        if _receipt_wanted(name, args):
-            # claunch-trh9f.13: a write answers with a receipt; flow_status (or
-            # full=true) reads the state back. Nothing here is stored for the
-            # delta, so the driver's next reply still diffs against its last read.
+        # claunch-trh9f.13: a write answers with a receipt; flow_status (or
+        # full=true) reads the state back. Nothing here is stored for the
+        # delta, so the driver's next reply still diffs against its last read.
+        # v3 extends the receipt to flow_report/flow_select/flow_call and wraps
+        # the answer in the versioned envelope (reply_schema.py).
+        if v3 and entry is not None and _receipt_wanted_v3(name, args, entry):
+            rec = write_receipt(name, args, out, v3=True)
+            try:
+                return reply_schema.wrap_v3(rec, args=args, nxt=nxt, session=_session(),
+                                            cwd=cwd, scope=_scope(args))
+            except ValueError as exc:
+                raise runtime.FlowError(str(exc)) from None
+        if not v3 and _receipt_wanted(name, args):
             return reply_next.put_first(write_receipt(name, args, out), nxt)
         keep = args.get("results")
         keep = keep if isinstance(keep, list) else ()
+        sections_req = args.get("sections") if v3 else None
+        if isinstance(sections_req, list) and "result" in sections_req \
+                and isinstance(out.get("result"), dict):
+            # v3 section lookups read the current state whole: keep every
+            # result record from brief's value elision
+            keep = list(dict.fromkeys([*keep, *out["result"].keys()]))
+        settled_brief = name != "flow_collection"
+        if isinstance(sections_req, list) and "collections" in sections_req:
+            settled_brief = False
         # claunch-trh9f.2: the id of each task's text, whole or brief
         out = reply_delta.with_text_ids(out)
         if not args.get("full"):
             # claunch-trh9f.11: flow_collection is where the settled records
             # are read back, so its own reply keeps them
-            out = brief(out, keep=keep, settled=name != "flow_collection")
+            out = brief(out, keep=keep, settled=settled_brief)
+            if v3 and entry is not None:
+                try:
+                    out = reply_schema.select_v3(out, args, entry, nxt)
+                except ValueError as exc:
+                    raise runtime.FlowError(str(exc)) from None
         # claunch-2ybw3.8: what changed since this run's previous reply, when
         # daemon.flow_reply_reduce is on (off: the brief payload as before).
         out = reply_delta.shape(name, args, out, session=_session(), keep=keep)
@@ -994,7 +1063,15 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
             # claunch-trh9f.11: after shape, so same_as names a choice whose
             # prompt this very reply carries
             out = reply_delta.fold_choices(out, session=_session())
-        out = reply_next.put_first(out, nxt)
+        if v3 and entry is not None:
+            out = reply_schema.convert_returns_v3(out)
+            try:
+                out = reply_schema.wrap_v3(out, args=args, nxt=nxt, session=_session(),
+                                           cwd=cwd, scope=_scope(args))
+            except ValueError as exc:
+                raise runtime.FlowError(str(exc)) from None
+        else:
+            out = reply_next.put_first(out, nxt)
     return out
 
 
@@ -1133,6 +1210,8 @@ RECEIPT_DROP = frozenset({
 
 RECEIPT_NOTE = ("a write's receipt: what it recorded, the run's status and what is open "
                 "(ids only); flow_status or full=true returns the whole state")
+RECEIPT_NOTE_V3 = ("a write's receipt: what it recorded, the run's status and open ids; "
+                   "flow_status, sections=[...] or full=true returns the state it carries")
 
 
 def _receipt_wanted(name: str, args: dict) -> bool:
@@ -1144,6 +1223,19 @@ def _receipt_wanted(name: str, args: dict) -> bool:
         # reading a delegation's brief is a read; only a submit is a write
         return any(args.get(k) is not None for k in ("outcome", "value", "receipt_path"))
     return True
+
+
+def _receipt_wanted_v3(name: str, args: dict, entry: Optional[dict]) -> bool:
+    """v3 default receipts: the existing write tools plus flow_report,
+    flow_select and flow_call (stage 2), unless the caller asks for the run
+    state itself with full/sections/results."""
+    if not entry or not entry.get("receipt"):
+        return False
+    if args.get("full") or args.get("sections") is not None or args.get("results") is not None:
+        return False
+    if name in ("flow_report", "flow_select", "flow_call", "flow_move"):
+        return True
+    return _receipt_wanted(name, args)
 
 
 def _col_receipt(args: dict, cols: Any) -> Optional[Dict[str, Any]]:
@@ -1168,11 +1260,15 @@ def _col_receipt(args: dict, cols: Any) -> Optional[Dict[str, Any]]:
     return out
 
 
-def write_receipt(name: str, args: dict, payload: Dict[str, Any]) -> Dict[str, Any]:
+def write_receipt(name: str, args: dict, payload: Dict[str, Any], *,
+                  v3: bool = False) -> Dict[str, Any]:
     """The reply to a write tool: the payload's own answer (``applied``,
     ``answered``, ...) and the run's status, with the state it carries left
     for flow_status: ids of the tasks, choices, asks and waits now open, and
-    for a collection write the changed row and the counts by status."""
+    for a collection write the changed row and the counts by status.  With
+    ``v3`` it also carries ``recorded`` (what flow_report/flow_select/
+    flow_call recorded) and the open ids of running calls, delegations and
+    verifying tasks when there are any."""
     out = {k: v for k, v in payload.items() if k not in RECEIPT_DROP}
     out["open"] = {
         "tasks": [t.get("instance") for t in payload.get("tasks") or [] if isinstance(t, dict)],
@@ -1181,18 +1277,65 @@ def write_receipt(name: str, args: dict, payload: Dict[str, Any]) -> Dict[str, A
                  if isinstance(a, dict)],
         "waits": len(payload.get("waits") or []),
     }
+    extra_open: Dict[str, Any] = {}
+    calls = [c.get("id") for c in payload.get("calls") or []
+             if isinstance(c, dict) and c.get("status") == reply_delta.CALL_OPEN
+             and c.get("id")]
+    if calls:
+        extra_open["calls"] = calls
+    delegs = [d.get("id") for d in payload.get("delegations") or []
+              if isinstance(d, dict) and d.get("status") in reply_delta.OPEN_DELEGATION
+              and d.get("id")]
+    if delegs:
+        extra_open["delegations"] = delegs
+    verifying = payload.get("verifying")
+    ver_ids = ([v.get("instance") for v in verifying if isinstance(v, dict) and v.get("instance")]
+               if isinstance(verifying, list) else [])
+    if ver_ids:
+        extra_open["verifying"] = ver_ids
+    if extra_open:
+        out["open"].update(extra_open)
     if name == "flow_collection":
         col = _col_receipt(args, payload.get("collections"))
         if col:
             out["collection"] = col
-    out["receipt"] = RECEIPT_NOTE
+    if v3:
+        if name == "flow_report":
+            rec: Dict[str, Any] = {"outcome": str(args.get("outcome") or ir.OUTCOME_OK)}
+            if args.get("node") is not None:
+                rec["node"] = args.get("node")
+            if args.get("value") is not None:
+                rec["value"] = reply_schema._brief_value(args.get("value"))
+            out["recorded"] = rec
+            if payload.get("verifying") is not None:
+                out["verifying"] = payload["verifying"]
+        elif name == "flow_select":
+            rec = {"option": args.get("option")}
+            if args.get("node") is not None:
+                rec["node"] = args.get("node")
+            if args.get("reason") is not None:
+                rec["reason"] = args.get("reason")
+            if args.get("value") is not None:
+                rec["value"] = reply_schema._brief_value(args.get("value"))
+            out["recorded"] = rec
+        elif name == "flow_call":
+            rec = {"procedure": args.get("procedure")}
+            if args.get("node") is not None:
+                rec["node"] = args.get("node")
+            rec["with"] = args.get("with") if isinstance(args.get("with"), dict) else {}
+            out["recorded"] = rec
+        elif name == "flow_move":
+            rec = {"decision": args.get("decision")}
+            if args.get("reason") is not None:
+                rec["reason"] = args.get("reason")
+            out["recorded"] = rec
+    out["receipt"] = RECEIPT_NOTE_V3 if v3 else RECEIPT_NOTE
     return out
 
 
-def _recall(args: dict) -> Dict[str, Any]:
-    """flow_status with ``recall`` (claunch-trh9f.2): the current text behind
-    each text id among the run's open tasks and choices, read without a tick
-    -- recalling a text does not move the run."""
+def _recall_parts(args: dict) -> tuple:
+    """The status payload and the ``recall`` answer for this call (read
+    without a tick -- recalling a text does not move the run)."""
     ids = args.get("recall")
     ids = [ids] if isinstance(ids, str) else ids
     if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
@@ -1200,7 +1343,34 @@ def _recall(args: dict) -> Dict[str, Any]:
     cwd, scope, _authority = _where_gate(args)
     with runtime.acting_as(_session()):
         payload = runtime.status(cwd=cwd, scope=scope, tick=False)
-    return reply_delta.recall(payload, ids)
+    return payload, reply_delta.recall(payload, ids), cwd, scope
+
+
+def _recall(args: dict) -> Dict[str, Any]:
+    """flow_status with ``recall`` (claunch-trh9f.2): the current text behind
+    each text id among the run's open tasks and choices, read without a tick
+    -- recalling a text does not move the run."""
+    _payload, answer, _cwd, _scope = _recall_parts(args)
+    return answer
+
+
+def _recall_v3(args: dict) -> Dict[str, Any]:
+    """v3 recall: the same recall answer inside the versioned envelope with
+    ``as_of``/``changed_since_reference`` (the envelope is never bypassed)."""
+    payload, answer, cwd, scope = _recall_parts(args)
+    nxt = reply_next.next_of(payload)
+    base = {
+        "run": payload.get("run"),
+        "scope": payload.get("scope", scope),
+        "status": payload.get("status"),
+        "recall": answer.get("recall"),
+        "of_run": answer.get("of_run"),
+    }
+    try:
+        return reply_schema.wrap_v3(base, args=args, nxt=nxt, session=_session(),
+                                    cwd=cwd, scope=scope)
+    except ValueError as exc:
+        raise runtime.FlowError(str(exc)) from None
 
 
 # A value field longer than this (as JSON) is elided in brief payloads.
