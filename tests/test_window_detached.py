@@ -257,8 +257,11 @@ def test_a_session_kill_leaves_no_process_of_the_run(env, tmp_path):
         window_tasks.install(daemon.tasks)
         from claude_launcher.daemon.manager import SessionManager
 
-        SessionManager._end_detached_runs(SESSION, by={"name": "operator"},
-                                          reason="session kill", wait=True)
+        after = []
+        assert SessionManager._end_detached_runs(SESSION, by={"name": "operator"},
+                                                 reason="session kill",
+                                                 then=lambda: after.append(1))
+        assert after == [1]
         _wait_for(lambda: not any(_alive(p) for p in (task_pid, run_pid, grandchild)),
                   timeout=30, what="the run's tree to be gone")
         st = _state(task_id)
@@ -296,7 +299,7 @@ def test_the_manager_kill_ends_detached_runs_also_of_an_exited_session(monkeypat
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the job memory limit is Windows'")
-def test_the_run_job_carries_the_session_hard_memory_limit(env):
+def test_a_run_whose_harness_has_no_memory_job_carries_the_limit_itself(env):
     limit = 768 * 1024 * 1024
     tasks = _tasks(memory_limit=lambda: limit)
     daemon = FakeDaemon(tasks).start()
@@ -316,6 +319,7 @@ def test_the_run_job_carries_the_session_hard_memory_limit(env):
             assert int(rec["pid"]) in job.running_members()
         finally:
             job.close()
+        assert rec["spec"]["memory"] == "own job"
         tasks.end(SESSION, made["id"], by="test", reason="done")
     finally:
         daemon.stop()
@@ -558,3 +562,199 @@ def test_an_open_window_of_a_detached_run_names_its_wd_id(monkeypatch, tmp_path)
     line = window_mod.open_window_line({"request_id": "r1", "label": "x", "state": "waiting",
                                         "task": track["task"]})
     assert "claunch window wait wd-0123456789ab" in line
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the job memory limit is Windows'")
+def test_a_run_shares_its_harness_memory_job_so_one_limit_holds_both(env):
+    from claude_launcher.daemon import memory_limit
+
+    limit = 640 * 1024 * 1024
+    harness = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    backend = memory_limit.JobObjectBackend()
+    try:
+        assert backend.after_spawn(harness.pid, SESSION, limit)
+        tasks = _tasks(memory_limit=lambda: limit, session_root=lambda s: harness.pid,
+                       join_memory=backend.join)
+        made = tasks.create(session=SESSION, cwd=str(env),
+                            argv=[sys.executable, "-c", "import time; time.sleep(60)"],
+                            env=dict(os.environ), options={"no_lend": True})
+        rec = _wait_for(lambda: (r := _state(made["id"])["record"]).get("job") and r,
+                        what="the run's job")
+        assert rec["spec"]["memory"] == "shared"
+        assert rec["spec"]["memory_limit"] == 0
+        own = win_job.ProcessJob.open_named(rec["job"])
+        try:
+            assert own.limits()["job_memory"] == 0          # no second limit
+            assert not own.limits()["flags"] & 0x200
+        finally:
+            own.close()
+        shared = win_job.ProcessJob(backend._jobs[harness.pid], win_job._kernel32())
+        try:
+            members = shared.running_members()
+            assert harness.pid in members and int(rec["pid"]) in members
+            assert shared.limits()["job_memory"] == limit
+        finally:
+            shared._handle = None          # the backend's handle, not ours to close
+        tasks.end(SESSION, made["id"], by="test", reason="done")
+    finally:
+        harness.kill()
+        harness.wait()
+        for handle in backend._jobs.values():
+            win_job._kernel32().CloseHandle(handle)
+
+
+def test_archive_ends_the_runs_off_the_loop_and_files_again_after():
+    from claude_launcher.daemon.manager import SessionManager
+
+    ended = []
+
+    class Tasks:
+        def live(self, name):
+            return [{"id": "wd-0123456789ab"}]
+
+        def end_session(self, name, *, by, reason):
+            time.sleep(0.5)
+            ended.append((name, reason, threading.current_thread() is threading.main_thread()))
+
+    window_tasks.install(Tasks())
+    try:
+        async def go():
+            loop_thread = threading.current_thread()
+            done = asyncio.Event()
+            seen = []
+
+            def then():
+                seen.append(threading.current_thread() is loop_thread)
+                done.set()
+
+            started = time.monotonic()
+            assert SessionManager._end_detached_runs(SESSION, reason="session archive",
+                                                     then=then)
+            took = time.monotonic() - started
+            await asyncio.wait_for(done.wait(), 5)
+            return took, seen
+
+        import asyncio
+
+        took, seen = asyncio.run(go())
+        assert took < 0.2
+        assert ended == [(SESSION, "session archive", False)]
+        assert seen == [True]
+    finally:
+        window_tasks.install(None)
+
+
+def test_a_bad_run_id_is_refused_before_it_names_a_file(env, tmp_path):
+    with pytest.raises(ValueError):
+        window_task.files(tmp_path, "wd-../../secret")
+    with pytest.raises(ValueError):
+        window_task.status(tmp_path, "wd-0123456789ab/../../x")
+    res = _cli("window", "wait", "wd-../../../daemon", cwd=env)
+    assert res.returncode == 2
+    assert b"not a detached run id" in res.stderr
+
+
+def test_the_run_job_name_carries_the_instance():
+    a = window_task.job_name("alpha", SESSION, "wd-0123456789ab")
+    b = window_task.job_name("beta", SESSION, "wd-0123456789ab")
+    assert a != b and "alpha" in a and a.endswith("wd-0123456789ab")
+    assert window_task.job_name("", SESSION, "wd-0123456789ab").startswith(
+        "claunch-wtask-default-")
+
+
+# ---- the API route -------------------------------------------------------- #
+
+
+def _route_app(tasks, sessions):
+    from aiohttp import web
+
+    from claude_launcher.daemon import api
+
+    class Manager:
+        def get(self, name):
+            if name not in sessions:
+                raise KeyError(name)
+            return SimpleNamespace(exited=sessions[name])
+
+    app = web.Application()
+    app["manager"] = Manager()
+    app["window_tasks"] = tasks
+    app.router.add_post("/api/window/detached", api.h_window_detached)
+    return app
+
+
+def test_the_detached_route_checks_its_body_and_the_session():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    made = []
+
+    class Tasks:
+        def create(self, **kw):
+            made.append(kw)
+            return {"id": "wd-0123456789ab", "reattached": False}
+
+    good = {"session": SESSION, "cwd": "C:/w", "argv": ["pytest"], "env": {"A": "1"},
+            "options": {"no_lend": True}, "fingerprint": "fp", "commit": "c" * 40}
+
+    async def go():
+        app = _route_app(Tasks(), {SESSION: False, "gone": True})
+        async with TestClient(TestServer(app)) as client:
+            out = {}
+            r = await client.post("/api/window/detached", json=good)
+            out["ok"] = (r.status, await r.json())
+            r = await client.post("/api/window/detached", json=dict(good, argv=[1]))
+            out["argv"] = r.status
+            r = await client.post("/api/window/detached", json=dict(good, env={"A": 1}))
+            out["env"] = r.status
+            r = await client.post("/api/window/detached", json=dict(good, session="nobody"))
+            out["unknown"] = r.status
+            r = await client.post("/api/window/detached", json=dict(good, session="gone"))
+            out["exited"] = r.status
+            return out
+
+    import asyncio
+
+    out = asyncio.run(go())
+    assert out["ok"] == (200, {"id": "wd-0123456789ab", "reattached": False})
+    assert (out["argv"], out["env"], out["unknown"], out["exited"]) == (400, 400, 404, 409)
+    assert len(made) == 1
+    assert made[0]["session"] == SESSION and made[0]["argv"] == ["pytest"]
+    assert made[0]["env"] == {"A": "1"} and made[0]["options"] == {"no_lend": True}
+
+
+def test_the_detached_route_refuses_a_remote_caller():
+    from unittest import mock
+
+    from aiohttp.test_utils import make_mocked_request
+
+    from claude_launcher.daemon import api
+
+    transport = mock.Mock()
+    transport.get_extra_info.side_effect = lambda key, default=None: (
+        ("10.1.2.3", 5000) if key == "peername" else default)
+    req = make_mocked_request("POST", "/api/window/detached", transport=transport,
+                              app=_route_app(None, {}))
+    import asyncio
+
+    resp = asyncio.run(api.h_window_detached(req))
+    assert resp.status == 403
+
+
+def test_a_route_error_from_create_is_a_409():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    class Tasks:
+        def create(self, **kw):
+            return {"error": "session already has 8 live detached runs"}
+
+    async def go():
+        app = _route_app(Tasks(), {SESSION: False})
+        async with TestClient(TestServer(app)) as client:
+            r = await client.post("/api/window/detached", json={
+                "session": SESSION, "argv": ["x"], "env": {}})
+            return r.status, await r.json()
+
+    import asyncio
+
+    status, doc = asyncio.run(go())
+    assert status == 409 and "live detached runs" in doc["error"]

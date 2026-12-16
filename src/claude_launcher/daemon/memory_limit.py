@@ -78,6 +78,11 @@ class Backend:
         cgroup, which keeps a process that left its parent), or None."""
         return None
 
+    def join(self, root_pid: int, pid: int) -> bool:
+        """Put ``pid`` under the limit ``root_pid`` was started under, so the
+        two share one limit; whether it was (claunch-0wuyj)."""
+        return False
+
 
 class NullBackend(Backend):
     pass
@@ -274,6 +279,30 @@ class JobObjectBackend(Backend):  # pragma: no cover - Windows only
             self._jobs[pid] = job
         return True
 
+    def join(self, root_pid: int, pid: int) -> bool:
+        """Put ``pid`` in the job ``root_pid``'s harness was put in by
+        :meth:`after_spawn`: its JobMemoryLimit is then one limit on both
+        trees. A job ``pid`` makes later nests inside this one."""
+        with self._lock:
+            job = self._jobs.get(int(root_pid))
+        if not job or pid <= 0:
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        proc = k32.OpenProcess(0x0101, False, int(pid))  # SET_QUOTA | TERMINATE
+        if not proc:
+            return False
+        try:
+            return bool(k32.AssignProcessToJobObject(job, proc))
+        finally:
+            k32.CloseHandle(proc)
+
 
 _backend: Optional[Backend] = None
 _backend_lock = threading.Lock()
@@ -331,6 +360,17 @@ def spawn_argv(argv: List[str], env: Dict[str, str], name: str):
     except Exception:  # noqa: BLE001
         log.exception("memory limit: could not wrap %r", name)
         return list(argv), env
+
+
+def join(root_pid: Optional[int], pid: Optional[int]) -> bool:
+    """Put ``pid`` under the hard limit of the harness ``root_pid``, where the
+    platform can add a process to it afterwards (Windows). Never raises."""
+    if not root_pid or not pid:
+        return False
+    try:
+        return bool(backend().join(int(root_pid), int(pid)))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def after_spawn(pid: Optional[int], name: str) -> None:

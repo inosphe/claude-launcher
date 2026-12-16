@@ -3289,24 +3289,67 @@ class SessionManager:
 
     @staticmethod
     def _end_detached_runs(name: str, *, by: Optional[dict] = None, reason: str,
-                           wait: bool = False) -> None:
-        """End ``name``'s live detached window runs (claunch-0wuyj), on a
-        thread unless ``wait`` -- an archive or remove must have them gone
-        before the session directory that holds their files goes."""
+                           then: Optional[Callable[[], object]] = None) -> bool:
+        """End ``name``'s live detached window runs (claunch-0wuyj).
+
+        Always off the event loop: ending a run waits for its task process
+        to let go of its lock, up to seconds. ``then`` is called on the loop
+        once the runs are gone, and only when there were live runs: an
+        archive files the record now and takes the session directory again
+        then, since the runs held files in it (an archive repeated is the
+        clean, see :meth:`archive`). Without a running loop (the CLI, plain
+        tests) the runs are ended inline and ``then`` follows. Returns
+        whether there were live runs to end."""
         from . import window_tasks
 
         tasks = window_tasks.current()
         if tasks is None:
-            return
+            return False
         who = str((by or {}).get("name") or (by or {}).get("kind") or "daemon")
         try:
-            if wait:
-                if tasks.live(name):
-                    tasks.end_session(name, by=who, reason=reason)
-            else:
+            if then is None:
                 tasks.end_session_soon(name, by=who, reason=reason)
+                return True
+            if not tasks.live(name):
+                return False
         except Exception:  # noqa: BLE001
             log.exception("could not end the detached runs of %s", name)
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        def work() -> None:
+            try:
+                tasks.end_session(name, by=who, reason=reason)
+            except Exception:  # noqa: BLE001
+                log.exception("could not end the detached runs of %s", name)
+            if loop is None:
+                then()
+            else:
+                loop.call_soon_threadsafe(then)
+
+        if loop is None:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True,
+                             name=f"detached-runs-end-{name}").start()
+        return True
+
+    def _refile(self, name: str) -> None:
+        """Archive ``name`` again: its directory, once its detached runs let
+        go of their files (claunch-0wuyj)."""
+        refiling = self.__dict__.setdefault("_refiling", set())
+        refiling.add(name)
+        try:
+            self.archive(name)
+        except (ManagerError, KeyError):
+            pass   # respawned or removed meanwhile
+        except Exception:  # noqa: BLE001
+            log.exception("could not take %s's directory after its detached runs", name)
+        finally:
+            refiling.discard(name)
 
     def _end_unlaunched(self, session: Session, *, by: Optional[dict]) -> DeadSession:
         """Kill of a staged record whose program never started and never
@@ -4050,7 +4093,7 @@ class SessionManager:
         # Forgetting a held record is its real ending: settle what it owed.
         self.unhold(name)
         self.settle_pause(name)
-        self._end_detached_runs(name, reason="session remove", wait=True)
+        self._end_detached_runs(name, reason="session remove")
         dropped: List[AnySession] = []
         if children == "remove":
             below = self.descendants(name)
@@ -4661,7 +4704,11 @@ class SessionManager:
         # Filing a held record away is its real ending: settle what it owed.
         self.unhold(name)
         self.settle_pause(name)
-        self._end_detached_runs(name, reason="session archive", wait=True)
+        if name not in self.__dict__.get("_refiling", ()):
+            # Once only: a run that would not end leaves its files for a
+            # later archive, as an open file always has.
+            self._end_detached_runs(name, reason="session archive",
+                                    then=lambda: self._refile(name))
         first_filing = not session.archived_at
         if first_filing:
             session.archived_at = datetime.now(timezone.utc).isoformat(

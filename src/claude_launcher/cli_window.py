@@ -807,8 +807,12 @@ def _wait_detached(args) -> int:
     from . import window_task
 
     session = os.environ.get("CLAUNCH_SESSION", "").strip()
+    task_id = str(args.request_id)
+    if not window_task.valid_id(task_id):
+        print(f"window wait: {task_id!r} is not a detached run id (wd- and 12 hex "
+              "digits); nothing was read", file=sys.stderr)
+        return 2
     directory = window_task.tasks_dir(session)
-    task_id = args.request_id
     st = window_task.status(directory, task_id)
     if st["state"] is None:
         print(f"window wait: {st['why']} in session {session}", file=sys.stderr)

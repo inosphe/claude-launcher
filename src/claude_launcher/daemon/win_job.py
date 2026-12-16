@@ -173,6 +173,34 @@ def pid_running(pid: int) -> bool:
         return False
 
 
+#: ``CreateProcess`` flag: the child's first thread waits for
+#: :func:`resume_process`.
+CREATE_SUSPENDED = 0x00000004
+
+
+def resume_process(pid: int) -> bool:
+    """Resume a process started with :data:`CREATE_SUSPENDED`."""
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        k32 = _kernel32()
+        proc = k32.OpenProcess(0x0800, False, int(pid))   # PROCESS_SUSPEND_RESUME
+        if not proc:
+            return False
+        try:
+            ntdll = ctypes.WinDLL("ntdll")
+            ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+            ntdll.NtResumeProcess.restype = ctypes.c_long
+            return ntdll.NtResumeProcess(proc) == 0
+        finally:
+            k32.CloseHandle(proc)
+    except Exception:
+        return False
+
+
 def own_job_flags() -> Optional[int]:
     """The limit flags of the innermost job this process is in, 0 when it
     is in a job whose limits could not be read, None when it is in none (or

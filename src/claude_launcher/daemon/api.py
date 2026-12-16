@@ -1691,7 +1691,14 @@ def build_app(
     # the sessions' directories, ended with a session kill.
     from . import window_tasks as window_tasks_mod
 
-    detached = window_tasks_mod.DetachedTasks(instance=paths.instance())
+    def _harness_pid(name: str):
+        try:
+            return getattr(manager.get(name), "pid", None)
+        except KeyError:
+            return None
+
+    detached = window_tasks_mod.DetachedTasks(instance=paths.instance(),
+                                              session_root=_harness_pid)
     window_tasks_mod.install(detached)
     app["window_tasks"] = detached
     # Flush the window's off-loop state writer before the process ends. The

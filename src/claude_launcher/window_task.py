@@ -138,6 +138,11 @@ def tasks_dir(session: str) -> Path:
 
 
 def files(directory: Path, task_id: str) -> Dict[str, Path]:
+    """The paths of run ``task_id``. Refuses (``ValueError``) any id that is
+    not ``wd-`` and 12 hex digits: the id becomes part of a file name, and a
+    caller's ``wd-../..`` must not reach a file outside ``directory``."""
+    if not valid_id(task_id):
+        raise ValueError(f"not a detached run id: {task_id!r}")
     d = Path(directory)
     return {
         "record": d / f"{task_id}.json",
@@ -341,7 +346,8 @@ class OutputWriter:
         self.cap = cap or output_cap()
         self.cut = 0
         self.size = 0           # bytes of stream in the file (after the marker)
-        self.path.write_bytes(b"")
+        with open(self.path, "wb"):
+            pass
 
     def write(self, data: bytes) -> None:
         if not data:
@@ -360,7 +366,8 @@ class OutputWriter:
         self.cut += len(body) - len(keep)
         out = b"[claunch: %d earlier bytes cut]\n" % self.cut + keep
         tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_bytes(out)
+        with open(tmp, "wb") as fh:
+            fh.write(out)
         for _ in range(50):
             try:
                 os.replace(tmp, self.path)

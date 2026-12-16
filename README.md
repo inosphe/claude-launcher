@@ -3042,9 +3042,13 @@ release) are tried again for `daemon.window_detach_retry` seconds (180) and
 command while a run is live answer that run instead of starting another
 (two: exit 87). A session kill, archive or remove ends the run's whole tree
 (the task's named job on Windows, its process group and process walk
-elsewhere); the run's job carries the session's hard memory limit, and the
-session memory watch counts the run in the session's tree and ends the run as
-a whole when it picks a process inside it. Variables whose name looks like a
+elsewhere), off the daemon's event loop. On Windows the run joins its
+harness's memory job, so one `daemon.session_memory_hard_limit_mb` holds the
+harness's tree and the run's together; a run that cannot join (no harness
+job) and a POSIX run (a systemd scope of its own) carry the same limit
+separately, and then the two trees together may hold twice it. The session
+memory watch counts the run in the session's tree either way and ends the
+run as a whole when it picks a process inside it. Variables whose name looks like a
 secret (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, ...) reach the command and no
 file. A task process that finds itself in a kill-on-close job it did not make
 refuses to run and files the run as `not_durable`.
