@@ -178,6 +178,13 @@ class SessionDef:
     #: accept it.
     tools: Optional[Tuple[str, ...]] = None
     env: Dict[str, str] = field(default_factory=dict)
+    #: The settings env frozen at the first successful launch
+    #: (``{version, captured_at, env, sources}``; see runner.make_settings_snapshot).
+    #: ``env`` is only the explicit session override layer; resume reads this
+    #: snapshot plus ``env`` and never re-reads template/profile settings.
+    #: Absent on records written before the field existed; such a session
+    #: captures once on its first launch (migration).
+    settings_snapshot: Optional[Dict[str, object]] = None
     restore: bool = True
     cols: int = 120
     rows: int = 30
@@ -522,6 +529,14 @@ class SessionDef:
             "issue": self.issue,
             "keep_alive": self.keep_alive,
         }
+        if self.settings_snapshot:
+            snapshot = self.settings_snapshot
+            out["settings_snapshot"] = {
+                "version": snapshot.get("version"),
+                "captured_at": snapshot.get("captured_at"),
+                "env": dict(snapshot.get("env") or {}),
+                "sources": dict(snapshot.get("sources") or {}),
+            }
         # Granted is a one-way history flag: it is written when it is true and
         # never cleared, so a record that was never granted keeps the shape it
         # had before the field existed.
@@ -607,6 +622,7 @@ class SessionDef:
             effort=str(data.get("effort") or "").strip() or None,
             tools=_tools_field(data.get("tools")) if "tools" in data else None,
             env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
+            settings_snapshot=_settings_snapshot_field(data.get("settings_snapshot")),
             restore=bool(data.get("restore", True)),
             cols=int(data.get("cols") or 120),
             rows=int(data.get("rows") or 30),
@@ -661,6 +677,11 @@ class SessionDef:
             location=_str_map_field(data.get("location"), "path"),
             access=_access_field(data.get("access")),
         )
+
+
+def _settings_snapshot_field(value) -> Optional[dict]:
+    """A stored ``settings_snapshot`` in canonical form, or None when absent."""
+    return runner.clean_settings_snapshot(value)
 
 
 def _str_map_field(value, required: str) -> Optional[Dict[str, str]]:
@@ -1296,6 +1317,55 @@ def codex_restores_blank(sdef: SessionDef) -> bool:
     return sdef.harness == "codex" and not sdef.conversation_id
 
 
+def settings_snapshot_for(sdef: SessionDef) -> Dict[str, object]:
+    """Resolve the current settings env for ``sdef`` as a snapshot record.
+
+    Called by the manager just before a session's first launch (new session or
+    migration of a pre-snapshot record), an explicit refresh, or a
+    session-definition edit. A resolution failure propagates and the launch
+    fails without writing a partial snapshot.
+    """
+    prof = profile_mod.require_selector(sdef.profile) if sdef.profile else None
+    entry = harness_registry.get(sdef.harness)
+    borrow_prof = None
+    if sdef.borrow:
+        if prof is None or entry is None:
+            raise HarnessError("--borrow needs a declared profile harness")
+        try:
+            borrow_prof, _report = borrowing.require_allowed(
+                prof, sdef.borrow, entry=entry
+            )
+        except borrowing.BorrowError as exc:
+            raise HarnessError(str(exc)) from exc
+    if sdef.harness == CLAUDE_HARNESS:
+        if prof is None:
+            raise HarnessError(
+                "the claude harness needs a profile (pass --profile NAME)"
+            )
+        try:
+            env, sources = runner.claude_settings_env(prof, borrow=borrow_prof)
+        except runner.RunnerError as exc:
+            raise HarnessError(str(exc)) from exc
+    elif prof is not None and entry is not None:
+        try:
+            env, sources = runner.harness_settings_env(
+                prof, entry, borrow=borrow_prof, effort=sdef.effort
+            )
+        except runner.RunnerError as exc:
+            raise HarnessError(str(exc)) from exc
+    else:
+        auth = runner.harness_auth_keys(entry)
+        env = {
+            str(k): str(v)
+            for k, v in ((entry.env if entry is not None else {}) or {}).items()
+            if runner.env_axis(str(k), extra_auth=auth) == runner.SETTINGS
+        }
+        sources = {k: "profile" for k in env}
+    return runner.make_settings_snapshot(
+        env, sources, extra_auth=runner.harness_auth_keys(entry)
+    )
+
+
 def build_command(
     sdef: SessionDef, *, restoring: bool = False, opening: str = ""
 ) -> Tuple[List[str], Dict[str, str], str]:
@@ -1389,11 +1459,20 @@ def build_command(
         assert prof is not None
         # Resolved at spawn time like the profile itself, so a lender deleted
         # between restarts fails the restore loudly instead of silently
-        # falling back to the session's own token.
-        env = runner.child_env(
-            prof, with_token=True, base_env=base,
-            borrow=borrow_prof, null_token=sdef.null_token,
-        )
+        # falling back to the session's own token. With a settings snapshot
+        # (every launch after the first, and every restore) the session keeps
+        # the frozen settings layer and resolves only auth/runtime fresh.
+        if sdef.settings_snapshot:
+            env = runner.claude_env_with_settings(
+                prof, sdef.settings_snapshot.get("env") or {},
+                with_token=True, base_env=base,
+                borrow=borrow_prof, null_token=sdef.null_token,
+            )
+        else:
+            env = runner.child_env(
+                prof, with_token=True, base_env=base,
+                borrow=borrow_prof, null_token=sdef.null_token,
+            )
         argv = [launcher_config.claude_bin()]
         # The rebrief hook, on every spawn and restore for the same reason the
         # system prompt is: it lives in the process, not the transcript. First
@@ -1570,6 +1649,11 @@ def build_command(
             # old plain-command environment until they are recreated.
             env = base
             env.update(entry.env)
+            if sdef.settings_snapshot:
+                env = runner.harness_env_with_snapshot(
+                    None, entry, env,
+                    sdef.settings_snapshot.get("env") or {},
+                )
         else:
             try:
                 env = runner.harness_child_env(
@@ -1579,6 +1663,12 @@ def build_command(
                     borrow=borrow_prof,
                     effort=sdef.effort,
                 )
+                if sdef.settings_snapshot:
+                    env = runner.harness_env_with_snapshot(
+                        prof, entry, env,
+                        sdef.settings_snapshot.get("env") or {},
+                        borrow=borrow_prof, effort=sdef.effort,
+                    )
             except runner.RunnerError as exc:
                 raise HarnessError(str(exc)) from exc
         if (

@@ -2416,6 +2416,10 @@ def build_app(
     r.add_post("/api/sessions/{name}/auto-compact", h_session_auto_compact)
     r.add_post("/api/sessions/{name}/tool-search", h_session_tool_search)
     r.add_post("/api/sessions/{name}/mcp-surface", h_session_mcp_surface)
+    r.add_post(
+        "/api/sessions/{name}/settings-snapshot/refresh",
+        h_session_settings_snapshot_refresh,
+    )
     r.add_get("/api/compaction", h_compaction)
     r.add_post("/api/compaction/consume", h_compaction_consume)
     r.add_post("/api/sessions/{name}/runtime-mode", h_session_runtime_mode)
@@ -21502,6 +21506,82 @@ async def h_session_meta(request: web.Request) -> web.Response:
     return await json_response_offloop(body)
 
 
+def _session_tool_search_view_from_snapshot(sdef, snapshot) -> dict:
+    """The detail view for a session that has a frozen settings snapshot.
+
+    Effective settings come from the snapshot plus the explicit
+    ``SessionDef.env`` override, never from live template/profile env. The
+    source names are the same four the live view reports (session, profile,
+    template, default); the snapshot's own ``sources`` already distinguishes
+    template from profile.
+    """
+    session_env = {
+        str(k): str(v)
+        for k, v in (getattr(sdef, "env", None) or {}).items()
+    }
+    snap_env = {
+        str(k): str(v) for k, v in (snapshot.get("env") or {}).items()
+    }
+    snap_sources = {
+        str(k): str(v) for k, v in (snapshot.get("sources") or {}).items()
+    }
+
+    def snapshot_value(key):
+        raw = snap_env.get(key)
+        if raw is None or not str(raw).strip():
+            return None, None, None, None
+        value = str(raw).strip()
+        source = snap_sources.get(key) or "profile"
+        profile_value = value if source != "template" else None
+        template_value = value if source == "template" else None
+        return value, source, profile_value, template_value
+
+    ts_value, ts_src, profile_value, template_value = snapshot_value(
+        mcp_surface.TOOL_SEARCH_ENV
+    )
+    raw_override = session_env.get(mcp_surface.TOOL_SEARCH_ENV)
+    override = str(raw_override).strip() if raw_override is not None else ""
+    if override:
+        effective, source = override.lower(), "session"
+    elif ts_value is not None:
+        effective, source = ts_value.lower(), ts_src
+    else:
+        effective, source = None, "default"
+
+    surface_value, surface_src, surface_profile, surface_template = snapshot_value(
+        mcp_surface.SURFACE_ENV
+    )
+    raw_surface_override = session_env.get(mcp_surface.SURFACE_ENV)
+    surface_override = (
+        str(raw_surface_override).strip()
+        if raw_surface_override is not None else ""
+    )
+    if surface_override and surface_override.lower() in mcp_surface._SURFACES:
+        explicit_surface, surface_source = surface_override.lower(), "session"
+    elif surface_value and surface_value.lower() in mcp_surface._SURFACES:
+        explicit_surface, surface_source = surface_value.lower(), surface_src
+    else:
+        explicit_surface, surface_source = None, "tool-search"
+    surface_env = {}
+    if effective:
+        surface_env[mcp_surface.TOOL_SEARCH_ENV] = effective
+    if explicit_surface:
+        surface_env[mcp_surface.SURFACE_ENV] = explicit_surface
+    surface = mcp_surface.resolve_surface(surface_env)
+    return {
+        "override": override or None,
+        "profile": profile_value,
+        "template": template_value,
+        "effective": effective,
+        "source": source,
+        "surface_override": surface_override or None,
+        "surface_profile": surface_profile,
+        "surface_template": surface_template,
+        "surface_source": surface_source,
+        "surface": surface,
+    }
+
+
 def _session_tool_search_view(session, facts) -> dict:
     """A session's MCP tool loading settings.
 
@@ -21511,8 +21591,17 @@ def _session_tool_search_view(session, facts) -> dict:
     CLAUNCH_MCP_SURFACE choice from the session, profile or template env.
     ``surface`` is the resulting MCP surface: an explicit choice in any layer
     wins, otherwise the ENABLE_TOOL_SEARCH value selects legacy or eco.
+
+    A session with a ``settings_snapshot`` (every session after its first
+    launch) reads the snapshot plus its explicit override: template/profile
+    edits made after capture are not shown, because the launch does not apply
+    them either. A session without one (not launched yet, or a pre-upgrade
+    record) shows the live resolution the first launch will freeze.
     """
     sdef = getattr(session, "sdef", None)
+    snapshot = getattr(sdef, "settings_snapshot", None) if sdef is not None else None
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("env"), dict):
+        return _session_tool_search_view_from_snapshot(sdef, snapshot)
     session_env = dict(getattr(sdef, "env", None) or {}) if sdef is not None else {}
     profile_env: dict = {}
     template_env: dict = {}
@@ -24527,6 +24616,19 @@ async def h_session_mcp_surface(request: web.Request) -> web.Response:
     except ValueError as exc:
         return json_error(400, str(exc))
     session = await manager.mcp_surface(request.match_info["name"], value)
+    return json_response(session.info())
+
+
+async def h_session_settings_snapshot_refresh(request: web.Request) -> web.Response:
+    """Explicitly re-resolve a session's settings snapshot and relaunch it.
+
+    The normal lifecycle freezes the snapshot at first launch and replaces it
+    only on a session-definition edit. This action is the person's explicit
+    re-resolution: the current template/profile/provider settings become the
+    new snapshot and the session restarts on it.
+    """
+    manager: SessionManager = request.app["manager"]
+    session = await manager.refresh_settings_snapshot(request.match_info["name"])
     return json_response(session.info())
 
 
