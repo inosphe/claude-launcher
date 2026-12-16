@@ -376,7 +376,7 @@ HISTORY_PRUNE_EVERY = 3600.0
 #: median for a grant's length (claunch-bwzkt).
 ESTIMATE_MIN_SAMPLES = 3
 
-#: The result fields a reporter may attach to a grant, and their types.
+
 def _pid_list(value):
     """A bounded list of pids from a reported result (claunch-brdp5)."""
     if not isinstance(value, (list, tuple)):
@@ -384,6 +384,7 @@ def _pid_list(value):
     return [int(p) for p in value][:200]
 
 
+#: The result fields a reporter may attach to a grant, and their types.
 RESULT_FIELDS = {
     "outcome": str,
     "exit_code": int,
@@ -555,6 +556,17 @@ def _fmt_leftover_process(p: dict) -> str:
     if p.get("cmdline"):
         text += f" ({p['cmdline']})"
     return text
+
+
+def _recorded_pids(rec: dict) -> List[int]:
+    """The pids a leftover record was stored with (for an unreadable table)."""
+    out: List[int] = []
+    for item in rec.get("pids") or []:
+        try:
+            out.append(int(item[0]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return out
 
 
 def leftover_refusal(views: List[dict]) -> str:
@@ -2725,7 +2737,12 @@ class WindowManager:
             fresh: List[Tuple[dict, dict]] = []
             with self._locked():
                 scanned = self._scan_leftovers()
-                changed = len(scanned) != len(self._leftovers)
+                # An unreadable table keeps the records blocking, with the
+                # pids they were recorded with: a failed reading is not proof
+                # that the processes are gone.
+                changed = scanned is not None and len(scanned) != len(self._leftovers)
+                if scanned is None:
+                    scanned = [(rec, _recorded_pids(rec)) for rec in self._leftovers]
                 for rec, live in scanned:
                     view = self._leftover_view(rec, live)
                     views.append(view)
@@ -3098,18 +3115,23 @@ class WindowManager:
         self._save()
         return True
 
-    def _scan_leftovers(self) -> List[Tuple[dict, List[int]]]:
+    def _scan_leftovers(self) -> Optional[List[Tuple[dict, List[int]]]]:
         """``[(record, live pids)]``: a leftover pid counts only while the
         process now holding it has the birth time recorded at the reclaim
         (claunch-iw67w's identity). An unreadable birth time (None) never
         counts: the block is the cautious side, so it is not taken on an
-        unconfirmed process. Read-only."""
+        unconfirmed process. Read-only. None when the process table itself
+        cannot be read: the caller then keeps every record as it is -- one
+        failed reading must not erase the block."""
         from . import memory_guard
 
+        if not self._leftovers:
+            return []
         try:
             _kids, born = memory_guard._table()
         except Exception:
-            born = {}
+            log.warning("window: process table unreadable; leftovers kept as recorded")
+            return None
         out: List[Tuple[dict, List[int]]] = []
         for rec in self._leftovers:
             first: Dict[int, Optional[int]] = {}
@@ -3136,10 +3158,19 @@ class WindowManager:
             "processes": [describe_process(p) for p in live],
         }
 
+    def _leftover_views(self) -> List[dict]:
+        """Active leftovers as status shows them. An unreadable process
+        table keeps every record blocking with the pids it was recorded with
+        (claunch-brdp5 review (a)): a failed reading is not proof of death."""
+        scanned = self._scan_leftovers()
+        if scanned is None:
+            return [self._leftover_view(rec, _recorded_pids(rec)) for rec in self._leftovers]
+        return [self._leftover_view(rec, live) for rec, live in scanned]
+
     @_shared
     def leftovers(self) -> List[dict]:
         """Processes a memory reclaim left alive, with what they are now."""
-        return [self._leftover_view(rec, live) for rec, live in self._scan_leftovers()]
+        return self._leftover_views()
 
     async def _tell_leftover_block(self, rec: dict, view: dict) -> None:
         """Tell the holder's session once that its reclaim leftover is
@@ -3826,8 +3857,7 @@ class WindowManager:
         return {
             "holders": list(self._holders),
             "queue": [self._public(q) for q in self._queue],
-            "leftovers": [self._leftover_view(r, live)
-                          for r, live in self._scan_leftovers()],
+            "leftovers": self._leftover_views(),
             "caps": {"sweep": sweep_cap, "targeted": targeted_cap,
                      "heavy": self._heavy_cap()},
             "max_wait": self.max_wait(),

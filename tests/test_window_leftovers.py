@@ -120,37 +120,107 @@ def test_once_the_leftover_process_ends_new_sweeps_enter(tmp_path, sleeper):
     asyncio.run(run())
 
 
-def test_a_reused_pid_or_unreadable_birth_does_not_block(tmp_path, sleeper, monkeypatch):
-    w = _manager(tmp_path)
+def _table_with(sleeper_pid, born_value):
+    """memory_guard._table with the sleeper's birth time replaced."""
     orig_table = memory_guard._table
 
-    def table_with(born_value):
-        def table():
-            kids, born = orig_table()
-            born = dict(born)
-            born[sleeper.pid] = born_value(born.get(sleeper.pid))
-            return kids, born
+    def table():
+        kids, born = orig_table()
+        born = dict(born)
+        born[sleeper_pid] = born_value(born.get(sleeper_pid))
+        return kids, born
 
-        return table
+    return table
+
+
+def _add_leftover(w, pid, birth, grant_id="g-rec"):
+    """Store a leftover record the way the state file would hold it."""
+    w._leftovers.append({"grant_id": grant_id, "session": "s1", "cls": "targeted",
+                         "at": "t", "pids": [[pid, birth]]})
+    w._save()
+
+
+def test_a_reused_pid_does_not_block(tmp_path, sleeper, monkeypatch):
+    # The reclaim recorded the sleeper's own birth time; the process now on
+    # that pid has another one, so it is not the leftover and does not block.
+    w = _manager(tmp_path)
 
     async def run():
         await _reclaim_leaving(w, sleeper.pid)
         _use(50)
-        # Another process now holds the pid (its birth time differs).
         monkeypatch.setattr(memory_guard, "_table",
-                            table_with(lambda b: 12345 if b is None else b + 1))
-        assert w.status()["leftovers"] == []
-        sweep = await w.acquire("sweep", session="s2", pid=os.getpid())
-        assert sweep["granted"] is True
-        w.release(sweep["grant_id"])
-        # An unreadable birth time is never confirmed alive either.
-        monkeypatch.setattr(memory_guard, "_table", table_with(lambda b: None))
+                            _table_with(sleeper.pid, lambda b: (b or 0) + 1))
         assert w.status()["leftovers"] == []
         sweep = await w.acquire("sweep", session="s2", pid=os.getpid())
         assert sweep["granted"] is True
         w.release(sweep["grant_id"])
 
     asyncio.run(run())
+
+
+def test_an_unreadable_birth_now_does_not_block(tmp_path, sleeper, monkeypatch):
+    # A new record: the birth time was readable at the reclaim and is
+    # unreadable now -- unconfirmed is not alive, so it does not block.
+    w = _manager(tmp_path)
+    orig = memory_guard._table()[1].get(sleeper.pid)
+    assert orig is not None
+    _add_leftover(w, sleeper.pid, orig)
+    _use(50)
+
+    async def run():
+        monkeypatch.setattr(memory_guard, "_table", _table_with(sleeper.pid, lambda b: None))
+        assert w.status()["leftovers"] == []
+        sweep = await w.acquire("sweep", session="s2", pid=os.getpid())
+        assert sweep["granted"] is True
+        w.release(sweep["grant_id"])
+
+    asyncio.run(run())
+
+
+def test_a_record_whose_birth_was_unreadable_never_blocks(tmp_path, sleeper, monkeypatch):
+    # A new record recorded with birth None (the reclaim could not read it),
+    # read as None again now: None == None is still not the same confirmed
+    # process, so the record never blocks even though the pid is alive.
+    w = _manager(tmp_path)
+    assert memory_guard._table()[1].get(sleeper.pid) is not None
+    _add_leftover(w, sleeper.pid, None, grant_id="g-none")
+    _use(50)
+    monkeypatch.setattr(memory_guard, "_table", _table_with(sleeper.pid, lambda b: None))
+
+    async def run():
+        assert w.status()["leftovers"] == []
+        sweep = await w.acquire("sweep", session="s2", pid=os.getpid())
+        assert sweep["granted"] is True
+        w.release(sweep["grant_id"])
+
+    asyncio.run(run())
+
+
+def test_an_unreadable_table_keeps_the_leftovers_blocking(tmp_path, sleeper, monkeypatch):
+    # (a) one failed process-table read must not erase the block.
+    w = _manager(tmp_path)
+    orig = memory_guard._table()[1].get(sleeper.pid)
+    orig_table = memory_guard._table
+
+    async def run():
+        await _reclaim_leaving(w, sleeper.pid)
+        _use(50)
+
+        def broken():
+            raise OSError("snapshot failed")
+
+        monkeypatch.setattr(memory_guard, "_table", broken)
+        views = w.status()["leftovers"]
+        assert [v["pids"] for v in views] == [[sleeper.pid]]
+        refused = await w.acquire("sweep", session="s2", pid=os.getpid())
+        assert refused["granted"] is False and refused["reason"] == "leftover"
+        assert [v["pids"] for v in refused["leftovers"]] == [[sleeper.pid]]
+        # The record survived the failed reading.
+        monkeypatch.setattr(memory_guard, "_table", orig_table)
+        assert [v["pids"] for v in w.status()["leftovers"]] == [[sleeper.pid]]
+
+    asyncio.run(run())
+    assert orig is not None
 
 
 def test_leftovers_persist_across_a_new_manager_and_clear_lets_work_in(tmp_path, sleeper):

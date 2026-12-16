@@ -640,6 +640,7 @@ def _cmd_run(args) -> int:
         finally:
             grant.release()
     started = time.monotonic()
+    leftover: dict = {}
     try:
         try:
             code, leftover = test_window.run_command_report(command, grant.child_env())

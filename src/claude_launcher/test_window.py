@@ -562,7 +562,14 @@ def run_command_report(
     from .daemon import win_job
 
     job = win_job.ProcessJob.create()
-    proc = subprocess.Popen(list(argv), env=env)
+    try:
+        proc = subprocess.Popen(list(argv), env=env)
+    except BaseException:
+        # The command did not start (FileNotFoundError, PermissionError,
+        # ...): nothing was put in the job, so closing it ends nothing.
+        if job is not None:
+            job.close()
+        raise
     if job is not None and not job.assign(proc.pid):
         job.close()      # the OS refused: the tree walk ends it instead
         job = None
