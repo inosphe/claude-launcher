@@ -681,7 +681,7 @@ _SECTION_ARGS = {
 #: Status-returning flow_* tools: every one takes the reply/section selectors.
 _STATUS_TOOLS = ("flow_start", "flow_status", "flow_report", "flow_select", "flow_call",
                  "flow_fork", "flow_approve", "flow_extend", "flow_input",
-                 "flow_collection", "flow_request_move")
+                 "flow_collection", "flow_request_move", "flow_move")
 for _tool in TOOLS:
     if _tool["name"] in _STATUS_TOOLS:
         props = _tool["inputSchema"]["properties"]
@@ -985,9 +985,9 @@ def _foreign_run(args: dict) -> bool:
 
 def call_tool(name: str, args: dict) -> Dict[str, Any]:
     name, args = reply_schema.normalize_call(name, args)
-    if name == "flow_status" and args.get("recall"):
-        return _recall(args)
     v3 = reply_schema.policy()["schema"] == "v3"
+    if name == "flow_status" and args.get("recall"):
+        return _recall_v3(args) if v3 else _recall(args)
     entry = reply_schema.registry_entry(name)
     # claunch-2ybw3.15: the runtime tells the driver's own calls (which show it
     # the run) from everybody else's (whose time moves the clock announces).
@@ -1233,7 +1233,7 @@ def _receipt_wanted_v3(name: str, args: dict, entry: Optional[dict]) -> bool:
         return False
     if args.get("full") or args.get("sections") is not None or args.get("results") is not None:
         return False
-    if name in ("flow_report", "flow_select", "flow_call"):
+    if name in ("flow_report", "flow_select", "flow_call", "flow_move"):
         return True
     return _receipt_wanted(name, args)
 
@@ -1324,14 +1324,18 @@ def write_receipt(name: str, args: dict, payload: Dict[str, Any], *,
                 rec["node"] = args.get("node")
             rec["with"] = args.get("with") if isinstance(args.get("with"), dict) else {}
             out["recorded"] = rec
+        elif name == "flow_move":
+            rec = {"decision": args.get("decision")}
+            if args.get("reason") is not None:
+                rec["reason"] = args.get("reason")
+            out["recorded"] = rec
     out["receipt"] = RECEIPT_NOTE_V3 if v3 else RECEIPT_NOTE
     return out
 
 
-def _recall(args: dict) -> Dict[str, Any]:
-    """flow_status with ``recall`` (claunch-trh9f.2): the current text behind
-    each text id among the run's open tasks and choices, read without a tick
-    -- recalling a text does not move the run."""
+def _recall_parts(args: dict) -> tuple:
+    """The status payload and the ``recall`` answer for this call (read
+    without a tick -- recalling a text does not move the run)."""
     ids = args.get("recall")
     ids = [ids] if isinstance(ids, str) else ids
     if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
@@ -1339,7 +1343,34 @@ def _recall(args: dict) -> Dict[str, Any]:
     cwd, scope, _authority = _where_gate(args)
     with runtime.acting_as(_session()):
         payload = runtime.status(cwd=cwd, scope=scope, tick=False)
-    return reply_delta.recall(payload, ids)
+    return payload, reply_delta.recall(payload, ids), cwd, scope
+
+
+def _recall(args: dict) -> Dict[str, Any]:
+    """flow_status with ``recall`` (claunch-trh9f.2): the current text behind
+    each text id among the run's open tasks and choices, read without a tick
+    -- recalling a text does not move the run."""
+    _payload, answer, _cwd, _scope = _recall_parts(args)
+    return answer
+
+
+def _recall_v3(args: dict) -> Dict[str, Any]:
+    """v3 recall: the same recall answer inside the versioned envelope with
+    ``as_of``/``changed_since_reference`` (the envelope is never bypassed)."""
+    payload, answer, cwd, scope = _recall_parts(args)
+    nxt = reply_next.next_of(payload)
+    base = {
+        "run": payload.get("run"),
+        "scope": payload.get("scope", scope),
+        "status": payload.get("status"),
+        "recall": answer.get("recall"),
+        "of_run": answer.get("of_run"),
+    }
+    try:
+        return reply_schema.wrap_v3(base, args=args, nxt=nxt, session=_session(),
+                                    cwd=cwd, scope=scope)
+    except ValueError as exc:
+        raise runtime.FlowError(str(exc)) from None
 
 
 # A value field longer than this (as JSON) is elided in brief payloads.

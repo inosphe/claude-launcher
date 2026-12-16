@@ -131,12 +131,17 @@ def test_v3_envelope_summary_and_schema_validated_next(project):
     assert len(st["tasks"]) == 1
     task = st["tasks"][0]
     assert task["prompt"].startswith("first for me")
-    assert task["returns"]["type"] == "object"
-    assert task["returns"]["properties"]["value"]["properties"]["n"]["type"] == "integer"
-    assert task["returns"]["properties"]["value"]["required"] == ["n"]
+    task_branches = {b["properties"]["outcome"]["const"]: b
+                     for b in task["returns"]["oneOf"]}
+    assert set(task_branches) == {"ok", "fail"}
+    ok_branch = task_branches["ok"]
+    assert ok_branch["type"] == "object"
+    assert ok_branch["properties"]["value"]["properties"]["n"]["type"] == "integer"
+    assert ok_branch["properties"]["value"]["required"] == ["n"]
     assert task["rules"] and task["rules"][0]["id"] == "careful"
     assert st["next"]["do"] == "report"
-    assert st["next"]["returns"]["type"] == "object"
+    assert {b["properties"]["outcome"]["const"] for b in st["next"]["returns"]["oneOf"]} == {
+        "ok", "fail"}
     # open ids are required arrays even when empty
     assert st["open"]["tasks"] == [task["instance"]]
     assert st["open"]["choices"] == []
@@ -302,6 +307,13 @@ def test_v3_reduce_on_keeps_delta_compaction_uncertain_and_recall(project, monke
     assert reply_schema.validate_next(restarted["next"]) == []
     recalled, err = _call("flow_status", {"recall": [text_id]})
     assert err is None and recalled["recall"][0]["prompt"] == first_text
+    assert recalled["schema"] == "cflow2.mcp.v3"
+    assert recalled["run"] and recalled["scope"] and recalled["status"] == "running"
+    assert recalled["of_run"] == recalled["run"]
+    assert {"observed_at", "state_revision", "run_seq"} <= set(recalled["as_of"])
+    assert recalled["changed_since_reference"] in ("true", "false", "unknown")
+    assert recalled["reference"] in ("reference", "session_last", "unavailable")
+    assert reply_schema.validate_next(recalled["next"]) == []
 
     # compaction detected: full prompt again regardless of the sent set
     def compact_once(*_a):
@@ -318,6 +330,35 @@ def test_v3_reduce_on_keeps_delta_compaction_uncertain_and_recall(project, monke
     assert err is None
     assert uncertain["tasks"][0]["prompt"] == first_text
     assert not uncertain["tasks"][0].get("prompt_omitted")
+
+
+def test_v3_summary_names_active_as_omitted(project):
+    _v3()
+    st, err = _call("flow_start", {"workflow": "demo3"})
+    assert err is None, err
+    assert "active" not in st
+    assert "active" in st["truncated"]["omitted_sections"]
+    full, err = _call("flow_status", {"full": True})
+    assert err is None, err
+    assert full["active"] == st["open"]["tasks"] or full["active"]
+
+
+def test_v3_flow_move_is_registered_as_a_receipt(project):
+    assert reply_schema.registry_policy("flow_move")["registered"] is True
+    assert reply_schema.registry_policy("flow_move")["receipt"] is True
+    tool = next(t for t in cflow2_mcp.TOOLS if t["name"] == "flow_move")
+    assert "sections" in tool["inputSchema"]["properties"]
+    assert "full" in tool["inputSchema"]["properties"]
+    entry = reply_schema.registry_entry("flow_move")
+    assert cflow2_mcp._receipt_wanted_v3("flow_move", {"decision": "approve"}, entry) is True
+    assert cflow2_mcp._receipt_wanted_v3("flow_move", {"decision": "approve", "full": True}, entry) is False
+    rec = cflow2_mcp.write_receipt(
+        "flow_move", {"decision": "approve", "reason": "ok"},
+        {"run": "r1", "status": "running", "scope": "x", "tasks": [], "choices": [],
+         "asks": [], "waits": [], "move_request": {"id": "m1", "decision": "approved"}},
+        v3=True)
+    assert rec["recorded"] == {"decision": "approve", "reason": "ok"}
+    assert rec["move_request"]["id"] == "m1"
 
 
 def test_v3_tools_without_registry_entry_keep_v2_policy(project):
@@ -353,11 +394,30 @@ def test_returns_shorthand_conversion_matches_runtime_validation():
         }
     }
     schema = reply_schema.returns_to_json_schema(returns)
-    assert schema["type"] == "object"
-    val_schema = schema["properties"]["value"]
+    branches = {b["properties"]["outcome"]["const"]: b for b in schema["oneOf"]}
+    assert set(branches) == {"ok", "fail"}
+    ok_branch = branches["ok"]
+    assert ok_branch["type"] == "object"
+    val_schema = ok_branch["properties"]["value"]
     assert set(val_schema["required"]) == {"files", "summary", "count", "ok", "meta", "free", "tip"}
     assert val_schema["properties"]["files"]["type"] == "array"
     assert val_schema["properties"]["ratio"]["anyOf"][1] == {"type": "null"}
+    # fail is always accepted by the engine; its branch accepts any value
+    assert branches["fail"]["properties"]["value"] == {}
+    fail_samples = [None, [], "x", {"reason": "why"}, {"anything": 1}]
+    for sample in fail_samples:
+        errors = runtime.validate_result(returns, "fail", sample)
+        schema_ok = not reply_schema._validate(
+            {"outcome": "fail", "value": sample}, schema, "report")
+        assert not errors and schema_ok, (sample, errors, schema_ok)
+    # a declared fail outcome still checks its fields in both sides
+    returns2 = {"ok": {"n": "int"}, "fail": {"reason": "str"}}
+    schema2 = reply_schema.returns_to_json_schema(returns2)
+    for sample, want in (({"reason": "why"}, True), ({"reason": 1}, False)):
+        errors = runtime.validate_result(returns2, "fail", sample)
+        schema_ok = not reply_schema._validate(
+            {"outcome": "fail", "value": sample}, schema2, "report")
+        assert not errors == want and schema_ok == want, (sample, errors, schema_ok)
 
     samples = [
         {"files": [], "summary": "s", "count": 1, "ok": True, "meta": {}, "free": 3,

@@ -38,9 +38,8 @@ v3 composes the existing reduction devices rather than adding a fifth one:
 ``brief`` still elides result values and settles collections, ``reply_delta``
 still applies the delta/fold passes and the compaction/restart whole-reply
 protocol, ``text_id``/``recall`` still carry prompt and rule text, and
-``write_receipt`` is extended to the three write tools (``flow_report``,
-``flow_select``, ``flow_call``) under v3 instead of growing another receipt
-path.
+``write_receipt`` is extended under v3 to ``flow_report``, ``flow_select``,
+``flow_call`` and ``flow_move`` instead of growing another receipt path.
 """
 
 from __future__ import annotations
@@ -132,6 +131,8 @@ TOOL_REGISTRY: Dict[str, dict] = {
                          default_sections=DEFAULT_SECTIONS),
     "flow_request_move": _entry(receipt=False, summary=_STATUS_SUMMARY,
                                 default_sections=DEFAULT_SECTIONS),
+    "flow_move": _entry(receipt=True, summary=_RECEIPT_SUMMARY,
+                        default_sections=DEFAULT_SECTIONS),
     "flow_delegate": _entry(receipt=True, summary=_RECEIPT_SUMMARY,
                             default_sections=DEFAULT_SECTIONS),
 }
@@ -267,16 +268,27 @@ def returns_to_json_schema(returns: Dict[str, Dict[str, str]]) -> dict:
 
     A report is ``{outcome, value}``: one branch per declared outcome fixes
     the value's fields and required list.  ``fail`` is always accepted by the
-    engine and has no fields unless declared."""
+    engine (with no fields unless declared), so its branch is always present
+    even when the shorthand does not declare it."""
     returns = returns if isinstance(returns, dict) else {}
+    outcomes = list(returns) or ["ok"]
+    if ir.OUTCOME_FAIL not in outcomes:
+        outcomes.append(ir.OUTCOME_FAIL)
     branches = []
-    for outcome in returns or {"ok": {}}:
+    for outcome in outcomes:
+        name = str(outcome)
+        # The engine ignores value for an undeclared fail (and for a fail
+        # declared with no fields), so that branch accepts any value.
+        if name == ir.OUTCOME_FAIL and not returns.get(outcome):
+            val_schema: dict = {}
+        else:
+            val_schema = outcome_schema(returns, name)
         branches.append({
             "type": "object",
             "required": ["outcome", "value"],
             "properties": {
-                "outcome": {"const": str(outcome)},
-                "value": outcome_schema(returns, str(outcome)),
+                "outcome": {"const": name},
+                "value": val_schema,
             },
             "additionalProperties": True,
         })
@@ -779,7 +791,7 @@ def summary(payload: dict, args: dict, entry: dict, nxt: Optional[dict] = None) 
             truncated["result"] = {"total": len(result), "see": _section_note("result")}
     included = {"tasks", "choices", "waits", "verifying", "asks", "loop_limits",
                 "visit_limits", "waiting_window", "move_request", "calls",
-                "delegations", "result", "active"}
+                "delegations", "result"}
     omitted = []
     for key in SELECTABLE_SECTIONS:
         if key in included or key not in payload:

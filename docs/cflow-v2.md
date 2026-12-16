@@ -5036,7 +5036,10 @@ v1로의 폴백은 설정에 없고 소비자가 `runtime.status`를 직접 읽�
 `tasks[].returns`·`next.returns`는 YAML `returns` 단축 표기를 컴파일 단계의 같은
 타입 표(`reply_schema.RETURN_TYPE_SCHEMA`)로 JSON Schema로 바꿔 싣는다. 엔진
 검증(`runtime.validate_result`)도 같은 표를 쓰므로 결과 스키마와 엔진 검증이
-같은 정의에서 나온다.
+같은 정의에서 나온다. 엔진이 선언 없이도 받는 `fail` outcome은 변환 스키마에도
+항상 branch로 포함된다(선언이 없으면 value는 어떤 값이든 받는다). `flow_status`
+의 `recall=[...]` 응답도 v3에서는 예외 없이 이 봉투 안에 `recall`·`of_run`을
+담고 `as_of`를 싣는다(v2 recall 응답 모양은 유지).
 
 **값 규약.** 값 기반 `null`/`[]` 후처리로 필드를 지우지 않는다. 선택 필드는
 값이 없으면 키를 넣지 않고, 필수 배열은 비어 있으면 `[]`로 싣는다. `null`은
@@ -5050,14 +5053,17 @@ v1로의 폴백은 설정에 없고 소비자가 `runtime.status`를 직접 읽�
 정규화한다. regex로 도구 이름을 판별하지 않는다. 미등록 도구(`flow_rule`,
 `flow_asks` 등)는 `reply_schema.DEFAULT_POLICY`에 따라 v2 응답을 그대로 돌려준다.
 `inline_max`는 응답 객체 저장소(5단계, 조건부)가 인라인으로 둘 크기 기준이다.
+`flow_move`(부모가 자식 런의 move/report 요청에 답하는 쓰기 도구)도 v3에서는
+등록되어 receipt로 응답하고 `full`/`sections`/`results` selector 인자를 받는다.
 
 **기본 요약과 `sections`.** v3에서 읽기 도구(`flow_status`, `flow_start`,
 `flow_fork`, `flow_input`, `flow_request_move`)의 기본 응답은 요약이다: 현재
 행동에 필요한 현재 task의 prompt·returns·rules(또는 선택해야 할 choice의 prompt·
 options), 열린 id(`open.tasks/choices/asks/waits/verifying/calls/delegations`),
 waits·asks·loop/visit limit·verifying, 종료·오류 상태(outcome/value/note/reason/
-halted)만 싣는다. `data`·`result`·`collections`·`inputs`·`context` 등 나머지
-섹션은 뺀다. `sections=[...]`는 현재 run 상태에서 요청한 섹션을 통째로 계산해
+halted)만 싣는다. `data`·`result`·`collections`·`inputs`·`context`·`active` 등 나머지
+섹션은 뺀다. 내용이 있는데 빠진 섹션은 구조화된 `truncated.omitted_sections`에
+이름이 오른다. `sections=[...]`는 현재 run 상태에서 요청한 섹션을 통째로 계산해
 싣고, `results=[키]`는 그 result 레코드를 전문으로 싣고, `full=true`는 모든 섹션을
 봉투 안에 싣는다. 오래된 호출 시점 스냅샷은 저장하지 않는다 — `flow_*`에는 응답
 객체 저장소가 없고, 모든 상세 조회는 그 순간의 현재 run 상태를 읽는다. 응답 객체
@@ -5066,8 +5072,8 @@ halted)만 싣는다. `data`·`result`·`collections`·`inputs`·`context` 등 �
 **쓰기 receipt (2단계).** v3에서 `flow_report`·`flow_select`·`flow_call`의 기본
 응답은 receipt다: 기록 결과(`recorded`: node/outcome/value 등), 열린 작업 id
 (`open`), `next`, 그리고 있으면 `called`/`verifying`를 싣는다. `flow_approve`,
-`flow_extend`, `flow_collection`(쓰기), `flow_delegate`(제출)도 기존 receipt 규칙을
-그대로 따르며 봉투로 감싼다. `sections=[...]`·`results=[...]`·`full=true`를 주면
+`flow_extend`, `flow_collection`(쓰기), `flow_delegate`(제출), `flow_move`(부모의 자식 move/report 요청 응답)도 receipt 규칙을
+따르며 봉투로 감싼다. `sections=[...]`·`results=[...]`·`full=true`를 주면
 receipt 대신 현재 상태를 돌려준다. workflow 내부의 `value`·`result`·`call_result`와
 `_next` 계산은 전체 payload를 그대로 쓴다. v3는 `brief`·`shape`·`fold_*`·receipt를
 다시 만들지 않고 그 위에 봉투와 레지스트리 정책만 더한다(축약 계층 단일화).
