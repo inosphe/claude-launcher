@@ -471,6 +471,23 @@ def leftover_line(left) -> str:
     return "자식 남음: pid " + ", ".join(str(p) for p in left)
 
 
+def leftover_processes_line(procs) -> str:
+    """The line for the processes a memory reclaim left alive, as the
+    window's leftover record describes them (pid, image name, command head;
+    claunch-brdp5). ``procs`` are :func:`window.describe_process` answers or
+    bare pids."""
+    parts = []
+    for p in procs or []:
+        if isinstance(p, dict):
+            text = f"pid {p.get('pid')} {p.get('name') or '?'}"
+            if p.get("cmdline"):
+                text += f" ({p['cmdline']})"
+        else:
+            text = f"pid {p}"
+        parts.append(text)
+    return "leftover: " + "; ".join(parts)
+
+
 def holder_notice(holder: dict, pct: float, left=()) -> str:
     """What the holder's session is told when its run was ended. ``left`` are
     descendants still alive after the kill (claunch-iw67w)."""
@@ -629,7 +646,19 @@ class MemoryGuardClock:
         extra = [f"grant: {holder.get('grant_id') or '?'} ({holder.get('cls') or '?'})",
                  f"label: {holder.get('label') or '-'}",
                  f"memory: {pct:.0f}% of physical memory in use"]
+        # claunch-brdp5: the window keeps what the reclaim could not end as a
+        # leftover record (pid, birth time, image name now); the parent's
+        # notice carries those processes by pid and name.
+        procs = []
         if left:
+            with contextlib.suppress(Exception):
+                gid = holder.get("grant_id")
+                for view in self.window.leftovers():
+                    if view.get("grant_id") == gid:
+                        procs = list(view.get("processes") or [])
+        if procs:
+            extra.append(leftover_processes_line(procs))
+        elif left:
             extra.append(leftover_line(left))
         policy = child_signals.receiver_policy(parent_decl)
         sent = False
