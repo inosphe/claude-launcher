@@ -107,7 +107,7 @@ from ..cflow2 import expr as cflow2_expr, frontend as cflow2_frontend
 from ..cflow2 import inputs as cflow2_inputs, ir as cflow2_ir, runtime as cflow2_runtime, store as cflow2_store
 from ..cflow2 import layers as cflow2_layers
 from . import (
-    briefing, cflow_clock, clipty, compaction_state, ctxsize, loops, model_tiers, onboard,
+    briefing, cflow_clock, clipty, compaction_state, ctxsize, key_switch, loops, model_tiers, onboard,
     prompt_presets, prompter, rebrief, session_input, session_packs, status_checks,
 )
 from . import paths
@@ -24273,10 +24273,16 @@ async def h_session_key(request: web.Request) -> web.Response:
     session writes that key into the profile's token file instead of taking
     the pool's next one.
 
+    After the relaunch the session is told ``continue`` (the automatic key
+    switch types the same line, ``key_switch.CONTINUE``): a resumed
+    conversation left alone waits for a person, and the switch was asked for
+    from the modal precisely because nobody is typing there.
+
     Operator-only, like reborrow: which key a session authenticates with is
     the operator's arrangement, and switching it costs a restart.
     """
     manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
     body = await _json_body(request)
     if "key_id" not in body:
         return json_error(
@@ -24286,11 +24292,19 @@ async def h_session_key(request: web.Request) -> web.Response:
     if key_id is not None and not isinstance(key_id, str):
         return json_error(400, "'key_id' must be a key id string or null")
     try:
-        session = await manager.set_key(
-            request.match_info["name"], (key_id or "").strip() or None
-        )
+        session = await manager.set_key(name, (key_id or "").strip() or None)
     except ManagerError as exc:
         return json_error(400, str(exc))
+    # The relaunch succeeded; the rest is courtesy that must not undo it.
+    try:
+        resumed = manager.get(name)
+        await resumed.await_input_ready()
+        await session_input.type_line(resumed, key_switch.CONTINUE)
+    except Exception:  # noqa: BLE001 -- a session that cannot be told is
+        log.warning(  # still switched, and the person sees it on the rail
+            "key switch: %r was switched but 'continue' did not go in", name,
+            exc_info=True,
+        )
     return json_response(session.info())
 
 

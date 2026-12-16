@@ -381,6 +381,9 @@ API 오류 뒤 클라이언트가 재시도하는 동안 그리는 스피너 줄
     사용량을 읽을 수 없는 키는 건너뛴다 — 읽히지 않은 키에는 비교할 최솟값이 없다.
   - 전환은 `SessionManager.set_key`(정의에 핀을 쓰고 재시작)로 하고, 프로세스가
     입력을 받을 수 있게 되면 `continue`를 한 줄 넣는다(`key_switch.CONTINUE`).
+    모달의 수동 키 전환(`POST /api/sessions/<name>/key` → `h_session_key`)도
+    같은 자동 전환과 같은 순서(`await_input_ready` 뒤 `type_line`)로 그 한 줄을
+    넣는다. 타이핑이 실패해도 이미 끝난 전환은 응답에서 성공으로 남는다.
   - 한 fault당 시도 횟수는 설정 키 `daemon.fault_key_switch_retries`(기본 1, 0이면
     전 기능 끔)로 제한한다. 시도 횟수는 세션 디렉터리의 `key-switch.json`에
     fault의 리셋 시각과 함께 남으므로 데몬을 재기동해도 이어진다 — pause 쪽의
