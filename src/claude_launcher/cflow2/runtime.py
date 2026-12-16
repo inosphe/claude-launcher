@@ -913,7 +913,10 @@ def resolve_commits(schema: Dict[str, Any], outcome: str, value: Any, cwd: str) 
         given = out[name].strip()
         if not _COMMIT_SPELLING.match(given):
             raise FlowError(f"field {name!r} must be a commit hash, got {out[name]!r}")
-        code, full, err = _git_answer(cwd, "rev-parse", "--verify", "--quiet",
+        # No --quiet: it suppresses git's "short object ID ... is ambiguous"
+        # on stderr, which is how an ambiguous abbreviation is told apart from
+        # one that names no commit.
+        code, full, err = _git_answer(cwd, "rev-parse", "--verify",
                                       f"{given}^{{commit}}")
         if code != 0 or not re.match(r"^[0-9a-f]{40,64}$", full):
             why = "ambiguous" if "ambiguous" in err else f"not a commit in {cwd}"
