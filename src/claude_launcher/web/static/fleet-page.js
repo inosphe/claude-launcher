@@ -2011,11 +2011,14 @@ globalThis.FleetPage = (() => {
     cell.dataset.key = c.key;
     cell.dataset.state = c.state;
     cell.setAttribute("aria-label", `진행률 ${c.label}`);
+    /* claunch-qy01e: what the cell counts, as a one-sentence tooltip; an
+       answer without it (an older daemon) draws no title. */
+    if (c.title) cell.title = c.title;
     const known = c.done !== null && c.done !== undefined && c.total !== null && c.total !== undefined;
     const pct = known && c.total > 0 ? Math.round((100 * c.done) / c.total) : 0;
     const head = node("div", "fl-pg-head");
     head.appendChild(node("strong", null, c.label));
-    head.appendChild(linkTo(known ? `${c.done}/${c.total}` : (c.note || "—"), c.link, "fl-pg-count"));
+    head.appendChild(linkTo(known ? `${c.done}/${c.total}${c.unit ? ` ${c.unit}` : ""}` : (c.note || "—"), c.link, "fl-pg-count"));
     cell.appendChild(head);
     const track = node("div", "fl-pg-track");
     const fill = node("div", "fl-pg-fill");

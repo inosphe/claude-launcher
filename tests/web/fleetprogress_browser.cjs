@@ -3,7 +3,8 @@
    real browser against a fixture daemon answering the status route the way
    daemon/fleet_status does with ``progress``, in the dark and the light
    theme (theme.js):
-     1. four cells in order 설계·구현·착지·확인, each with its count, a bar
+     1. four cells in order 설계·구현·착지·확인, each with its count and the
+        unit it counts (claunch-qy01e) and its title tooltip, a bar
         filled to that share and a link to its source (gds6's readiness under
         the public address in a new tab, the board's epic, the check card);
      2. the blocker line names the turn and links to where it is decided;
@@ -37,8 +38,10 @@ const cell = (key, label, done, total, over = {}) => ({ key, label, done, total,
   link: "", sub: "", ...over });
 const OK_CELLS = [
   cell("design", "설계", 7, 10, { link: READY, sub: "남음 3 · 제외 1" }),
-  cell("implementation", "구현", 1, 3, { link: READY, sub: "규칙 구현 3/8 · master 밖 1" }),
-  cell("landing", "착지", 1, 6, { link: "#/beads/E", sub: "에픽 E · 진행 2" }),
+  cell("implementation", "구현", 1, 3, { link: READY, sub: "규칙 구현 3/8 · master 밖 1",
+    unit: "전달 실행", title: "구현: gds6 frame마다 생기는 전달 실행 가운데 끝난 것 / 전체 전달 실행" }),
+  cell("landing", "착지", 1, 6, { link: "#/beads/E", unit: "보드 범위", title: "착지: 보드의 범위 이슈",
+    sub: "gds6 범위 1/4 · 직접 작업 0/1 · 그 밖 0/1 · 진행 2 · 다른 milestone으로 이동 1(제외) · 에픽 E" }),
   cell("confirm", "확인", 0, 2, { link: "#fl-hstep-chk", note: "확인 대기" }),
 ];
 const down = (why, error) => [
@@ -166,9 +169,13 @@ const contrastOf = (page, selector) => page.evaluate((sel) => {
         target: c.querySelector("a.fl-pg-count")?.target || "",
         width: c.querySelector(".fl-pg-fill").style.width,
         now: c.querySelector('[role="progressbar"]').getAttribute("aria-valuenow"),
-        sub: c.querySelector(".fl-pg-sub")?.textContent || "" })));
+        sub: c.querySelector(".fl-pg-sub")?.textContent || "", title: c.title })));
       assert.deepEqual(cells.map((c) => c.label), ["설계", "구현", "착지", "확인"]);
-      assert.deepEqual(cells.map((c) => c.count), ["7/10", "1/3", "1/6", "0/2"]);
+      // claunch-qy01e: the unit follows the count; a cell without one keeps the bare count.
+      assert.deepEqual(cells.map((c) => c.count), ["7/10", "1/3 전달 실행", "1/6 보드 범위", "0/2"]);
+      assert.deepEqual(cells.map((c) => c.title), ["", OK_CELLS[1].title, OK_CELLS[2].title, ""],
+        "the title is the cell's own tooltip; none without one");
+      assert.match(cells[2].sub, /^gds6 범위 1\/4 · 직접 작업 0\/1 · 그 밖 0\/1 · 진행 2 · 다른 milestone으로 이동 1\(제외\)/);
       assert.deepEqual(cells.map((c) => c.width), ["70%", "33%", "17%", "0%"]);
       assert.equal(cells[0].now, "70");
       assert.deepEqual(cells.map((c) => c.href), [READY, READY, "#/beads/E", "#fl-hstep-chk"]);
@@ -232,7 +239,7 @@ const contrastOf = (page, selector) => page.evaluate((sel) => {
         assert.equal(await c.locator(".fl-pg-fill").evaluate((f) => f.style.width), "0%");
         assert.equal(await c.locator("a").count(), 0, "a cell gds6 did not answer has no link");
       }
-      assert.equal(await bar.locator('[data-key="landing"] .fl-pg-count').innerText(), "1/6", "the board's cells stay");
+      assert.equal(await bar.locator('[data-key="landing"] .fl-pg-count').innerText(), "1/6 보드 범위", "the board's cells stay");
       const downC = await contrastOf(page, '#fleet-view [data-key="design"] .fl-pg-count');
       assert.ok(downC.ratio >= 3, `${theme}: the down note contrast ${downC.ratio.toFixed(2)} < 3`);
       await redraw({ progress: progress(down("gds6 인증 거절", "HTTP 401"), BLOCKER,

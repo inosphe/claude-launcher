@@ -623,10 +623,49 @@ CHECK_WORD = {"awaiting": "확인 대기", "approved": "승인됨 · 병합 대�
               "unreadable": "읽지 못함"}
 
 
+#: What each progress cell counts (claunch-qy01e, th-16de28 m-de3a1f0c: the
+#: implementation and landing cells count different things, and the screen
+#: did not say so). ``unit`` follows the count; ``title`` is the cell's
+#: one-sentence tooltip.
+CELL_UNIT = {"implementation": "전달 실행", "landing": "보드 범위"}
+CELL_TITLE = {
+    "design": "설계: gds6 기능 가운데 설계가 덮었거나 제외된 기능 / 전체 기능",
+    "implementation": "구현: gds6 frame마다 생기는 전달 실행 가운데 끝난 것 / 전체 전달 실행",
+    "landing": ("착지: 보드의 범위 이슈 가운데 닫힌 것 / 전체 범위 이슈. gds6 범위는 gds6 frame이 "
+                "있는 범위, 직접 작업은 frame 없이 만든 scope:direct 범위, 그 밖은 둘 다 아닌 "
+                "범위이고, 다른 milestone으로 이동한 범위는 수에 들지 않는다"),
+    "confirm": "확인: 사람 확인의 두 단계(승인, 병합) 가운데 끝난 단계 / 2",
+}
+
+
 def _cell(key: str, label: str, done=None, total=None, *, state: str = "ok",
           note: str = "", link: str = "", sub: str = "") -> dict:
     return {"key": key, "label": label, "done": done, "total": total, "state": state,
-            "note": note, "link": link, "sub": sub}
+            "note": note, "link": link, "sub": sub, "unit": CELL_UNIT.get(key, ""),
+            "title": CELL_TITLE.get(key, "")}
+
+
+def _landing_split(state: dict, rows: List[dict]) -> Optional[str]:
+    """The landing cell's three kinds, ``C/T`` each (claunch-qy01e): gds6
+    scopes (a ``frame.*`` frame from ``spec:<name>:frame.*``), direct work
+    (``scope:direct``, no frame) and the rest (shown when there is any), so
+    the three closed counts add up to the cell's own. ``None`` when the rows
+    and the state do not describe the same scopes (no ``direct`` list, a
+    row count that is not ``scopes``): the cell keeps its old line."""
+    if not isinstance(state.get("direct"), list) or len(rows) != int(state.get("scopes") or 0):
+        return None
+    direct = set(state["direct"])
+    split = {"gds6": [0, 0], "direct": [0, 0], "other": [0, 0]}
+    for r in rows:
+        kind = ("gds6" if str(r.get("frame") or "").startswith("frame.")
+                else "direct" if r.get("id") in direct else "other")
+        split[kind][1] += 1
+        split[kind][0] += r.get("status") == "closed"
+    parts = [f"gds6 범위 {split['gds6'][0]}/{split['gds6'][1]}",
+             f"직접 작업 {split['direct'][0]}/{split['direct'][1]}"]
+    if split["other"][1]:
+        parts.append(f"그 밖 {split['other'][0]}/{split['other'][1]}")
+    return " · ".join(parts)
 
 
 def _gds6_cells(got: dict, ws: str, name: str, public: str) -> List[dict]:
@@ -882,11 +921,19 @@ def progress(planner: dict, *, epic: str, state: dict, rows: List[dict], steps: 
         got = read(planner)
     closed = len(state.get("closed") or [])
     total = int(state.get("scopes") or 0)
+    split = _landing_split(state, rows)
+    active = f"진행 {len(state.get('active') or [])}" if state.get("active") else ""
+    # Moved away (LABEL_MOVED, claunch-zgrbz) is outside the count; the words
+    # say so (s1433, claunch-qy01e PLAN approval).
+    moved = (f"다른 milestone으로 이동 {len(state['moved'])}(제외)"
+             if isinstance(state.get("moved"), list) and state["moved"] else "")
+    head = [split] if split else []
     landing = _cell("landing", "착지", closed, total,
                     link=f"#/beads/{urllib.parse.quote(epic, safe='')}" if epic else "",
                     note="" if total else "범위 없음",
-                    sub=f"에픽 {epic}" + (f" · 진행 {len(state.get('active') or [])}"
-                                          if state.get("active") else ""))
+                    sub=" · ".join(x for x in (*head, active, moved, f"에픽 {epic}") if x)
+                    if split is not None else
+                    f"에픽 {epic}" + (f" · {active}" if active else ""))
     step = _step_of(steps)
     cells = _gds6_cells(got, ws, name, public) + [landing, _confirm_cell(step)]
     blocker = None if step is not None and step.get("state") == "landed" else \
