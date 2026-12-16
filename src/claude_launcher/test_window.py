@@ -1462,6 +1462,20 @@ def _await_borrowed(client, answer: dict, cls: str, owner: Optional[str],
         return answer
 
 
+def _stdout_writable(text: str) -> str:
+    """Return *text* safe to write to ``sys.stdout`` without an encoding error."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    errors = getattr(sys.stdout, "errors", None) or "strict"
+    try:
+        text.encode(encoding, errors)
+    except (LookupError, UnicodeEncodeError):
+        try:
+            return text.encode(encoding, "replace").decode(encoding, "replace")
+        except LookupError:
+            return text
+    return text
+
+
 def replay_remote(config, remote: dict, *, result_file: Optional[str] = None) -> None:
     """End this pytest as the borrowed run ended: its output, its junit
     report at this run's ``--junit-xml``, its window result in the result
@@ -1480,7 +1494,7 @@ def replay_remote(config, remote: dict, *, result_file: Optional[str] = None) ->
     capman = config.pluginmanager.get_plugin("capturemanager")
     ctx = capman.global_and_fixture_disabled() if capman is not None else contextlib.nullcontext()
     with ctx:
-        sys.stdout.write(header + "\n" + text + ("" if text.endswith("\n") else "\n"))
+        sys.stdout.write(_stdout_writable(header + "\n" + text + ("" if text.endswith("\n") else "\n")))
         sys.stdout.flush()
     xmlpath = getattr(config.option, "xmlpath", None)
     if xmlpath:
