@@ -42,6 +42,7 @@ from .. import parent_ref
 from .. import transcripts
 from .. import auto_compact as auto_compact_mod
 from .. import codex_mode
+from ..worktree_clone import links
 from ..cflow2 import relocate as slot_relocate
 from . import tree_access, tree_delete
 from . import actors, briefing, codex_sessions, ctxsize, db, harness as harness_mod, pi_sessions
@@ -254,6 +255,15 @@ def sweep_sessions_trash(pid: Optional[int] = None) -> list[Path]:
     for entry in entries:
         parts = entry.name.rsplit(".", 2)
         if len(parts) == 3 and parts[1] == own:
+            continue
+        # A worktree moved here with its session directory no longer matches
+        # its git registration: no removal can judge it, so the tree stays
+        # for a person (claunch-t9ska.17).
+        holding = tree_delete.find_worktrees(entry) \
+            if links.classify(entry) == links.DIR else []
+        if holding:
+            log.warning("archive: %s in the trash holds %d worktree(s), left for a "
+                        "person to check: %s", entry, len(holding), holding[:5])
             continue
         # One call for every kind: a junction in the trash (is_dir() True,
         # is_symlink() False on Windows) goes as a link, its target stays.
@@ -756,6 +766,11 @@ class SessionManager:
         #: session's open gates here (claunch-6vq2m.1); an exit is not a
         #: filing -- a killed or paused session's gates stay open.
         self.filed_hooks: List[Callable[[AnySession, str], None]] = []
+        #: Called with ``(session name, how, kept rows)`` when archive or
+        #: ``clear --logs`` left a session directory in place because a
+        #: registered worktree in it stayed (claunch-t9ska.17): the daemon
+        #: tells a person which paths and why (one notice per pass).
+        self.kept_tree_hooks: List[Callable[[str, str, list], None]] = []
         #: Called with a session once its child is gone for good — whatever
         #: ended it. Registered by whoever has a stake in an ending (the
         #: board sweep, :mod:`claude_launcher.daemon.beads`); not called for
@@ -4247,7 +4262,7 @@ class SessionManager:
             del self._sessions[name]
             line_sync.forget(name)
             if logs:
-                _remove_tree(paths.session_dir(name), "clear --logs")
+                self._take_session_tree(name, paths.session_dir(name), "clear --logs")
             else:
                 thread_notices.drop(name)
         # A clear that drops every exited record legitimately empties the set;
@@ -4513,8 +4528,15 @@ class SessionManager:
         # On the daemon's loop the tree is moved aside and deleted on a worker
         # thread (claunch-4p0st.1.1.1, :func:`_take_session_dir`).
         taken = paths.session_dir(name)
-        cleaned = _take_session_dir(name, taken)
-        if not cleaned:
+        # A registered worktree in the tree (a scope checkout under scratch)
+        # is taken through worktree_remove first, where it lies: moving the
+        # tree aside would part it from its git registration
+        # (claunch-t9ska.17). The bounded look is what the loop can afford.
+        if tree_delete.exists(taken) and tree_delete.may_hold_worktree(taken):
+            cleaned = self._archive_with_worktrees(name, taken)
+        else:
+            cleaned = _take_session_dir(name, taken)
+        if cleaned is False:
             log.warning(
                 "archive of %s left part of %s in place (open file or "
                 "permissions); a later archive tries again", name, taken,
@@ -4525,6 +4547,76 @@ class SessionManager:
                                **({"reason": reason} if reason else {}))
             self._run_filed_hooks(session, "archived")
         return session
+
+    def _take_session_tree(self, name: str, taken: Path, how: str) -> bool:
+        """Remove ``taken`` where it lies, its registered worktrees first
+        (:func:`tree_delete.remove_worktrees`); a worktree that stays keeps
+        the whole directory, reported. Returns whether it is gone."""
+        if not tree_delete.exists(taken):
+            return True
+        kept = tree_delete.remove_worktrees(taken, name)
+        if kept:
+            self._report_kept_tree(name, how, kept)
+            return False
+        _remove_tree(taken, how)
+        return not tree_delete.exists(taken)
+
+    def _archive_with_worktrees(self, name: str, taken: Path):
+        """Archive's clean of a tree that may hold a worktree: the worktrees
+        go through ``worktree_remove`` on a worker thread (a git status each),
+        then -- back on the loop, the session still filed -- the tree moves
+        aside as any other (:func:`_take_session_dir`). A kept worktree keeps
+        the directory, reported; a later archive tries again. Returns
+        ``"deferred"`` on a running loop, else whether the tree is gone."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self._take_session_tree(name, taken, "archive")
+        record = self._sessions.get(name)
+
+        def still_filed() -> bool:
+            current = self._sessions.get(name)
+            return current is record and bool(getattr(current, "archived_at", None))
+
+        def job() -> list:
+            # Asked again here: a respawn between the filing and this thread
+            # owns the directory now, worktrees included.
+            return tree_delete.remove_worktrees(taken, name) if still_filed() else []
+
+        def finish(fut) -> None:
+            try:
+                kept = fut.result()
+            except Exception:  # noqa: BLE001 -- the tree stays, as a refused rename
+                log.exception("archive of %s: taking its worktrees failed", name)
+                return
+            if kept:
+                self._report_kept_tree(name, "archive", kept)
+                return
+            if not still_filed():
+                log.info("archive of %s: the session came back; its directory stays", name)
+                return
+            if not _take_session_dir(name, taken):
+                log.warning("archive of %s left part of %s in place; a later archive "
+                            "tries again", name, taken)
+
+        fut = loop.run_in_executor(None, job)
+        fut.add_done_callback(finish)
+        return "deferred"
+
+    def _report_kept_tree(self, name: str, how: str, kept: list) -> None:
+        """Log, record and hand to :attr:`kept_tree_hooks` the worktrees that
+        kept ``name``'s directory in place."""
+        log.warning("%s of %s: %d worktree(s) stayed, the session directory with them: %s",
+                    how, name, len(kept), [(r["path"], r["code"]) for r in kept[:5]])
+        session = self._sessions.get(name)
+        if session is not None:
+            self.events.record(session, "session_tree_kept",
+                               "세션 디렉터리에 남은 worktree", how=how, kept=kept)
+        for hook in list(self.kept_tree_hooks):
+            try:
+                hook(name, how, kept)
+            except Exception:  # noqa: BLE001 - a hook never breaks the verb
+                log.exception("kept-tree hook %r failed for %s", hook, name)
 
     def _run_filed_hooks(self, session: AnySession, how: str) -> None:
         for hook in list(self.filed_hooks):

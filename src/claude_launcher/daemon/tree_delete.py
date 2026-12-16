@@ -61,3 +61,196 @@ def remove_tree(path, *, what: str = "") -> dict:
 def exists(path) -> bool:
     """Whether anything is at ``path``, a dangling link included."""
     return links.classify(Path(path)) != links.MISSING
+
+
+# -- registered worktrees inside a session tree (claunch-t9ska.17) -----------
+
+#: How deep :func:`may_hold_worktree` looks below the top, and how many
+#: entries it reads before it answers "maybe": the archive asks it on the
+#: event loop, where a full walk of a session tree once held the daemon for
+#: 6.768s (claunch-4p0st.1.1.1). A worktree sits at ``scratch/scope-<id>``
+#: (depth 2) or ``scratch/delayed-sweep-<id>/<n>/checkout`` (depth 4).
+SHALLOW_DEPTH = 4
+SHALLOW_ENTRIES = 1000
+
+#: Why a worktree found in a session tree stayed (the ``code`` of a kept
+#: row): its own :func:`worktree_remove.remove` answer code, or one of these.
+UNPUSHED, NO_REPO = "unpushed", "no_repo"
+
+
+def _gitfile(directory: str) -> bool:
+    """``directory/.git`` is a file naming a ``gitdir:`` -- a linked worktree
+    (or a submodule checkout); read without following a link."""
+    dotgit = os.path.join(directory, ".git")
+    if links.classify(dotgit) != links.FILE:
+        return False
+    try:
+        with open(dotgit, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(16).startswith("gitdir:")
+    except OSError:
+        return False
+
+
+def may_hold_worktree(top) -> bool:
+    """Whether ``top`` may hold a linked worktree: a bounded look (at most
+    :data:`SHALLOW_DEPTH` levels, :data:`SHALLOW_ENTRIES` entries) for a
+    ``.git`` file, links not followed. ``True`` also when the bound is hit
+    before the look finished -- the caller then takes the careful path."""
+    seen = 0
+    level = [os.fspath(top)]
+    for _depth in range(SHALLOW_DEPTH + 1):
+        nxt = []
+        for directory in level:
+            if _gitfile(directory):
+                return True
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            for name in names:
+                seen += 1
+                if seen > SHALLOW_ENTRIES:
+                    return True
+                path = os.path.join(directory, name)
+                if name != ".git" and links.classify(path) == links.DIR:
+                    nxt.append(path)
+        level = nxt
+        if not level:
+            return False
+    return False
+
+
+def find_worktrees(top) -> list:
+    """Every directory under ``top`` (``top`` included) holding a ``.git``
+    file -- a linked worktree -- found without following a link and without
+    descending into one it found."""
+    found = []
+    stack = [os.fspath(top)]
+    while stack:
+        directory = stack.pop()
+        if _gitfile(directory):
+            found.append(directory)
+            continue
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(directory, name)
+            if links.classify(path) == links.DIR:
+                stack.append(path)
+    return sorted(found)
+
+
+def _git(cwd: str, *args: str):
+    import subprocess
+
+    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=60)
+
+
+def _repo_root(path: str) -> str:
+    """The main checkout of the repository ``path`` is a worktree of."""
+    done = _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common = (done.stdout or "").strip()
+    if done.returncode or not common:
+        return ""
+    common_path = Path(common)
+    return str(common_path.parent if common_path.name == ".git" else common_path)
+
+
+def _pushed(path: str) -> bool:
+    """Whether the checkout's HEAD is reachable from a remote-tracking ref."""
+    done = _git(path, "branch", "-r", "--contains", "HEAD")
+    return done.returncode == 0 and bool((done.stdout or "").strip())
+
+
+def remove_worktree(path: str, session: str) -> dict:
+    """Take one linked worktree found in ``session``'s tree through
+    :func:`worktree_remove.remove` -- changes, owner and links judged there.
+    Another session's checkout stays (``session`` is passed); one with no
+    owner record goes only when its HEAD is on a remote as well
+    (``unpushed`` otherwise): a commit only it holds is never lost.
+    Answers ``{"path", "state", "code", "reason"}``."""
+    from .. import worktree_remove
+
+    root = _repo_root(path)
+    if not root:
+        return {"path": path, "state": "kept", "code": NO_REPO,
+                "reason": "its repository cannot be read (git rev-parse failed)"}
+    if not worktree_remove.owner_of(Path(path)) and not _pushed(path):
+        return {"path": path, "state": "kept", "code": UNPUSHED,
+                "reason": "no owner record and its HEAD is on no remote-tracking ref"}
+    done = worktree_remove.remove(root, path, session=session, explicit=True)
+    return {"path": path, "state": done["state"], "code": done.get("code", done["state"]),
+            "reason": done.get("reason", "")}
+
+
+def remove_worktrees(top, session: str) -> list:
+    """:func:`remove_worktree` for every worktree :func:`find_worktrees`
+    finds under ``top``; the rows of those that were not removed."""
+    kept = []
+    for path in find_worktrees(top):
+        try:
+            row = remove_worktree(path, session)
+        except Exception as exc:  # noqa: BLE001 -- a failure keeps the tree, never raises
+            row = {"path": path, "state": "kept", "code": "error", "reason": str(exc)}
+        if row["state"] != "removed":
+            kept.append(row)
+            log.warning("session tree %s: worktree %s kept (%s: %s)", top, path,
+                        row["code"], row["reason"])
+    return kept
+
+
+def notice_text(name: str, how: str, kept: list) -> str:
+    """The notice for a person: which worktrees kept ``name``'s directory
+    and why, at most five listed."""
+    lines = [f"claunch daemon: {how} of {name} left its session directory in place -- "
+             f"{len(kept)} registered worktree(s) in it stayed:"]
+    for row in kept[:5]:
+        lines.append(f"- {row['path']} ({row['code']}: {row['reason']})")
+    if len(kept) > 5:
+        lines.append(f"- ... and {len(kept) - 5} more")
+    lines.append("Check them (`claunch worktree remove <path>` once settled); "
+                 "a later archive tries again.")
+    return "\n".join(lines)
+
+
+def notice_hook(app):
+    """The manager's ``kept_tree_hooks`` callback for this daemon: the
+    session's spawn parent when it is live (through the plan outbox), else a
+    notice card for the user on the session's own thread list -- the
+    recipients :mod:`hold_until_clock` and :mod:`lease_clock` use. One notice
+    per session and set of kept paths (the thread ``ref``)."""
+    import hashlib
+
+    def hook(name: str, how: str, kept: list) -> None:
+        from ..threads import store as thread_store
+
+        manager = app["manager"]
+        text = notice_text(name, how, kept)
+        digest = hashlib.sha1("\n".join(sorted(r["path"] for r in kept)).encode()).hexdigest()[:12]
+        ref = f"session-tree-kept:{name}:{digest}"
+        parent = ""
+        try:
+            parent = str(getattr(manager.get(name).sdef, "parent", None) or "")
+        except Exception:  # noqa: BLE001 -- the record is gone (clear --logs)
+            parent = ""
+        try:
+            alive = parent and not getattr(manager.get(parent), "exited", True)
+        except Exception:  # noqa: BLE001 -- not a session this daemon holds
+            alive = False
+        outbox = app.get("plan_outbox")
+        if alive and outbox is not None:
+            outbox.send(ref, parent, "session-tree-kept", lambda: text)
+            return
+        threads = app.get("threads")
+        if threads is None:
+            log.warning("session tree kept: nobody to tell about %s", name)
+            return
+        if threads.by_ref(name, ref) is not None:
+            return
+        tid = threads.open(name, name, "세션 디렉터리 정리 보류")["thread"]["id"]
+        threads.post(name, tid, f"@{thread_store.USER} {text}", ref=ref)
+
+    return hook
