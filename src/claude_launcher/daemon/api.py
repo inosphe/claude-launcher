@@ -64,6 +64,7 @@ from .. import commit_detail, session_commits
 from .. import beads_db, beads_meta
 from .. import beads_backup
 from . import tree_access
+from . import keepwarm as keepwarm_mod
 from .. import beads_service
 from .. import ghcli, prflow, projects, reposync, reposync_flow, spawn as spawn_mod, store, workspaces
 from .. import workspace_usage
@@ -2316,6 +2317,8 @@ def build_app(
     r.add_get("/api/sessions/{name}/briefing", h_session_briefing)
     r.add_get("/api/sessions/{name}/queued", h_session_queued)
     r.add_get("/api/sessions/{name}/window", h_session_window)
+    r.add_post("/api/sessions/{name}/window-keepwarm", h_session_window_keepwarm)
+    r.add_post("/api/sessions/{name}/keepwarm-timer", h_session_keepwarm_timer)
     r.add_get("/api/sessions/{name}/timers", h_session_timers)
     # Creating the one kind the API owns: a report timer the agent set for
     # itself (daemon/agent_timers.py). The GET above reads every source.
@@ -16959,6 +16962,7 @@ async def _sessions_mutation(request: web.Request, *, names: Sequence[str] = (),
             waking=waking, boot_failed=name in restore_failed)
         if axis is not None:
             info["restart"] = axis
+        _attach_keepwarm(request.app, info, name)
         rows.append(info)
     entry: Dict[str, object] = {"rows": rows}
     try:
@@ -17038,6 +17042,14 @@ EXITED_ROW_AGGREGATES = frozenset({
     "session_reminder", "storage",
 })
 
+def _attach_keepwarm(app, info: dict, name: str) -> None:
+    """Put the keep-warm clock's last view of ``name`` on a session row."""
+    clock = app.get("keepwarm") if hasattr(app, "get") else None
+    view = clock.view(name) if clock is not None else None
+    if view is not None:
+        info["keepwarm"] = view
+
+
 RAIL_FIELDS = {
     "name", "harness", "profile", "cwd", "args", "model", "effort",
     "tools", "restore", "conversation_id", "role", "parent", "borrow",
@@ -17050,6 +17062,10 @@ RAIL_FIELDS = {
     # parent against the rows it happens to hold.
     "parent_not_listed", "parent_state", "parent_off_page",
     "null_token", "issue", "keep_alive", "reminder_paused", "note",
+    # Window keep-warm (claunch-uz50d): the session's explicit choice, its
+    # keep timer, and the clock's derived state (``keepwarm``: TTL, last
+    # model activity, cache-expiry risk) the card's timer and colour read.
+    "window_keepwarm", "keepwarm_until", "keepwarm",
     # The pool key this session is pinned to, or absent. The rail draws the
     # key chip from it and the modal preselects it (claunch-wllke.1).
     "key_id",
@@ -18074,6 +18090,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 )
                 if axis is not None:
                     info["restart"] = axis
+                _attach_keepwarm(request.app, info, name)
             checks = check_digests.get(name)
             if checks:
                 info["status_checks"] = checks
@@ -21817,7 +21834,78 @@ async def h_session_window(request: web.Request) -> web.Response:
     there, and the machine's load in a few numbers. Polled by the terminal
     header's window strip; a read, like ``GET /api/window``."""
     session = _session(request)
-    return json_response(request.app["window"].session_view(session.sdef.name))
+    view = request.app["window"].session_view(session.sdef.name)
+    view["keepwarm"] = _keepwarm_view(request.app, session)
+    return json_response(view)
+
+
+def _keepwarm_view(app, session, *, fresh: bool = False) -> dict:
+    """The keep-warm block of a session (claunch-uz50d): the clock's last
+    view (re-evaluated from the current settings when ``fresh``, after a
+    write), or the settings alone when there is no clock."""
+    clock = app.get("keepwarm")
+    view = None
+    if clock is not None:
+        view = clock.refresh(session) if fresh else clock.view(session.sdef.name)
+    on, source = keepwarm_mod.window_setting(session.sdef)
+    out = dict(view or {})
+    out.setdefault("window_on", on)
+    out["window_source"] = source
+    out["window_explicit"] = getattr(session.sdef, "window_keepwarm", None)
+    out.setdefault("timer_until", getattr(session.sdef, "keepwarm_until", None))
+    out.setdefault("state", "off")
+    out["timer_choices"] = list(keepwarm_mod.TIMER_CHOICES)
+    return out
+
+
+async def h_session_window_keepwarm(request: web.Request) -> web.Response:
+    """Set a session's window keep-warm (claunch-uz50d).
+
+    Body ``{"on": true|false|null}``: null returns it to the
+    template/profile default (``CLAUNCH_WINDOW_KEEPWARM``). Live, no restart.
+    """
+    manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
+    body = await _json_body(request)
+    if "on" not in body:
+        return json_error(400, "pass 'on': true, false or null")
+    raw = body.get("on")
+    on = None if raw is None else keepwarm_mod.parse_flag(raw)
+    if raw is not None and on is None:
+        return json_error(400, "'on' must be true, false or null")
+    session = manager.set_window_keepwarm(name, on)
+    return json_response({**session.info(),
+                          "keepwarm": _keepwarm_view(request.app, session, fresh=True)})
+
+
+async def h_session_keepwarm_timer(request: web.Request) -> web.Response:
+    """Start, extend or stop a session's keep timer (claunch-uz50d).
+
+    Body ``{"minutes": N}`` starts a timer N minutes from now;
+    ``{"minutes": N, "extend": true}`` adds N minutes to a running timer (or
+    starts one); ``{"minutes": 0}`` stops it. A timer ends at most
+    ``keepwarm.TIMER_MAX`` seconds from now.
+    """
+    manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
+    body = await _json_body(request)
+    raw = body.get("minutes")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return json_error(400, "'minutes' must be a number")
+    minutes = float(raw)
+    if not math.isfinite(minutes) or minutes < 0:
+        return json_error(400, "'minutes' must be a finite number, not negative")
+    session = manager.get(name)
+    now = time.time()
+    if minutes == 0:
+        until = None
+    else:
+        current = getattr(session.sdef, "keepwarm_until", None)
+        start = current if (body.get("extend") and current and current > now) else now
+        until = min(start + minutes * 60.0, now + keepwarm_mod.TIMER_MAX)
+    session = manager.set_keepwarm_timer(name, until)
+    return json_response({**session.info(),
+                          "keepwarm": _keepwarm_view(request.app, session, fresh=True)})
 
 
 async def h_session_timers(request: web.Request) -> web.Response:

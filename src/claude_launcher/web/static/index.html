@@ -911,6 +911,20 @@
           <button id="term-archive" class="term-btn" type="button" role="radio" aria-checked="false"
                   title="file this session in the archive: the record stays inspectable and resumable, its captured output, scratch and uploads are deleted — a session still running is ended by this press, after a confirmation">archive</button>
         </span>
+        <!-- Keep-warm timer (claunch-uz50d): for how long the daemon keeps
+             this session's prompt cache warm by typing a short ping while it
+             is idle. The running timer shows on the window strip below the
+             header, with its extend and stop buttons. -->
+        <select id="term-keepwarm" class="term-btn term-keepwarm"
+                aria-label="keep-warm timer"
+                title="keep-warm: while the timer runs, the daemon types a short ping into this idle session before its prompt cache expires (5m or 1h TTL)">
+          <option value="">♨ keep</option>
+          <option value="30">♨ 30m</option>
+          <option value="60">♨ 1h</option>
+          <option value="120">♨ 2h</option>
+          <option value="180">♨ 3h</option>
+          <option value="0">♨ stop</option>
+        </select>
       </span>
       <!-- Text size, and with it the session's grid: bigger glyphs mean fewer
            columns and rows, and that new size is sent to the program. Three
@@ -1710,6 +1724,19 @@
             <label class="check"><input type="checkbox" name="score_goal">
               Track operator reward/penalty feedback</label>
             <p class="wf-note">Both counts start at 0. Each input you send can carry one reward or penalty point. The goal rides the session opening once, then repeats in reminders while enabled.</p>
+            <!-- Window keep-warm (claunch-uz50d): while the session holds or
+                 waits for the measurement window (at most 2 h), the daemon
+                 types a short ping into it when idle so its prompt cache does
+                 not expire. Empty follows CLAUNCH_WINDOW_KEEPWARM in the
+                 template/profile env; changeable later in the detail panel
+                 and on the window strip. -->
+            <label>Window keep-warm
+              <select name="window_keepwarm" class="ws-input"
+                      title="keep this session's prompt cache warm while it waits for or runs a windowed test (at most 2 h)">
+                <option value="">profile default (CLAUNCH_WINDOW_KEEPWARM)</option>
+                <option value="on">on</option>
+                <option value="off">off</option>
+              </select></label>
             <!-- Harness runtime controls have their own layout and wording.
                  Codex is the first specialised panel: its approval and file
                  isolation choices form one two-axis mode, while Claude and

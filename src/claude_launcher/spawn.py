@@ -535,6 +535,22 @@ def check(
         # a child that had it while its siblings did not is not a wider grant.
         child["auto_key_switch"] = bool(request.get("auto_key_switch"))
 
+    if request.get("window_keepwarm") is not None:
+        # Ungated like auto_key_switch: it only says whether the daemon types
+        # a keep-warm ping into this child while it waits for the measurement
+        # window (claunch-uz50d). Unset leaves the template/profile default.
+        # Read like the session route does: bool("false") is True, so a
+        # string "off" from a form or a CLI would have turned it on.
+        from .daemon.keepwarm import parse_flag
+
+        flag = parse_flag(request.get("window_keepwarm"))
+        if flag is None:
+            raise ValueError(
+                "window_keepwarm must be on/off (true/false), not "
+                f"{request.get('window_keepwarm')!r}"
+            )
+        child["window_keepwarm"] = flag
+
     if "model" in request:
         # After the profile re-resolution: a preset names a slot in the
         # CHILD's profile, which is only known now (claunch-yl0to).

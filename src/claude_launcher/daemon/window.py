@@ -3947,6 +3947,35 @@ class WindowManager:
             }
         return None
 
+    @_shared
+    def session_episodes(self) -> Dict[str, float]:
+        """``{session: start}`` for every session of this instance that holds
+        or waits for the window now (claunch-uz50d).
+
+        ``start`` is the earliest wall-clock moment the session's current
+        episode began: a waiter's ``enqueued_at``, a holder's
+        ``requested_at`` (its enqueue time, kept at grant) or else its
+        ``acquired_at``. The keep-warm clock counts its window guarantee from
+        it. A read, like :meth:`status`; it reaps nothing.
+        """
+        out: Dict[str, float] = {}
+        entries = [(h, ("requested_at", "acquired_at")) for h in self._holders]
+        entries += [(q, ("enqueued_at",)) for q in self._queue]
+        for entry, fields in entries:
+            session = entry.get("session")
+            if not session or not self._mine(entry):
+                continue
+            start = None
+            for field in fields:
+                start = _parse_ts(entry.get(field))
+                if start is not None:
+                    break
+            if start is None:
+                continue
+            name = str(session)
+            out[name] = min(out.get(name, start), start)
+        return out
+
     def _brief_holder(self, holder: dict, now: float) -> dict:
         acquired = _parse_ts(holder.get("acquired_at"))
         elapsed = round(max(0.0, now - acquired), 1) if acquired is not None else None

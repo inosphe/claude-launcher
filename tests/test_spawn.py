@@ -1761,3 +1761,20 @@ def test_every_model_prose_names_the_tier_the_gate_accepts(monkeypatch):
     for where, text in gate.items():
         # quoted one way or another ('medium' / `medium`), named either way
         assert "medium" in text, where
+
+
+def test_child_window_keepwarm_travels_only_when_asked():
+    # claunch-uz50d: absent leaves the child on its template/profile default.
+    assert "window_keepwarm" not in spawn.check(_policy(), {}, parent=PARENT, depth=0)
+    child = spawn.check(_policy(), {"window_keepwarm": True}, parent=PARENT, depth=0)
+    assert child["window_keepwarm"] is True
+    child = spawn.check(_policy(), {"window_keepwarm": False}, parent=PARENT, depth=0)
+    assert child["window_keepwarm"] is False
+    # A string "off"/"false" stays off (bool("false") would be True).
+    for text in ("off", "false", "0"):
+        child = spawn.check(_policy(), {"window_keepwarm": text}, parent=PARENT, depth=0)
+        assert child["window_keepwarm"] is False, text
+    child = spawn.check(_policy(), {"window_keepwarm": "on"}, parent=PARENT, depth=0)
+    assert child["window_keepwarm"] is True
+    with pytest.raises(ValueError, match="window_keepwarm"):
+        spawn.check(_policy(), {"window_keepwarm": "maybe"}, parent=PARENT, depth=0)
