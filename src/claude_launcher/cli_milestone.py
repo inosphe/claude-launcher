@@ -517,7 +517,7 @@ def _cmd_gds6(args) -> int:
             "options": pairs, "rules": list(args.rule),
             "feedback": args.feedback, "keep": args.keep, "round": args.round,
             "apply": args.apply, "json": getattr(args, "json", False),
-            "ensure": args.ensure, "ensure_wait": args.ensure_wait,
+            "ensure": getattr(args, "ensure", False), "ensure_wait": getattr(args, "ensure_wait", 0.0),
             "session": args.session or os.environ.get("CLAUNCH_SESSION", "")}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr),
