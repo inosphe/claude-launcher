@@ -10,6 +10,7 @@ agent had no tool to correct the record.
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import textwrap
 
@@ -109,18 +110,36 @@ def test_a_value_that_is_not_a_hash_is_refused(repo, given):
 
 
 def test_an_ambiguous_prefix_is_refused(repo):
-    """Enough commits that two share a 4-character prefix; git cannot pick one."""
+    """Two commits share a 4-character prefix; git cannot pick one.
+
+    The pair is built by hashing commit objects and writing only the two whose
+    prefixes collide: committing until the birthday bound produced a collision
+    used to leave ~30% of runs with none and took minutes on Windows. The loop
+    is bounded by the 65536 four-hex prefixes, so a collision is certain."""
+    head = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    stamp = "1700000000 +0000"
     seen = {}
     pair = None
-    for n in range(400):
-        (repo / "a.txt").write_text(f"{n}\n")
-        _git(repo, "commit", "-q", "-am", f"c{n}")
-        sha = _git(repo, "rev-parse", "HEAD")
-        if sha[:4] in seen:
-            pair = sha[:4]
+    collision = ()
+    for n in range(1 << 17):
+        body = (f"tree {tree}\nparent {head}\n"
+                f"author t <t@example.com> {stamp}\n"
+                f"committer t <t@example.com> {stamp}\n\nc{n}\n").encode()
+        sha = hashlib.sha1(b"commit %d\0" % len(body) + body).hexdigest()
+        prefix = sha[:4]
+        if prefix in seen:
+            pair = prefix
+            collision = (seen[prefix], (sha, body))
             break
-        seen[sha[:4]] = sha
-    assert pair, "no two commits shared a 4-character prefix in 400"
+        seen[prefix] = (sha, body)
+    assert pair, "no two commits shared a 4-character prefix in 131072 tries"
+    for i, (sha, body) in enumerate(collision):
+        written = subprocess.run(
+            ["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=repo,
+            input=body, capture_output=True, check=True).stdout.decode().strip()
+        assert written == sha
+        _git(repo, "update-ref", f"refs/heads/ambiguous-{i}", sha)
     _start(repo)
     with pytest.raises(runtime.FlowError, match="ambiguous"):
         _report(repo, "pr-open", {"tip": pair, "note": "n"})
