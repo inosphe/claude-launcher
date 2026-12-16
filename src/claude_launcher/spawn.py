@@ -533,7 +533,18 @@ def check(
         # usable key of that same pool and type ``continue``. It is the
         # operator's answer about what happens to the child's own faults, and
         # a child that had it while its siblings did not is not a wider grant.
-        child["auto_key_switch"] = bool(request.get("auto_key_switch"))
+        # Read as on/off like window_keepwarm below: bool("false") is True, so
+        # a string from an HTTP body or a form would have turned it on
+        # (claunch-2qrdr).
+        from .daemon.keepwarm import parse_flag
+
+        switch = parse_flag(request.get("auto_key_switch"))
+        if switch is None:
+            raise ValueError(
+                "auto_key_switch must be on/off (true/false), not "
+                f"{request.get('auto_key_switch')!r}"
+            )
+        child["auto_key_switch"] = switch
 
     if request.get("window_keepwarm") is not None:
         # Ungated like auto_key_switch: it only says whether the daemon types
