@@ -146,7 +146,7 @@ def test_milestone_export_passes_the_gate_for_a_person(home, monkeypatch):
                                              "workspace": "ws", "milestone": "M1"})
     ran = []
     monkeypatch.setattr(milestone_gds6, "run",
-                        lambda op, planner, opts, out, err: ran.append(op) or 0)
+                        lambda op, planner, opts, out, err, **k: ran.append(op) or 0)
     assert cli_milestone._cmd_gds6(_export_args()) == 0
     assert ran == ["export"]
 
@@ -197,7 +197,7 @@ def test_decision_verbs_pass_the_gate_for_a_person(sub, home, monkeypatch):
                                              "workspace": "ws", "milestone": "M1"})
     ran = []
     monkeypatch.setattr(milestone_gds6, "run",
-                        lambda op, planner, opts, out, err: ran.append((op, opts["sub"])) or 0)
+                        lambda op, planner, opts, out, err, **k: ran.append((op, opts["sub"])) or 0)
     opts = _decision_args(sub, option=["2"] if sub == "answer" else ["A=a", "B=b"],
                           question="q?", rule=["L-1"])
     assert cli_milestone._cmd_gds6(opts) == 0
@@ -215,7 +215,7 @@ def test_reject_apply_from_a_managed_shell_is_refused_but_the_preview_is_not(
     monkeypatch.setattr(milestone, "planner_of", lambda board, epic: {"server": "http://x.invalid"})
     ran = []
     monkeypatch.setattr(milestone_gds6, "run",
-                        lambda op, planner, opts, out, err: ran.append(opts["apply"]) or 0)
+                        lambda op, planner, opts, out, err, **k: ran.append(opts["apply"]) or 0)
     apply = _decision_args("", op="reject", feedback="x", round=2, apply=True)
     assert cli_milestone._cmd_gds6(apply) == 9
     assert "milestone.reject" in capsys.readouterr().err and ran == []
