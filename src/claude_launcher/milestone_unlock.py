@@ -615,10 +615,12 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
             out["external"].append({"issue": b, "state": state, "result": result,
                                     "action_id": ans.get("action_id")})
             effects.append(f"external:{b}={state}")
-            # dep+ too: revert takes the board's dependency back off when gds6
-            # reverts the external prerequisite (claunch-uxf8y review A).
+            # dep+ only when this call added the board's dependency: revert
+            # takes back what the audit says the call added, never a
+            # dependency that was there before (claunch-uxf8y review A, A2).
+            effects = ([f"dep+{b}"] if b in added else []) + [f"external:{b}={state}"]
             audit = audit_text(ans, reason=reason, caller=caller, approved_by=DEP_RECORD,
-                               effects=[f"dep+{b}", f"external:{b}={state}"])
+                               effects=effects)
             _apply([(f"comments add {scope} <external audit>",
                      lambda audit=audit: board.comment(scope, audit))], ans, audit)
         return effects

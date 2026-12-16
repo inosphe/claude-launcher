@@ -354,3 +354,21 @@ def test_a_refused_gds6_revert_leaves_the_board_dep_in_place(fake, setup):
     assert b.rows["s3"]["blocked_by"] == ["t48"]
     assert writes(b) == before
     assert not any(c.startswith(mu.REVERTED) for c in b.rows["s3"]["comments"])
+
+
+def test_reverting_an_update_leaves_a_board_dep_the_call_did_not_add(fake, setup):
+    # The board already had the dependency (added is empty) and the call only
+    # moved the external prerequisite's state: the audit must not say dep+.
+    b, conn = setup
+    _direct(b, status="closed")
+    b.rows["s3"]["blocked_by"].append("t48")
+    fake.on("POST", EXT, (200, ext_answer("merged", previous={"issue": "t48",
+                                                              "state": "open"})))
+    out = mu.record_prereqs(b, NAME, "s3", ["t48"], reason=REASON, conn=conn, caller="c")
+    assert out["added"] == [] and out["external"][0]["result"] == "updated"
+    audit = next(c for c in b.rows["s3"]["comments"] if c.startswith(mu.ACTION))
+    assert "dep+t48" not in audit and "external:t48=merged" in audit
+    fake.on("POST", "/api/scheduler/actions/act-e/revert", (200, _revert_answer()))
+    mu.revert(b, NAME, "act-e", reason="되돌린다", conn=conn, approved_by="user", caller="c")
+    assert any(p == "/api/scheduler/actions/act-e/revert" for p, _ in posts(fake))
+    assert b.rows["s3"]["blocked_by"] == ["t48"]
