@@ -549,11 +549,11 @@ def test_the_new_exit_codes_are_their_own():
     assert len(new) == 2 and not new & taken
 
 
-def test_an_open_window_of_a_detached_run_names_its_wd_id(monkeypatch):
+def test_an_open_window_of_a_detached_run_names_its_wd_id(monkeypatch, tmp_path):
     from claude_launcher.daemon import window as window_mod
 
     monkeypatch.setenv(window_task.TASK_ENV, "wd-0123456789ab")
-    track = window_mod.clean_track(test_window.run_track(["pytest", "-q"]))
+    track = window_mod.clean_track(test_window.run_track(["pytest", "-q"], cwd=tmp_path))
     assert track["task"] == "wd-0123456789ab"
     line = window_mod.open_window_line({"request_id": "r1", "label": "x", "state": "waiting",
                                         "task": track["task"]})
