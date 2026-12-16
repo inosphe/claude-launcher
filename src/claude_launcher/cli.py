@@ -105,8 +105,8 @@ harness_def = _lazy("daemon.harness")
 # ``register`` actually adds.
 SUBCOMMAND_MODULES = (
     ("cli_sessions", (
-        "a", "attach", "attach-session", "capture-pane", "clear",
-        "clear-sessions", "daemon", "deliver-now", "delivery-hold", "detach",
+        "a", "archive-session", "attach", "attach-session", "capture-pane",
+        "clear", "clear-sessions", "daemon", "deliver-now", "delivery-hold", "detach",
         "handoff", "hold", "keep-alive", "kill-session", "lss",
         "migrate-session", "new", "new-session", "notice", "progress",
         "quick-fork", "reborrow", "rebrief", "reparent", "resize", "respawn",

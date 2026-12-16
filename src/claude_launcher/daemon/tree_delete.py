@@ -245,8 +245,8 @@ def back_reference(directory: str) -> str:
 def _git(cwd: str, *args: str):
     import subprocess
 
-    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=60)
+    return subprocess.run(["git", "--no-optional-locks", "-C", cwd, *args], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=60)
 
 
 def _repo_root(path: str) -> str:
@@ -265,7 +265,53 @@ def _pushed(path: str) -> bool:
     return done.returncode == 0 and bool((done.stdout or "").strip())
 
 
-def remove_worktree(path: str, session: str) -> dict:
+#: The files claunch's own worktree creation writes into a checkout
+#: (claunch-ef0q8). A worktree of a session's own repository -- the
+#: repository sits inside the tree being deleted and has no remote outside
+#: it -- may go with that tree when these are its only untracked files, or
+#: when the checkout itself sits at a strict pytest basetemp artifact path
+#: (:func:`_may_let_go`).
+CLAUDE_CREATED_FILES = (".claunch/worktree.yaml", ".cow-worktree-spec.yaml")
+
+
+def _session_own_repo(root: str, top) -> bool:
+    """Whether ``root`` is a session's own repository for the deletion of
+    ``top`` (claunch-ef0q8): ``root`` is inside ``top`` as written (links
+    not resolved) and its remotes are none or every one inside ``top`` (a
+    remote URL outside, or a config that cannot be read, is not the
+    session's own)."""
+    from .. import worktree_remove
+
+    if not top or not root:
+        return False
+    written = worktree_remove._as_written(top)
+    if not worktree_remove._under(root, written):
+        return False
+    urls = worktree_remove._remote_urls(os.path.join(root, ".git"))
+    if urls is None:
+        return False
+    return all(not worktree_remove._remote_is_outside(u, root, written) for u in urls)
+
+
+def _may_let_go(path: str, top) -> bool:
+    """Whether a worktree of a session's own repository may go with the tree
+    (claunch-ef0q8, s1433 msg-9737cb3fe9c6): no tracked change, and its
+    untracked files are either claunch's own (:data:`CLAUDE_CREATED_FILES`)
+    or the checkout itself sits at a strict pytest basetemp artifact path
+    (:func:`worktree_remove.strict_pytest_artifact`; the mktemp widening
+    does not count here). Anything else -- a tracked change anywhere, or an
+    untracked file outside those shapes -- keeps it."""
+    from .. import worktree_remove
+
+    tracked, untracked, error = worktree_remove._status(Path(path))
+    if error or tracked:
+        return False
+    if worktree_remove.strict_pytest_artifact(path, top):
+        return True
+    return all(rel in CLAUDE_CREATED_FILES for rel in untracked)
+
+
+def remove_worktree(path: str, session: str, top=None) -> dict:
     """Take one linked worktree found in ``session``'s tree through
     :func:`worktree_remove.remove` -- changes, owner and links judged there.
     One whose admin does not name it back stays (``backref``, see
@@ -273,6 +319,13 @@ def remove_worktree(path: str, session: str) -> dict:
     is passed); one with no
     owner record goes only when its HEAD is on a remote as well
     (``unpushed`` otherwise): a commit only it holds is never lost.
+
+    A worktree of a session's own repository (:func:`_session_own_repo`,
+    ``top`` given) goes with the tree when :func:`_may_let_go`: the
+    repository it belongs to is inside ``top`` and is deleted with the same
+    tree (claunch-ef0q8). Any tracked change, or an untracked file outside
+    claunch's own files and a strict pytest artifact path, keeps it as
+    before.
     Answers ``{"path", "state", "code", "reason"}``."""
     from .. import worktree_remove
 
@@ -283,10 +336,11 @@ def remove_worktree(path: str, session: str) -> dict:
     if not root:
         return {"path": path, "state": "kept", "code": NO_REPO,
                 "reason": "its repository cannot be read (git rev-parse failed)"}
-    if not worktree_remove.owner_of(Path(path)) and not _pushed(path):
+    own = _session_own_repo(root, top) and _may_let_go(path, top)
+    if not own and not worktree_remove.owner_of(Path(path)) and not _pushed(path):
         return {"path": path, "state": "kept", "code": UNPUSHED,
                 "reason": "no owner record and its HEAD is on no remote-tracking ref"}
-    done = worktree_remove.remove(root, path, session=session, explicit=True)
+    done = worktree_remove.remove(root, path, session=session, explicit=True, force=own)
     return {"path": path, "state": done["state"], "code": done.get("code", done["state"]),
             "reason": done.get("reason", "")}
 
@@ -297,7 +351,7 @@ def remove_worktrees(top, session: str) -> list:
     kept = []
     for path in find_worktrees(top):
         try:
-            row = remove_worktree(path, session)
+            row = remove_worktree(path, session, top)
         except Exception as exc:  # noqa: BLE001 -- a failure keeps the tree, never raises
             row = {"path": path, "state": "kept", "code": "error", "reason": str(exc)}
         if row["state"] != "removed":

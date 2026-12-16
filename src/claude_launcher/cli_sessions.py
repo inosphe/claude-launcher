@@ -1978,6 +1978,30 @@ def _cmd_wait_for(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_archive_session(args: argparse.Namespace) -> int:
+    """Re-file an already archived session: archive's clean of its directory
+    runs again under the current deletion rules (claunch-ef0q8). Only an
+    archived record is accepted -- filing a live or merely exited session is
+    the web UI's verb, not this one."""
+    client = daemon_client.ensure_running()
+    name = args.session
+    info = client.get(f"/api/sessions/{name}")
+    if not info.get("archived_at"):
+        print(
+            f"session {name!r} is not archived — archive-session only re-judges "
+            "the directory an archived session left behind; archive it in the "
+            "web UI first",
+            file=sys.stderr,
+        )
+        return 1
+    client.post(f"/api/sessions/{name}/archive")
+    print(
+        f"session {name!r} archived again — its directory is cleaned in the "
+        "background if the current rules let it go"
+    )
+    return 0
+
+
 def _cmd_kill_session(args: argparse.Namespace) -> int:
     """End a running session. On one that has already exited this does
     nothing and says so — the record stays, and stays respawnable, because
@@ -4516,6 +4540,14 @@ def register(sub) -> None:
              "is asked to answer 'end' there instead)",
     )
     p_kill.set_defaults(func=_cmd_kill_session_dispatch)
+
+    p_archive = sub.add_parser(
+        "archive-session",
+        help="re-judge an archived session's leftover directory (runs archive's "
+             "clean again under the current deletion rules)",
+    )
+    p_archive.add_argument("session")
+    p_archive.set_defaults(func=_cmd_archive_session)
 
     p_qf = sub.add_parser(
         "quick-fork",

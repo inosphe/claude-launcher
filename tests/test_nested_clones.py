@@ -9,10 +9,12 @@ and judges it (``worktree_remove.clone_verdict``), links never followed:
   commit on a remote-tracking ref -> the clone goes; otherwise it stays.
 * unanchored (no remote, or only remotes inside the tree): a clone under a
   name pytest makes -- a ``popen-gw<N>`` component, or a ``test_<name><N>``
-  directory directly under a pytest basetemp root (a directory whose every
-  entry is a pytest-made name) -- is a test fixture and goes; anywhere else
-  only an empty repository goes -- one with a commit or a change stays as
-  ``unanchored_clone``.
+  or ``tmp_path_factory.mktemp`` name (``repo-templates0``, ``explicit0-wt``;
+  claunch-ef0q8) directly under a pytest basetemp root -- is a test fixture
+  and goes; anywhere else only an empty repository goes -- one with a commit
+  or a change stays as ``unanchored_clone``. A basetemp root holds at least
+  one strict pytest name and at least nine tenths of its entries are strict
+  pytest names (the rest may be mktemp names or a few plain ones).
 
 Real git and real junctions throughout.
 """
@@ -209,6 +211,137 @@ def test_a_popen_worker_directory_is_an_artifact_in_a_mixed_parent(tmp_path):
     done = worktree_remove.delete_directory(top)
     assert done["removed"] is True and done["kept_clones"] == [], done
     assert not clone.exists()
+
+
+def test_the_mktemp_pattern_is_pinned():
+    pattern = worktree_remove.PYTEST_MKTEMP_DIR
+    for name in ("repo-templates0", "dataschema-js0", "explicit0", "explicit0-wt",
+                 "fresh-cut0-wt", "upstream0-clone", "repo-templates12"):
+        assert pattern.match(name), name
+    for name in ("repo-templates", "wt", "work", "scratch", "tree-checkout", "run",
+                 "-wt", "test_dimmed"):
+        assert not pattern.match(name), name
+
+
+@pytest.mark.parametrize("name", [
+    "repo-templates0", "explicit0", "explicit0-wt", "fresh-cut0-wt", "upstream0-clone",
+])
+def test_an_unanchored_clone_under_a_mktemp_name_of_a_basetemp_root_goes(tmp_path, name):
+    """A ``tmp_path_factory.mktemp`` name below a pytest basetemp root is a
+    test fixture too (claunch-ef0q8): the root holds strict pytest names
+    beside it."""
+    top = _session(tmp_path)
+    root = top / "scratch" / "pt3"
+    for n in range(9):
+        (root / f"test_sample{n}0").mkdir(parents=True)
+    clone = _unanchored_clone(root / name / "repo")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is True and done["kept_clones"] == [], done
+    assert not clone.exists()
+
+
+def test_a_user_directory_with_one_test_name_and_numbered_dirs_is_not_a_basetemp(tmp_path):
+    """``test_api1``, ``project2``, ``v3`` in a person's directory are not a
+    pytest basetemp: the strict shape must hold at least nine tenths of the
+    entries, so a clone under ``project2`` with a commit stays (s1433
+    msg-a7e9d8435db6)."""
+    top = _session(tmp_path)
+    root = top / "scratch" / "user"
+    for name in ("test_api1", "project2", "v3"):
+        (root / name).mkdir(parents=True)
+    clone = _unanchored_clone(root / "project2" / "repo")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is False, done
+    assert [r["code"] for r in done["kept_clones"]] == ["unanchored_clone"]
+    assert clone.is_dir()
+
+
+def test_a_numbered_directory_without_a_pytest_name_is_not_a_basetemp_root(tmp_path):
+    """``run1``, ``run2`` are no pytest basetemp: a clone with a commit under
+    one stays (the mktemp pattern alone does not make a root)."""
+    top = _session(tmp_path)
+    root = top / "scratch" / "runs"
+    (root / "run1").mkdir(parents=True)
+    (root / "run2").mkdir()
+    clone = _unanchored_clone(root / "run1" / "repo")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is False, done
+    assert [r["code"] for r in done["kept_clones"]] == ["unanchored_clone"]
+    assert clone.is_dir()
+
+
+def test_a_basetemp_root_may_hold_a_few_plain_names_beside_its_test_dirs(tmp_path):
+    """A test may make one plain ``tree-checkout`` beside its tmp dirs: a root
+    at or above 90% strict names still counts as a basetemp (s1433-u pt3
+    shape), and a clone under one of its ``test_*<N>`` dirs goes."""
+    top = _session(tmp_path)
+    root = top / "scratch" / "pt3"
+    for n in range(9):
+        (root / f"test_sample{n}0").mkdir(parents=True)
+    (root / "tree-checkout").mkdir()
+    clone = _unanchored_clone(root / "test_sample00" / "repo")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is True and done["kept_clones"] == [], done
+    assert not clone.exists()
+
+
+def test_a_root_below_the_strict_ratio_is_not_a_basetemp(tmp_path):
+    """Eight strict names beside two plain ones is 80%: below the guard, so
+    the root is not a basetemp and the clone under its test dir stays."""
+    top = _session(tmp_path)
+    root = top / "scratch" / "mixed"
+    for n in range(8):
+        (root / f"test_sample{n}0").mkdir(parents=True)
+    (root / "notes-a").mkdir()
+    (root / "notes-b").mkdir()
+    clone = _unanchored_clone(root / "test_sample00" / "repo")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is False, done
+    assert [r["code"] for r in done["kept_clones"]] == ["unanchored_clone"]
+    assert clone.is_dir()
+
+
+def test_a_plain_name_in_a_basetemp_root_is_not_an_artifact(tmp_path):
+    """Only strict or mktemp-shaped entries under a basetemp root are test
+    artifacts; a plain ``tree-checkout`` there keeps a clone with a commit."""
+    top = _session(tmp_path)
+    root = top / "scratch" / "pt3"
+    for n in range(9):
+        (root / f"test_sample{n}0").mkdir(parents=True)
+    clone = _unanchored_clone(root / "tree-checkout" / "repo")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is False, done
+    assert [r["code"] for r in done["kept_clones"]] == ["unanchored_clone"]
+    assert clone.is_dir()
+
+
+def test_the_strict_artifact_check_does_not_use_the_mktemp_widening(tmp_path):
+    """``strict_pytest_artifact`` -- the test for a session's own worktree --
+    takes only ``test_*<N>`` under an all-strict basetemp root or a
+    ``popen-gw<N>`` component (s1433 msg-9737cb3fe9c6)."""
+    top = _session(tmp_path)
+    mixed = top / "scratch" / "pt3"
+    for n in range(9):
+        (mixed / f"test_sample{n}0").mkdir(parents=True)
+    mktemp_clone = mixed / "repo-templates0" / "Game"
+    mktemp_clone.mkdir(parents=True)
+    plain = mixed / "test_sample00" / "Game"
+    plain.mkdir()
+    strict_root = top / "scratch" / "pt-strict"
+    strict_clone = strict_root / "test_other0" / "Game"
+    strict_clone.mkdir(parents=True)
+    worker_clone = top / "scratch" / "mixed" / "popen-gw2" / "Game"
+    worker_clone.mkdir(parents=True)
+    written = worktree_remove._as_written(top)
+    assert worktree_remove._pytest_artifact(
+        str(mktemp_clone), written, worktree_remove._basetemp_root, allow_mktemp=True)
+    assert not worktree_remove._pytest_artifact(
+        str(mktemp_clone), written, worktree_remove._basetemp_root_strict, allow_mktemp=False)
+    assert not worktree_remove.strict_pytest_artifact(str(plain), top), (
+        "pt3 is mixed, so its strict-named child is not a strict artifact")
+    assert worktree_remove.strict_pytest_artifact(str(strict_clone), top)
+    assert worktree_remove.strict_pytest_artifact(str(worker_clone), top)
+    assert not worktree_remove.strict_pytest_artifact(str(mktemp_clone), top)
 
 
 def test_an_unanchored_clone_outside_a_test_path_with_commits_is_kept(tmp_path):

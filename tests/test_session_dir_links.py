@@ -464,6 +464,245 @@ def test_an_ownerless_scope_worktree_goes_only_when_its_head_is_on_a_remote(home
     assert paths.session_dir("sz").exists()
 
 
+# -- worktrees of a session's own repository (claunch-ef0q8) -----------------
+
+
+def _own_repo(scratch: Path, rel: str = "pt-all/test_x0/Game") -> Path:
+    """A repository inside the session tree, no remote: a session's own."""
+    repo = scratch / rel
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "user.name", "t")
+    (repo / "README").write_text("r\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-q", "-m", "init")
+    return repo
+
+
+def _own_worktree(repo: Path, wt: Path, *, claunch: bool = False, unpushed: bool = False,
+                  extra: dict | None = None, edit_tracked: str = "") -> Path:
+    """A linked worktree of ``repo`` with no owner record: optionally the
+    files claunch's creation writes, a commit only it holds, other untracked
+    files, or a tracked edit."""
+    _git(repo, "worktree", "add", "-q", "-b", f"scope/{wt.name}", str(wt), "master")
+    if claunch:
+        (wt / ".claunch").mkdir(parents=True, exist_ok=True)
+        (wt / ".claunch" / "worktree.yaml").write_text("k: v\n", encoding="utf-8")
+        (wt / ".cow-worktree-spec.yaml").write_text("k: v\n", encoding="utf-8")
+    if unpushed:
+        (wt / "work.txt").write_text("w\n", encoding="utf-8")
+        _git(wt, "add", "work.txt")
+        _git(wt, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+             "commit", "-q", "-m", "work")
+    for rel, text in (extra or {}).items():
+        f = wt / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text, encoding="utf-8")
+    if edit_tracked:
+        (wt / edit_tracked).write_text("changed\n", encoding="utf-8")
+    return wt
+
+
+@pytest.mark.parametrize("claunch,extra", [
+    (True, {}),                               # claunch's own files only
+    (True, {"notes.txt": "note\n"}),          # strict basetemp artifact path
+    (False, {}),                              # clean, no untracked at all
+])
+def test_archive_takes_a_worktree_of_the_sessions_own_repo(home, tmp_path, claunch, extra):
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch)
+    wt = _own_worktree(repo, repo.parent / "wt" / "js", claunch=claunch, unpushed=True,
+                       extra=extra)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert seen == []
+    assert not paths.session_dir("sz").exists()
+    assert not wt.exists() and not repo.exists()
+
+
+def test_a_worktree_outside_a_basetemp_with_other_files_stays(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch, "work/Game")
+    wt = _own_worktree(repo, scratch / "work" / "wt" / "js", claunch=True, unpushed=True,
+                       extra={"notes.txt": "note\n"})
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "note\n"
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("js", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
+def test_a_tracked_change_keeps_a_session_own_worktree_under_a_basetemp(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch)
+    wt = _own_worktree(repo, repo.parent / "wt" / "js", claunch=True, unpushed=True,
+                       edit_tracked="README")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / "README").read_text(encoding="utf-8") == "changed\n"
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("js", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
+def test_a_remote_outside_the_tree_keeps_a_session_own_worktree(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch)
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "-u", "origin", "master")
+    wt = _own_worktree(repo, repo.parent / "wt" / "js", claunch=True, unpushed=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert wt.is_dir()
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("js", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
+def test_a_remote_inside_the_tree_is_the_sessions_own(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch)
+    remote = scratch / "remotes" / "origin.git"
+    remote.mkdir(parents=True)
+    _git(remote, "init", "-q", "--bare")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "-u", "origin", "master")
+    _own_worktree(repo, repo.parent / "wt" / "js", claunch=True, unpushed=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert seen == []
+    assert not paths.session_dir("sz").exists()
+
+
+def test_the_mktemp_widening_does_not_count_for_a_session_own_worktree(home, tmp_path):
+    """The worktree judgement asks for the strict pytest shape only: a mixed
+    basetemp root that only the mktemp widening reads as one does not let an
+    untracked file go (s1433 msg-9737cb3fe9c6)."""
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    root = scratch / "pt-mix"
+    (root / "test_other0").mkdir(parents=True)
+    (root / "repo-templates0").mkdir()
+    repo = _own_repo(scratch, "pt-mix/repo-templates0/Game")
+    wt = _own_worktree(repo, repo.parent / "wt" / "js", claunch=True, unpushed=True,
+                       extra={"notes.txt": "note\n"})
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "note\n"
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("js", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
+def test_a_worktree_of_a_repository_outside_the_tree_stays(home, tmp_path):
+    """The base repository outside the session tree is another repository's
+    worktree, even when it has no remote and the worktree's only untracked
+    files are claunch's own: kept as unpushed (s1433-bl CHANGES REQUESTED A)."""
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(tmp_path, "outside/Game")
+    wt = _own_worktree(repo, scratch / "work" / "wt" / "js", claunch=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / ".claunch" / "worktree.yaml").exists()
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("js", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
+def test_a_worktree_whose_repository_config_cannot_be_read_stays(home, tmp_path):
+    """A base repository whose config cannot be read is not judged the
+    session's own: kept as unpushed (s1433-bl CHANGES REQUESTED B)."""
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch)
+    wt = _own_worktree(repo, repo.parent / "wt" / "js", claunch=True)
+    os.replace(repo / ".git" / "config", repo / ".git" / "config.bak")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / ".claunch" / "worktree.yaml").exists()
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("js", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
+def test_a_junction_in_a_session_own_worktree_leaves_its_target(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch)
+    wt = _own_worktree(repo, repo.parent / "wt" / "js", claunch=True, unpushed=True)
+    target = _target(tmp_path / "elsewhere")
+    junction(target, wt / "link")
+
+    mgr.archive("sz")
+
+    assert not paths.session_dir("sz").exists()
+    _survived(target)
+
+
+def test_clear_logs_takes_a_worktree_of_the_sessions_own_repo(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    repo = _own_repo(scratch)
+    wt = _own_worktree(repo, repo.parent / "wt" / "js", claunch=True, unpushed=True)
+    seen = _kept_spy(mgr)
+
+    assert mgr.clear(logs=True) == ["sz"]
+
+    assert seen == []
+    assert not paths.session_dir("sz").exists()
+    assert not wt.exists() and not repo.exists()
+
+
 def test_clear_logs_takes_worktrees_first_and_keeps_an_unsaved_one(home, tmp_path):
     from claude_launcher.daemon import paths
 
