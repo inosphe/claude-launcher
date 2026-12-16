@@ -327,6 +327,26 @@ def restart_reason(
     return "\n".join(lines)
 
 
+#: Exit status when a restart hold stopped the restart (claunch-uvm1o); the
+#: same value as ``restart_hold.HOLD_EXIT``, which a test pins.
+HOLD_EXIT = 5
+
+
+def standing_hold(read=None) -> Optional[dict]:
+    """The restart hold that stands now (``claunch daemon restart-hold``), as
+    ``restart_hold.status`` reports it, or None. Best effort: a hold that
+    cannot be read is no hold, which is the behaviour before holds existed."""
+    try:
+        if read is None:
+            from claude_launcher.daemon import restart_hold
+
+            read = restart_hold.status
+        doc = read()
+    except Exception:  # noqa: BLE001 - see the docstring
+        return None
+    return doc if isinstance(doc, dict) and doc.get("active") else None
+
+
 def _restart_command(reason: str = "", *, with_pty_host: bool = False) -> list:
     exe = shutil.which("claunch")
     if exe is None:
@@ -341,7 +361,7 @@ def _restart_command(reason: str = "", *, with_pty_host: bool = False) -> list:
 
 def main(argv: Optional[list] = None, *, run=subprocess.call, check=None,
          jobs=None, deploy=None, sleep=time.sleep,
-         monotonic=time.monotonic) -> int:
+         monotonic=time.monotonic, hold=None) -> int:
     jobs = jobs or running_sweep_jobs
     ap = argparse.ArgumentParser(
         prog="restart_live",
@@ -402,6 +422,17 @@ def main(argv: Optional[list] = None, *, run=subprocess.call, check=None,
     if verdict == deploy_check.SERVING:
         print("no restart needed: the daemon already serves this code")
         return 0
+    # A restart hold (claunch-uvm1o) stops the restart, never the verdict:
+    # the daemon's RestartClock waits for the hold to end and runs this
+    # command again, and the merges that pile up meanwhile go out together.
+    held = standing_hold(hold)
+    if held is not None:
+        print(f"hold: a restart hold stands until {held.get('until')} "
+              f"(session {held.get('session') or '?'}, reason: "
+              f"{held.get('reason') or '-'}); not restarting"
+              + ("" if args.dry_run else
+                 f"; exit {HOLD_EXIT}, the RestartClock runs this again when it ends"))
+        return 0 if args.dry_run else HOLD_EXIT
     host_changed = host_code_stale(check)
     if host_changed is None:
         host_changed = host_code_changed(args.repo, args.branch, args.daemon_json)

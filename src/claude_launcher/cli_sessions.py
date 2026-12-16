@@ -3160,6 +3160,88 @@ def _restart_all_instances(*, with_pty_host: bool = False,
     return 0
 
 
+def _restart_hold_print(doc: dict, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+        return
+    if not doc.get("active"):
+        line = "no restart hold stands"
+        if doc.get("deferred"):
+            line += f" ({doc['deferred']} deferred restart(s) still to go out)"
+        print(line)
+        return
+    print(f"restart hold until {doc.get('until')} "
+          f"(cap {doc.get('cap_at')}, daemon.restart_hold_max "
+          f"{doc.get('max_minutes'):g} min)")
+    for hold in doc.get("holds") or []:
+        print(f"  {hold.get('session') or '(person)'}: until {hold.get('until')}"
+              f" -- {hold.get('reason') or '-'}")
+    if doc.get("deferred"):
+        print(f"deferred restarts waiting: {doc['deferred']}")
+
+
+def _cmd_daemon_restart_hold(args: argparse.Namespace) -> int:
+    """``claunch daemon restart-hold`` (claunch-uvm1o): put up, release or
+    show the time-bounded hold on workflow restarts. Through the daemon's API
+    when one answers -- it raises the dashboard's card -- and on the record
+    file directly when none does (the daemon reopens the card at boot). Any
+    session may hold; ``--release`` removes the caller's own holds, or every
+    hold when a person (no ``CLAUNCH_SESSION``) runs it. There is no flag
+    that lifts a hold to restart now: that is the card's button, a person's."""
+    from .daemon import restart_hold
+
+    session = os.environ.get("CLAUNCH_SESSION", "").strip()
+    if args.until is not None and args.release:
+        print("error: --until and --release contradict each other", file=sys.stderr)
+        return 2
+    if args.until is None and args.reason:
+        print("error: --reason goes with --until", file=sys.stderr)
+        return 2
+    client = daemon_client.connect()
+    try:
+        if args.until is not None:
+            if client is not None:
+                doc = client.post("/api/daemon/restart-hold", {
+                    "until": args.until, "reason": args.reason or "", "session": session,
+                }).get("hold") or {}
+            else:
+                doc = restart_hold.add(restart_hold.parse_until(args.until),
+                                       args.reason or "", session)
+            asked = restart_hold.iso(restart_hold.parse_until(args.until))
+            if not args.json:
+                print(f"restart hold put up: asked until {asked}, "
+                      f"in force until {doc.get('until')}"
+                      + ("" if client is not None else
+                         " (no daemon answered; written to the record, its card "
+                         "opens when the daemon starts)"))
+        elif args.release:
+            if client is not None:
+                answer = client.delete("/api/daemon/restart-hold")
+                removed, doc = answer.get("released", 0), answer.get("hold") or {}
+            else:
+                mine = session or None
+                removed = restart_hold.release(mine)
+                if mine and not removed and restart_hold.holders():
+                    print(f"error: {mine} holds nothing here: only the session that "
+                          "put a hold up, or a person, may release it", file=sys.stderr)
+                    return 1
+                doc = restart_hold.status()
+            if not args.json:
+                print(f"released {removed} hold(s)")
+        else:
+            doc = (client.get("/api/daemon/restart-hold").get("hold") or {}
+                   if client is not None else restart_hold.status())
+    except restart_hold.HoldRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except daemon_client.DaemonClientError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json or args.until is None:
+        _restart_hold_print(doc, as_json=args.json)
+    return 0
+
+
 def _cmd_daemon_token(args: argparse.Namespace) -> int:
     if args.rotate:
         token = runtime_state.rotate_token()
@@ -3230,6 +3312,8 @@ _LIVE_KEYS = (
     # daemon/restart_wait.default_timeout on every await_daemon_restart and
     # by ``claunch sessions`` on every call (claunch-2ybw3.16)
     "restart_wait_timeout",
+    # read by daemon/restart_hold.py on every hold and judgement (claunch-uvm1o)
+    "restart_hold_max",
     "thread_read_context", "thread_guest_tail", "thread_guest_unread",
     "thread_list_excerpt", "thread_reply_brief", "sessions_default_limit",
 )
@@ -3243,8 +3327,11 @@ _LIVE_KEYS = (
 #: host's network; an agent that could turn them off would lift the isolation
 #: its own VM runs under (vm-setup-8s6).
 #: vm_enabled: whether the daemon runs VMs at all is the person's choice.
+#: restart_hold_max: an agent that could raise it would lengthen the restart
+#: holds agents put up past what the person set (claunch-uvm1o).
 _PERSON_ONLY_KEYS = ("reposync_push", "reposync_pause_precard_s",
-                     "vm_softnet", "vm_softnet_block", "vm_enabled")
+                     "vm_softnet", "vm_softnet_block", "vm_enabled",
+                     "restart_hold_max")
 
 
 def _cmd_daemon_config(args: argparse.Namespace) -> int:
@@ -4705,6 +4792,30 @@ def register(sub) -> None:
                      "names the changed files",
             )
         p.set_defaults(func=_cmd_daemon, action=action)
+    p_hold = dsub.add_parser(
+        "restart-hold",
+        help="hold the daemon's workflow restarts until a time (any session "
+             "may); --release removes your own hold",
+        description=(
+            "Hold the restarts the daemon's RestartClock runs for workflows "
+            "(a merge to master) until a time. Restarts asked for meanwhile "
+            "wait and go out once, together, when the hold ends. A hold "
+            "reaches at most daemon.restart_hold_max minutes (default 120) "
+            "from now, and holds that follow one another never reach past "
+            "that from the first. The dashboard shows a card for it; only a "
+            "person, from that card, restarts past a hold. With no option it "
+            "prints the hold that stands."
+        ),
+    )
+    p_hold.add_argument("--until", metavar="TIME", default=None,
+                        help="+90m, +2h, 90 (minutes), or a UTC time such as "
+                             "2026-12-17T03:30:00Z")
+    p_hold.add_argument("--reason", metavar="TEXT", default=None,
+                        help="why; shown on the dashboard's card")
+    p_hold.add_argument("--release", action="store_true",
+                        help="remove your session's holds (a person's shell: every hold)")
+    p_hold.add_argument("--json", action="store_true", help="print the record as JSON")
+    p_hold.set_defaults(func=_cmd_daemon_restart_hold)
     p_token = dsub.add_parser("token", help="print the API/web login token")
     p_token.add_argument("--rotate", action="store_true", help="generate a new token")
     p_token.set_defaults(func=_cmd_daemon_token)

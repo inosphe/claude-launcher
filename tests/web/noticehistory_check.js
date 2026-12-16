@@ -230,7 +230,7 @@ function build(opts) {
   const apiCalls = [];
   const apiBodies = [];
   const gate = { restart: null, goto: [], reposync: [], nudges: [], meshjoin: [],
-                 spawn: [], resume: [], kill: [], adopt: [], execute: [] };
+                 spawn: [], resume: [], kill: [], adopt: [], execute: [], hold: null };
   const apiStub = async (p, opts) => {
     apiCalls.push(p);
     if (opts && opts.body) apiBodies.push([p, JSON.parse(opts.body)]);
@@ -239,6 +239,13 @@ function build(opts) {
         p === "/api/cflow2/move/resolve" || p === "/api/cflow2/extend" ||
         p === "/api/cflow/approve") return answer({ ok: true });
     if (p === "/api/daemon/restart-request") return answer({ request: gate.restart });
+    // The restart hold (claunch-uvm1o): its card's one button is a person's
+    // restart; pressing it ends the hold.
+    if (p === "/api/daemon/restart-hold") return answer({ hold: gate.hold });
+    if (p === "/api/daemon/restart-hold/override") {
+      gate.hold = null;
+      return answer({ ok: true, restarting: true });
+    }
     if (p === "/api/cflow/goto-requests") return answer({ requests: gate.goto });
     if (p === "/api/reposync/requests") return answer({ requests: gate.reposync });
     if (p === "/api/flow-nudges") return answer({ requests: gate.nudges });
@@ -325,7 +332,7 @@ function build(opts) {
     // (claunch-0a5nk.1.1: the first answer's requests are kept quiet).
     (o.unprimed ? "" : "\nfor (const s of NOTICE_SOURCES) gateFirstLoadPrimed.add(s.id);") +
     "\nreturn {notify, refreshRestartGate, refreshGotoGate, refreshReposyncGate, runGateSync," +
-    " refreshNudgeGate, refreshMeshJoinGate, noticeGatePoll," +
+    " refreshNudgeGate, refreshMeshJoinGate, refreshRestartHold, noticeGatePoll," +
     " refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate, refreshExecuteGate," +
     " noticePanelToggle, noticeHistory, qaNoticeSync, threadNoticeSync, threadNoticeClear," +
     " threadNudgeSync," +
@@ -2379,6 +2386,11 @@ function gotoRec(rec) {
          items: ["ask: landing-review"], message: "recommended", status: "pending" }]; },
        (w) => w.api.refreshNudgeGate()],
       ["ask", "ask2-kk", () => {}, (w) => w.api.runGateSync([askRec()], [])],
+      ["hold", "1800000000.0",
+       (w) => { w.gate.hold = { active: true, id: "1800000000.0", session: "s3",
+         until: new Date(BASE + 3600000).toISOString(), reason: "measuring",
+         deferred: 2 }; },
+       (w) => w.api.refreshRestartHold()],
     ];
     for (const [type, rid, seed, poll] of KINDS) {
       const w = build();

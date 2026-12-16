@@ -929,6 +929,14 @@ async def _serve(
     timer_clock.start()
     checklist_clock = cflow_clock.ChecklistClock(manager)
     checklist_clock.start()
+    # A restart hold survives this boot (claunch-uvm1o): its card reopens
+    # from the file. The restarts it deferred are what this boot is, so the
+    # deferrals go -- before the clock claims anything new.
+    from . import restart_hold
+    try:
+        restart_hold.on_boot()
+    except Exception:  # noqa: BLE001 -- a hold record must not stop a boot
+        log.exception("restart hold: boot settle failed")
     restart_clock = cflow_clock.RestartClock(manager, boot_id=app["boot_id"])
     restart_clock.start()
     # What restart commands left running, kept current for the session

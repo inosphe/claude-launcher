@@ -82433,6 +82433,9 @@ const NOTICE_SOURCES = [
   { id: "restart", label: "daemon restart requests", gate: true,
     deadline: "approves itself at its deadline",
     refresh: () => refreshRestartGate(), row: noticeRowRestart },
+  { id: "hold", label: "daemon restart holds (claunch daemon restart-hold)", gate: true,
+    deadline: "ends by itself at its time; the deferred restarts then go out once",
+    refresh: () => refreshRestartHold(), row: noticeRowHold },
   { id: "goto", label: "run move requests", gate: true,
     deadline: "approves itself at its deadline",
     refresh: () => refreshGotoGate(), row: noticeRowGoto },
@@ -87168,6 +87171,105 @@ async function refreshReposyncGate() {
       dismissNotice(key);
     }
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* the restart hold: workflow restarts wait until a time              */
+/* ------------------------------------------------------------------ */
+/* `claunch daemon restart-hold --until <time> --reason ...` (any session,
+   daemon/restart_hold.py, claunch-uvm1o) holds the daemon's workflow
+   restarts. The card says who holds it, until when and why, and how many
+   deployments wait on it; it is one card for the whole series (its id is
+   the series' first hold), redrawn as that count moves, and it goes when
+   the hold ends. Its one button is a person's restart: the override route
+   takes the login cookie only, so no agent reaches it. */
+const NOTICE_HOLD = "restart-hold";
+
+function holdClock(iso) {
+  const at = new Date(iso);
+  return isNaN(at.getTime()) ? String(iso || "?") : at.toLocaleTimeString();
+}
+
+function holdTitle(rec) {
+  return `재기동 보류: ${rec.session || "(사람)"}, ${holdClock(rec.until)}까지` +
+    ((rec.reason || "").trim() ? `, 이유: ${rec.reason.trim()}` : "");
+}
+
+function holdSub(rec) {
+  const n = Number(rec.deferred) || 0;
+  return n
+    ? `배포 ${n}건 대기 중, ${holdClock(rec.until)}에 재기동 예정`
+    : `대기 중인 배포 없음 · 보류는 ${holdClock(rec.until)}에 끝남`;
+}
+
+async function restartHoldOverride(btn) {
+  if (!confirm("보류를 모두 해제하고 지금 데몬을 재기동합니다. 연결된 모든 세션의 턴이 끊깁니다.")) {
+    return false;
+  }
+  return gatePost("/api/daemon/restart-hold/override", btn);
+}
+
+function noticeRowHold(row, head, actions, rec) {
+  head.appendChild(el("span", "notice-title", holdTitle(rec)));
+  row.appendChild(head);
+  row.appendChild(el("div", "notice-sub", holdSub(rec)));
+  actions.appendChild(noticePanelButton(
+    "무시하고 지금 재기동", "approve",
+    "a person's restart: every hold goes and the daemon restarts now",
+    async (btn) => {
+      if (await restartHoldOverride(btn)) refreshRestartHold();
+    }
+  ));
+}
+
+async function refreshRestartHold() {
+  const host = $("notices");
+  if (!host) return;
+  let body;
+  try {
+    body = await (await api("/api/daemon/restart-hold")).json();
+  } catch {
+    return;
+  }
+  const hold = body && body.hold ? body.hold : null;
+  const rec = hold && hold.active ? Object.assign({}, hold, { id: String(hold.id || "hold") }) : null;
+  const pending = rec ? [rec] : [];
+  if (rec) gateHistoryOpen("hold", rec.id, holdTitle(rec), holdSub(rec));
+  gateHistorySync("hold", pending, pending);
+  if (!rec || gateCardAside("hold", rec.id)) {
+    dismissNotice(NOTICE_HOLD);
+    return;
+  }
+  let card = notices.get(NOTICE_HOLD);
+  if (!card || !card.node.isConnected || card.rid !== rec.id) {
+    dismissNotice(NOTICE_HOLD);
+    const node = el("div", "notice warn gate hold");
+    const title = el("div", "notice-title hold-title");
+    const sub = el("div", "notice-sub hold-sub");
+    const actions = el("div", "gate-actions");
+    const now = el("button", "wf-btn approve hold-override", "무시하고 지금 재기동");
+    now.title = "a person's restart: every hold goes and the daemon restarts now " +
+      "(only the dashboard can press this)";
+    now.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (await restartHoldOverride(now)) dismissNotice(NOTICE_HOLD);
+    });
+    actions.appendChild(now);
+    actions.appendChild(gateAsideActions("hold", rec.id, NOTICE_HOLD,
+      "close this card only — the hold stands until its time; the bell keeps " +
+      "it in the notification history"));
+    node.appendChild(title);
+    node.appendChild(sub);
+    node.appendChild(actions);
+    noticeCardAdd(host, node, gateSeenAt("hold", rec.id));
+    notices.set(NOTICE_HOLD, { node, timer: null, rid: rec.id });
+    card = notices.get(NOTICE_HOLD);
+  }
+  // Redrawn every poll: the count of waiting deployments and the end move.
+  const title = card.node.querySelector(".hold-title");
+  const sub = card.node.querySelector(".hold-sub");
+  if (title) title.textContent = holdTitle(rec);
+  if (sub) sub.textContent = holdSub(rec);
 }
 
 /* ------------------------------------------------------------------ */
