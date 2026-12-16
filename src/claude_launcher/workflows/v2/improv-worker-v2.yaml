@@ -4331,8 +4331,12 @@ nodes:
       · rerun: 그 실행을 멈추고(pid로 kill) 같은 tip을 분리 워크트리
         (`claunch worktree create <세션>-rerun-<tip 앞 8자> --detach --start <tip>
         --json`, 경로는 답의 `path`)에서 targeted-test의 결과 대기 실행
-        형식으로 다시 띄운다. 그 워크트리는 실행이 끝나 수집된 뒤
-        `claunch worktree remove <경로>`로 지운다. `flow_collection
+        형식으로 다시 띄운다. create가 그 이름이 이미 있다고
+        거절하면(앞 실행이 지우기 전에 끊겼다) 그 경로를 `claunch worktree remove
+        <경로>`로 지우고 한 번만 다시 만든다. remove도 거절되면 멈추고 그 이유를
+        보고한다. `--reuse`로 앞 실행의 체크아웃을 이어 쓰지 않는다.
+        그 워크트리는 실행이 끝나 수집된 뒤 `claunch worktree remove <경로>`로
+        지운다. `flow_collection
         set`으로 done·pid를 새 값으로 바꾸고 status는 running으로 둔다.
         lost 항목은 살아 있는 pid가 없을 수 있으니 그때는 띄우기만 한다.
       · drop: `flow_collection set`으로 status dropped. 항목의 이슈에
@@ -4421,7 +4425,10 @@ nodes:
       정한 도구로 다시 띄운다 — `targeted`(또는 옛 항목)는 같은 tip을
       분리 워크트리(`claunch worktree create <세션>-rerun-<tip 앞 8자> --detach
       --start <tip> --json`, 경로는 답의 `path`)에서 changed_tests의 결과 대기
-      실행 형식으로, `preview`는 같은
+      실행 형식으로(create가 그 이름이 이미 있다고
+      거절하면(앞 실행이 지우기 전에 끊겼다) 그 경로를 `claunch worktree remove
+      <경로>`로 지우고 한 번만 다시 만든다. remove도 거절되면 멈추고 그 이유를
+      보고한다. `--reuse`로 앞 실행의 체크아웃을 이어 쓰지 않는다.), `preview`는 같은
       분리 워크트리를 `tools/preview_land.py --worktree --base <target_ref>`로
       잰다(--expect-base는 항목의 target_tip). done·pid를 새 값으로, status를
       running으로 set한다. tip이 아직 없는 항목(마감 전에 lost)은 브랜치 끝을
@@ -4916,7 +4923,11 @@ nodes:
       · 그 비교가 없는 저장소에서는 실패한 node id만 분리 워크트리(`claunch worktree
         create <세션>-base-<base_hash 앞 8자> --detach --start <base_hash> --json`,
         경로는 답의 `path`)에서 같은 명령으로 돌려 가르고, 돌린 것을 보고에 적는다.
-        다 돌린 뒤 `claunch worktree remove <경로>`로 지운다.
+        create가 그 이름이 이미 있다고
+        거절하면(앞 실행이 지우기 전에 끊겼다) 그 경로를 `claunch worktree remove
+        <경로>`로 지우고 한 번만 다시 만든다. remove도 거절되면 멈추고 그 이유를
+        보고한다. `--reuse`로 앞 실행의 체크아웃을 이어 쓰지 않는다. 다 돌린 뒤
+        `claunch worktree remove <경로>`로 지운다.
       · 빼야 하는 테스트는 손으로 pytest를 치지 않고 도구에 `--deselect <nodeid>`
         (반복 가능) 또는 `--known-failures <파일>`(줄마다 node id, `#` 주석)로 준다.
       · 보고: `failed`=전체 실패 수, `new_failed`=새 실패 수, `preexisting`=기존 실패
@@ -7890,7 +7901,11 @@ nodes:
              claunch worktree create <세션>-self-merge --detach --start <T> --plain --json
              git -C <답의 path> merge --no-ff <브랜치>
            `--plain`은 git만 읽는 체크아웃이라는 용도 선언이다 — 저장소의
-           worktree.yaml 규칙을 바꾸지 않는다.
+           worktree.yaml 규칙을 바꾸지 않는다. create가 그 이름이 이미 있다고
+           거절하면(앞 실행이 지우기 전에 끊겼다) 그 경로를 `claunch worktree remove
+           <경로>`로 지우고 한 번만 다시 만든다. remove도 거절되면 멈추고 그 이유를
+           보고한다. `--reuse`로 앞 실행의 체크아웃을 이어 쓰지 않는다.
+           앞 실행의 머지 상태가 남은 체크아웃은 이번 머지 결과를 오염시킨다.
            behind=0이므로 충돌하지 않는다. 충돌하면 그 자체가 T가 고정되지
            않았다는 뜻이다 — `merge --abort` 뒤 moved.
         2) 대상 브랜치를 체크아웃한 작업 트리가 있으면 그 트리가 깨끗한지
