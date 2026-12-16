@@ -20,7 +20,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import threading
 import time
@@ -44,7 +43,7 @@ from .. import transcripts
 from .. import auto_compact as auto_compact_mod
 from .. import codex_mode
 from ..cflow2 import relocate as slot_relocate
-from . import tree_access
+from . import tree_access, tree_delete
 from . import actors, briefing, codex_sessions, ctxsize, db, harness as harness_mod, pi_sessions
 from . import progress as progress_mod
 from . import line_sync, paths, pty_backend, search_records, session_events, session_input, session_states, spawn_events, thread_notices, vm_guard
@@ -222,14 +221,16 @@ def _same_registry_stamp(cached: tuple, stamp: tuple) -> bool:
     return cached[0] is stamp[0] and cached[1] == stamp[1]
 
 
-def _remove_tree(path: Path) -> None:
-    """Delete ``path`` and everything under it, ignoring what will not go."""
-    shutil.rmtree(path, ignore_errors=True)
-    if path.exists():
-        log.warning(
-            "archive: part of %s stayed in place after removal (open file or "
-            "permissions)", path,
-        )
+def _remove_tree(path: Path, what: str = "archive") -> None:
+    """Delete ``path`` and everything under it, ignoring what will not go.
+
+    A link anywhere in it -- ``scratch/scope-<id>`` as a junction to a
+    registered worktree (claunch-t9ska.13) -- is removed as itself and its
+    target stays: :func:`tree_delete.remove_tree` walks with
+    ``worktree_clone.links.classify``, not ``shutil.rmtree``. It logs what
+    stayed in place.
+    """
+    tree_delete.remove_tree(path, what=what)
 
 
 def sweep_sessions_trash(pid: Optional[int] = None) -> list[Path]:
@@ -254,14 +255,10 @@ def sweep_sessions_trash(pid: Optional[int] = None) -> list[Path]:
         parts = entry.name.rsplit(".", 2)
         if len(parts) == 3 and parts[1] == own:
             continue
-        if entry.is_dir() and not entry.is_symlink():
-            _remove_tree(entry)
-        else:
-            try:
-                entry.unlink()
-            except OSError:
-                log.warning("archive: could not remove %s from the trash", entry)
-        if not entry.exists():
+        # One call for every kind: a junction in the trash (is_dir() True,
+        # is_symlink() False on Windows) goes as a link, its target stays.
+        _remove_tree(entry)
+        if not tree_delete.exists(entry):
             removed.append(entry)
     if removed:
         log.info("archive: removed %d tree(s) left in %s", len(removed), root)
@@ -285,13 +282,13 @@ def _take_session_dir(name: str, taken: Path) -> bool:
     tries again, as before. Without a running loop (the CLI, plain tests)
     the deletion runs inline: there is no loop to hold.
     """
-    if not taken.exists():
+    if not tree_delete.exists(taken):
         return True
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         _remove_tree(taken)
-        return not taken.exists()
+        return not tree_delete.exists(taken)
     trash_root = paths.sessions_trash_root()
     moved = trash_root / f"{name}.{os.getpid()}.{time.monotonic_ns()}"
     try:
@@ -4250,7 +4247,7 @@ class SessionManager:
             del self._sessions[name]
             line_sync.forget(name)
             if logs:
-                shutil.rmtree(paths.session_dir(name), ignore_errors=True)
+                _remove_tree(paths.session_dir(name), "clear --logs")
             else:
                 thread_notices.drop(name)
         # A clear that drops every exited record legitimately empties the set;

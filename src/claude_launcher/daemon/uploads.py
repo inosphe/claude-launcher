@@ -40,13 +40,12 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-from . import paths
+from . import paths, tree_delete
 
 #: A file's default size ceiling, in bytes; ``daemon.upload_max_bytes``
 #: overrides it (read on every upload). The body is streamed to disk, so the
@@ -135,9 +134,11 @@ def _sweep(folder: Path, ttl: float, now: float) -> List[str]:
         return gone
     for old in folder.iterdir():
         try:
-            if now - old.stat().st_mtime > ttl:
-                shutil.rmtree(old) if old.is_dir() else old.unlink()
-                gone.append(old.name)
+            # lstat: a link's own age, and a link goes as itself with its
+            # target kept (claunch-t9ska.13)
+            if now - old.lstat().st_mtime > ttl:
+                if tree_delete.remove_tree(old, what="uploads sweep")["removed"]:
+                    gone.append(old.name)
         except OSError:
             continue  # another upload swept it first, or it is in use
     return gone
@@ -176,7 +177,7 @@ class Writer:
         try:
             self._fh.close()
         finally:
-            shutil.rmtree(self.dir, ignore_errors=True)
+            tree_delete.remove_tree(self.dir, what="upload abort")
 
 
 def stage_writer(name: str) -> Writer:

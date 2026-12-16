@@ -168,3 +168,157 @@ def test_describe_counts_a_link_and_does_not_walk_its_target(tmp_path):
     row = br.describe(tree)
 
     assert row["files"] == 2  # a.txt and the link entry, not the two markers
+
+
+# -- sessions/<name>: archive, the trash sweep, clear --logs -----------------
+
+
+def _manager():
+    from claude_launcher.daemon.manager import SessionManager
+
+    return SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+
+
+def _dead(mgr, name: str):
+    from claude_launcher.daemon.harness import SessionDef
+    from claude_launcher.daemon.session import DeadSession
+
+    record = DeadSession(SessionDef(name=name, harness="claude", cwd="C:/work"), exit_code=0)
+    mgr._sessions[name] = record
+    return record
+
+
+def _linked_session_dir(name: str, target: Path) -> Path:
+    """``sessions/<name>`` with a log, a scratch file and the scope junction."""
+    from claude_launcher.daemon import paths
+
+    taken = paths.session_dir(name)
+    scratch = paths.session_scratch_dir(name)
+    scratch.mkdir(parents=True, exist_ok=True)
+    (taken / "output.log").write_text("log\n", encoding="utf-8")
+    (scratch / "a.txt").write_text("x", encoding="utf-8")
+    junction(target, scratch / "scope-x-5tq.45")
+    return taken
+
+
+def test_archive_inline_removes_the_scope_junction_and_keeps_the_worktree(home, tmp_path):
+    from claude_launcher.daemon import manager as manager_mod
+
+    repo, worktree = _registered_worktree(tmp_path)
+    taken = _linked_session_dir("w2", worktree)
+
+    assert manager_mod._take_session_dir("w2", taken) is True  # no running loop: inline
+
+    assert not taken.exists()
+    _still_registered(repo, worktree)
+
+
+def test_archive_on_the_loop_removes_the_moved_tree_and_keeps_the_target(home, tmp_path):
+    import asyncio
+
+    from claude_launcher.daemon import paths
+
+    target = _target(tmp_path / "elsewhere")
+    mgr = _manager()
+    _dead(mgr, "big")
+    taken = _linked_session_dir("big", target)
+
+    async def run():
+        assert mgr.archive("big").archived_at
+        trash = paths.sessions_trash_root()
+        for _ in range(500):
+            if not trash.exists() or not any(trash.iterdir()):
+                break
+            await asyncio.sleep(0.01)
+        assert not trash.exists() or not any(trash.iterdir()), "the moved tree was not deleted"
+
+    asyncio.run(run())
+    assert not taken.exists()
+    _survived(target)
+
+
+def test_the_trash_sweep_removes_links_in_and_at_the_trash_root(home, tmp_path):
+    from claude_launcher.daemon import paths
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    inside = _target(tmp_path / "inside")
+    top = _target(tmp_path / "top")
+    trash = paths.sessions_trash_root()
+    left = trash / "old.1.2"
+    (left / "scratch").mkdir(parents=True)
+    junction(inside, left / "scratch" / "scope-a")
+    junction(top, trash / "stray.1.3")  # a junction directly in the trash root
+
+    removed = sweep_sessions_trash(pid=999999)
+
+    assert sorted(p.name for p in removed) == ["old.1.2", "stray.1.3"]
+    assert list(trash.iterdir()) == []
+    _survived(inside)
+    _survived(top)
+
+
+def test_clear_logs_removes_the_session_dir_and_keeps_the_worktree(home, tmp_path):
+    repo, worktree = _registered_worktree(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "w2")
+    taken = _linked_session_dir("w2", worktree)
+
+    assert mgr.clear(logs=True) == ["w2"]
+
+    assert not taken.exists()
+    _still_registered(repo, worktree)
+
+
+# -- folders under sessions/<name>: opening contexts, uploads ----------------
+
+
+def test_opening_contexts_replace_a_folder_holding_a_junction(home, tmp_path):
+    from claude_launcher.daemon import opening_contexts
+
+    target = _target(tmp_path / "elsewhere")
+    folder = opening_contexts.contexts_dir("s1")
+    folder.mkdir(parents=True)
+    (folder / "old.md").write_text("old", encoding="utf-8")
+    junction(target, folder / "link")
+
+    opening_contexts.store("s1", [opening_contexts.Item("t", "new text")])
+
+    assert not (folder / "link").exists() and not (folder / "old.md").exists()
+    _survived(target)
+
+
+def test_the_upload_sweep_removes_an_old_junction_as_a_link(home, tmp_path):
+    from claude_launcher.daemon import uploads
+
+    target = _target(tmp_path / "elsewhere")
+    folder = tmp_path / "stage"
+    old = folder / "abc"
+    old.mkdir(parents=True)
+    (old / "f.bin").write_text("x", encoding="utf-8")
+    junction(target, old / "link")
+    junction(target, folder / "toplink")
+
+    gone = uploads._sweep(folder, 0.0, time_now() + 3600)
+
+    assert sorted(gone) == ["abc", "toplink"]
+    assert list(folder.iterdir()) == []
+    _survived(target)
+
+
+def test_an_aborted_upload_removes_its_folder_and_keeps_a_link_target(home, tmp_path):
+    from claude_launcher.daemon import uploads
+
+    target = _target(tmp_path / "elsewhere")
+    writer = uploads.Writer(tmp_path / "up", "f.bin", 1 << 20)
+    junction(target, writer.dir / "link")
+
+    writer.abort()
+
+    assert not writer.dir.exists()
+    _survived(target)
+
+
+def time_now() -> float:
+    import time
+
+    return time.time()
