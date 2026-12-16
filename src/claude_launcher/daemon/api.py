@@ -4079,6 +4079,12 @@ async def h_window_acquire(request: web.Request) -> web.Response:
         # the grant to (claunch-az237.8.1). Off unless said, per run.
         defer_aware=bool(body.get("defer_aware")),
         defer_queued=bool(body.get("defer_queued")),
+        # claunch-yoqw5: a window run's cwd and command (a local client's to
+        # state), whether it stays off the pool, and a place to take by id.
+        track=body.get("track") if request.remote in ("127.0.0.1", "::1")
+        and isinstance(body.get("track"), dict) else None,
+        no_lend=bool(body.get("no_lend")),
+        adopt=str(body["adopt"]) if body.get("adopt") else None,
     )
     if result.get("error"):
         return json_response(result, status=400)

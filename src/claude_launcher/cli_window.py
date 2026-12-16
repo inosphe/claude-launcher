@@ -13,6 +13,12 @@ apart "the daemon said no" from "the daemon could not be asked" would plan
 its retry wrong, so the two do not share a code -- the same discipline
 ``tools/merge_ready.py`` gives its verdicts.
 
+``window run`` and ``window wait`` return the command's own exit, so their
+own refusals keep out of the codes a command uses: ``75`` deferred, ``86``
+the command left processes behind, ``87`` (:data:`REATTACH_AMBIGUOUS_EXIT`)
+two or more waiting requests of this session could be taken back and none
+was chosen (claunch-yoqw5), ``127`` command not found.
+
 ``prioritize``, ``force``, ``acquire --force`` and ``limits --set/--clear``
 (claunch-k7x63) are the operator's queue overrides (claunch-8kald). They are refused inside a managed session
 (``$CLAUNCH_SESSION`` set), the rule ``claunch daemon restart`` already
@@ -29,6 +35,11 @@ from pathlib import Path
 from typing import Optional
 
 from . import daemon_client
+
+#: ``window run`` found two or more waiting requests of this session for the
+#: same command and cwd, took none and queued nothing (claunch-yoqw5). Apart
+#: from 1/2 (a test command's own codes) and the 75/86/127 already in use.
+REATTACH_AMBIGUOUS_EXIT = 87
 
 
 def _client():
@@ -601,6 +612,11 @@ def _cmd_run(args) -> int:
     # the run) simply does not read the verdict, and the daemon refuses a
     # defer on it (``daemon/window.py`` judge).
     defer_aware = True
+    no_lend = bool(getattr(args, "no_lend", False))
+    # In a session the request is kept in its open windows, and a request of
+    # the same session, cwd and command takes a kept place back
+    # (claunch-yoqw5). The commit is recorded, not matched.
+    track = test_window.run_track(command) if os.environ.get("CLAUNCH_SESSION") else None
     try:
         grant = test_window.acquire(
             args.cls,
@@ -611,9 +627,15 @@ def _cmd_run(args) -> int:
             verdict_aware=True,
             defer_aware=defer_aware,
             # A pool worker whose workspace allows commands may run it there
-            # (claunch-i5bqz.32); the answer is then a RemoteResult.
-            borrow_command=command,
+            # (claunch-i5bqz.32); the answer is then a RemoteResult. With
+            # --no-lend nothing is sent to lend: the local window is waited.
+            borrow_command=None if no_lend else command,
+            track=track,
+            no_lend=no_lend,
         )
+    except test_window.ReattachAmbiguous as exc:
+        _print_candidates("window run", exc)
+        return REATTACH_AMBIGUOUS_EXIT
     except test_window.RemoteResult as exc:
         return _replay_remote(exc)
     except test_window.QueuedDefer as exc:
@@ -633,6 +655,8 @@ def _cmd_run(args) -> int:
     except test_window.WindowUnavailable as exc:
         print(f"window run: {exc}", file=sys.stderr)
         return 1
+    if getattr(grant, "adopted", False) and not test_window.is_runner():
+        _measured_lines("window run", grant, Path.cwd())
     if defer_aware and grant.source == "daemon" \
             and not test_window.is_runner():
         try:
@@ -640,6 +664,7 @@ def _cmd_run(args) -> int:
         finally:
             grant.release()
     started = time.monotonic()
+    measured = test_window.head_commit(Path.cwd())
     leftover: dict = {}
     try:
         try:
@@ -656,11 +681,100 @@ def _cmd_run(args) -> int:
                 "outcome": "passed" if code == 0 else "failed" if code == 1 else "error",
                 "exit_code": code,
                 "duration": round(time.monotonic() - started, 1),
+                **({"commit": measured} if measured else {}),
                 **leftover,
             })
     finally:
         grant.release()
     return test_window.runner_exit(code)
+
+
+def _print_candidates(who: str, exc) -> None:
+    print(f"{who}: REATTACH AMBIGUOUS: {exc}", file=sys.stderr)
+    for cand in exc.candidates:
+        print(f"  {cand.get('request_id')}  asked {cand.get('enqueued_at') or '?'}  "
+              f"at {str(cand.get('commit') or '?')[:12]}  {cand.get('label') or ''}",
+              file=sys.stderr)
+    print(f"{who}: take one with `claunch window wait <request_id>`", file=sys.stderr,
+          flush=True)
+
+
+def _measured_lines(who: str, grant, cwd: Path) -> None:
+    """Say which commit the result about to come measures (claunch-yoqw5):
+    a place taken back was asked at an older commit, and the command runs
+    on the tree as it is now."""
+    from . import test_window
+
+    now = test_window.head_commit(cwd)
+    asked = grant.asked_commit
+    print(f"{who}: took back waiting request {grant.grant_id}; this result measures "
+          f"{(now or 'an untracked tree')[:12]}", file=sys.stderr)
+    if asked and now and asked != now:
+        print(f"{who}: WARNING: the request was asked at {asked[:12]} and HEAD is now "
+              f"{now[:12]}", file=sys.stderr)
+    sys.stderr.flush()
+
+
+def _cmd_wait(args) -> int:
+    """Take a waiting request of this session back by id and run its command
+    in its cwd, or show the result of one that ended (claunch-yoqw5).
+    Exits as ``window run``: the command's code, 1 when not granted."""
+    import time
+
+    from . import test_window
+
+    if not os.environ.get("CLAUNCH_SESSION"):
+        print("window wait: names a request of this session; $CLAUNCH_SESSION is not set",
+              file=sys.stderr)
+        return 2
+    try:
+        grant = test_window.acquire("targeted", wait=args.wait, adopt=args.request_id)
+    except test_window.WaitedRequestEnded as exc:
+        rec = exc.record
+        result = rec.get("result") or {}
+        commit = rec.get("commit")
+        print(f"window wait: this result measured {str(commit or '?')[:12]}", file=sys.stderr)
+        now = test_window.head_commit(rec.get("cwd") or ".") if rec.get("cwd") else None
+        if commit and now and commit != now:
+            print(f"window wait: WARNING: HEAD of {rec.get('cwd')} is now {now[:12]}",
+                  file=sys.stderr)
+        code = result.get("exit_code")
+        print(f"window wait: request {rec.get('request_id')} ended "
+              f"({rec.get('end') or 'ended'}{'' if code is None else f', exit {code}'}); "
+              "'claunch window history' has its row", file=sys.stderr, flush=True)
+        return int(code) if isinstance(code, int) else 1
+    except test_window.WindowUnavailable as exc:
+        print(f"window wait: {exc}", file=sys.stderr)
+        return 1
+    track = grant.track or {}
+    argv = list(track.get("argv") or [])
+    cwd = Path(track.get("cwd") or ".")
+    if not argv:
+        grant.release()
+        print(f"window wait: request {grant.grant_id} has no command to run", file=sys.stderr)
+        return 1
+    _measured_lines("window wait", grant, cwd)
+    started = time.monotonic()
+    code = 1
+    try:
+        os.chdir(cwd)
+        measured = test_window.head_commit(cwd)
+        try:
+            code, leftover = test_window.run_command_report(argv, grant.child_env())
+        except FileNotFoundError:
+            print(f"window wait: command not found: {argv[0]}", file=sys.stderr)
+            code, leftover = 127, {}
+        if test_window.reportable(grant.grant_id) and not _reported(grant.grant_id):
+            test_window.report_result(grant.grant_id, {
+                "outcome": "passed" if code == 0 else "failed" if code == 1 else "error",
+                "exit_code": code,
+                "duration": round(time.monotonic() - started, 1),
+                **({"commit": measured} if measured else {}),
+                **leftover,
+            })
+    finally:
+        grant.release()
+    return code
 
 
 def _stdout_writable(text: str) -> str:
@@ -1154,9 +1268,23 @@ def register(sub) -> None:
     p.add_argument("--no-setup", action="store_true",
                    help="do not check or prepare the tree first (daemon.window_setup, "
                    "claunch-fdb2r)")
+    p.add_argument("--no-lend", action="store_true",
+                   help="wait for this machine's window: the request is never lent to "
+                   "the worker pool or a peer (claunch-yoqw5)")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="-- then the command and its arguments")
     p.set_defaults(func=_cmd_run)
+
+    p = wsub.add_parser(
+        "wait",
+        help="take a waiting `window run` request of this session back by id and run "
+        "its command in its cwd, or show the result of one that ended (claunch-yoqw5)",
+    )
+    p.add_argument("request_id", help="the request (the open window lines of a "
+                   "reminder, or the candidates `window run` printed)")
+    p.add_argument("--wait", type=float, default=5400.0, metavar="SECONDS",
+                   help="how long to queue for the grant (default 5400)")
+    p.set_defaults(func=_cmd_wait)
 
     p = wsub.add_parser(
         "setup",

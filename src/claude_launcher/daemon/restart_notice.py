@@ -59,7 +59,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
 from .. import atomic
 from ..harnesses import CLAUDE_HARNESS
@@ -433,6 +433,16 @@ def unsolicited_block(name: str, boot: dict, previous: Optional[dict]) -> str:
 # --------------------------------------------------------------------------- #
 # delivery
 # --------------------------------------------------------------------------- #
+def with_lines(text: str, lines: List[str]) -> str:
+    """``text`` with ``lines`` before its closing ``---`` (or at its end)."""
+    if not lines:
+        return text
+    body = text.rstrip("\n")
+    if body.endswith("\n---"):
+        return body[: -len("---")] + "\n".join(lines) + "\n---"
+    return body + "\n" + "\n".join(lines)
+
+
 class RestartNotice:
     """Hands the boot's debts to their sessions, and keeps the ones it cannot.
 
@@ -461,8 +471,16 @@ class RestartNotice:
         *,
         poll: float = POLL,
         window: float = WINDOW,
+        extra_lines: Optional[Callable[[str], List[str]]] = None,
+        extra_told: Optional[Callable[[str, List[str]], object]] = None,
     ) -> None:
         self.manager = manager
+        #: Lines read at delivery time and put before the notice's closing
+        #: ``---``: a session's open windows (claunch-yoqw5).
+        self.extra_lines = extra_lines
+        #: Called with the lines a landed delivery carried, so an ended
+        #: window is dropped only once it was really told.
+        self.extra_told = extra_told
         self.poll = poll
         self.window = window
         #: name -> monotonic time the TUI was first seen holding the keyboard.
@@ -551,15 +569,35 @@ class RestartNotice:
 
         if not self._ready(session, name):
             return False
+        extra = await self._extra(name)
+        text = with_lines(debt.get("text") or "", extra)
         with delivery_wake("notice"):
-            delivered = await session.deliver(debt.get("text") or "")
+            delivered = await session.deliver(text)
         if not delivered:
             # Held, not dropped: the composer has an unsent line, or the TUI
             # is not taking the keyboard yet. Both pass.
             return False
         settle(debt)
+        await self._told(name, extra)
         self.delivered.append(name)
         return True
+
+    async def _extra(self, name: str) -> List[str]:
+        if self.extra_lines is None:
+            return []
+        try:
+            return [str(x) for x in await asyncio.to_thread(self.extra_lines, name) if x]
+        except Exception:  # noqa: BLE001 - decoration never sinks the notice
+            log.exception("restart notice: extra lines for %r unreadable", name)
+            return []
+
+    async def _told(self, name: str, lines: List[str]) -> None:
+        if self.extra_told is None or not lines:
+            return
+        try:
+            await asyncio.to_thread(self.extra_told, name, lines)
+        except Exception:  # noqa: BLE001 - decoration never sinks the notice
+            log.exception("restart notice: marking lines told for %r failed", name)
 
     def _ready(self, session, name: str) -> bool:
         """Whether the TUI can take a paste — and nothing more than that.
