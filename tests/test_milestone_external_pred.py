@@ -287,9 +287,22 @@ def test_the_design_verb_syncs_after_the_gate_and_then_designs(setup, monkeypatc
     monkeypatch.setattr(cli_milestone, "_design_external_sync",
                         lambda *a: seen.append("sync"))
     from claude_launcher import milestone_gds6
-    monkeypatch.setattr(milestone_gds6, "run", lambda op, *a: seen.append(op) or 0)
+    monkeypatch.setattr(milestone_gds6, "run", lambda op, *a, **k: seen.append(op) or 0)
     p = argparse.ArgumentParser()
     cli_milestone.register(p.add_subparsers(dest="cmd"))
     args = p.parse_args(["milestone", "gds6", "--spec", NAME, "design", "--frame", "s3"])
     assert args.func(args) == 0
     assert seen == ["gate", "sync", "design"]
+
+
+def test_the_design_sync_carries_the_callers_session(setup, monkeypatch):
+    # claunch-px83d: the session header and the caller name one session, or
+    # _write refuses before sending.
+    from claude_launcher import planner_scheduler as ps
+    b, conn = setup
+    seen = {}
+    monkeypatch.setattr(cli_milestone, "_caller_session", lambda: "s9")
+    monkeypatch.setattr(mu, "sync_external_states",
+                        lambda *a, **k: seen.update(k) or [])
+    cli_milestone._design_external_sync(b, NAME, "s3", milestone.planner_of(b, "E"))
+    assert seen["conn"]["session"] == "s9" and seen["caller"] == ps.caller_name("s9")

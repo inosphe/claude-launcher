@@ -569,10 +569,14 @@ def _design_external_sync(board, spec: str, frame: str, planner: dict) -> None:
     prerequisites' states gds6 holds brought to the board's (claunch-uxf8y,
     :func:`milestone_unlock.sync_external_states`). Never holds the design:
     a failure, whole or per prerequisite, is a warning line."""
-    from . import milestone_gds6, milestone_unlock as mu
+    from . import milestone_gds6, milestone_unlock as mu, planner_scheduler as ps
     try:
+        # The session header and the caller must name the same session
+        # (claunch-px83d): both come from the CLI's caller.
+        sess = _caller_session()
         rows = mu.sync_external_states(board, spec, frame,
-                                       conn=milestone_gds6.connection(planner))
+                                       conn=milestone_gds6.connection(planner, sess),
+                                       caller=ps.caller_name(sess))
     except Exception as exc:  # noqa: BLE001 -- cannot sync: the design goes on
         print(f"warning: 외부 선행 상태를 맞추지 못했다 — 설계는 진행한다: "
               f"{exc or type(exc).__name__}", file=sys.stderr)
