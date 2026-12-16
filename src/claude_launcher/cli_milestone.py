@@ -525,9 +525,13 @@ def _design_prereq_gate(board, spec: str, frame: str) -> Optional[int]:
     prints what differs and what a person does, records it on the scope
     (once per distinct text) and answers
     :data:`milestone.EXIT_PREREQ_MISMATCH` with nothing sent to gds6. A
-    comparison that could not be made is a warning line and the design goes
+    comparison that could not be made -- gds6 did not answer, or the board
+    read failed (``board_error``) -- is a warning line and the design goes
     on (None)."""
-    got = milestone.prereq_mismatch(board, spec, frame)
+    try:
+        got = milestone.prereq_mismatch(board, spec, frame)
+    except Exception as exc:  # noqa: BLE001 -- cannot compare: the design goes on
+        got = {"state": "board_error", "error": str(exc) or type(exc).__name__, "notes": []}
     for note in got.get("notes") or []:
         print(f"선행 대조: {note}", file=sys.stderr)
     if got["state"] != "mismatch":

@@ -146,6 +146,23 @@ def test_an_answer_that_cannot_be_compared_lets_the_design_go_on(monkeypatch, ca
     assert b.writes() == []
 
 
+def test_a_board_read_that_fails_lets_the_design_go_on(monkeypatch, capsys):
+    # Cannot compare: the design goes on (s1433-bl review note (a)).
+    b = _board(s1=["s2"])
+    _serve(monkeypatch, _answer([]))
+    real = b.show
+
+    def show(iid):
+        if iid == "s1":
+            raise milestone.MilestoneError("claunch beads show failed: database locked")
+        return real(iid)
+    b.show = show
+    assert cli_milestone._design_prereq_gate(b, NAME, "s1") is None
+    err = capsys.readouterr().err
+    assert "선행 대조를 하지 못했다(board_error)" in err and "database locked" in err
+    assert b.writes() == []
+
+
 def test_a_frame_with_no_board_scope_is_not_compared(monkeypatch):
     b = _board()
     calls = _serve(monkeypatch, _answer([], frame="fz"))
