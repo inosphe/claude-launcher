@@ -137,6 +137,40 @@ def auth_headers(environ=None) -> Dict[str, str]:
     return {"authorization": f"Bearer {token}"} if token else {}
 
 
+#: The header gds6 reads a session caller from (gds6-0qw1.68, claunch-px83d).
+#: A call that carries it is a session's; gds6 refuses it a person's act
+#: (a scheduler stop confirmed as ``caller_kind: person`` is 403
+#: ``person_not_allowed``), and on a scheduler write it must equal the body's
+#: ``caller`` (400 ``caller_mismatch``).
+SESSION_HEADER = "X-Gds6-Session"
+
+
+def session_value(session: str) -> str:
+    """What a session's calls carry in :data:`SESSION_HEADER`, and the
+    ``caller`` a scheduler write records: ``claunch:<session>``. One function
+    for both, so the header and the body's caller cannot drift apart
+    (claunch-px83d DECISION, gds6 scheduler-actions.ts parseCommon)."""
+    return f"claunch:{str(session or '').strip()}"
+
+
+def prepare(req: urllib.request.Request, *, session: str = "", environ=None) -> urllib.request.Request:
+    """The one place a gds6 request gets its headers (claunch-px83d): the
+    machine token (:func:`auth_headers`) and, only when ``session`` names
+    one, :data:`SESSION_HEADER`. The session is the caller's word, passed in:
+    this never reads ``CLAUNCH_SESSION`` from an environment, because the
+    daemon's own environment may carry the session of the shell that started
+    it (claunch-2yiij), and a person's card confirmation sent from the daemon
+    with that header would be refused as a session's. A header the request
+    already has is kept."""
+    for key, value in (auth_headers() if environ is None else auth_headers(environ)).items():
+        if not req.has_header(key.capitalize()):
+            req.add_header(key.capitalize(), value)
+    session = str(session or "").strip()
+    if session and not req.has_header(SESSION_HEADER.capitalize()):
+        req.add_header(SESSION_HEADER.capitalize(), session_value(session))
+    return req
+
+
 Opener = Callable[[urllib.request.Request, float], object]
 
 
@@ -161,15 +195,15 @@ def _login_message(req: urllib.request.Request, status: int) -> str:
 
 
 def _request(req: urllib.request.Request, timeout: float, opener: Opener, *,
-             refuse_redirect: bool = False, raw: bool = False):
+             refuse_redirect: bool = False, raw: bool = False, session: str = ""):
     """One GET or POST. urllib follows a redirect by itself. With
     ``refuse_redirect`` (the milestone wrapper's calls only) a 3xx is the
     planner's login page and is refused with the login guidance; every other
     caller keeps the redirect as it always was. With ``raw`` the answer body
-    is returned as text (a YAML spec), not parsed as JSON."""
-    for key, value in auth_headers().items():
-        if not req.has_header(key.capitalize()):
-            req.add_header(key.capitalize(), value)
+    is returned as text (a YAML spec), not parsed as JSON. ``session`` is the
+    calling session for :data:`SESSION_HEADER` (:func:`prepare`); ``""`` --
+    a person's shell, the daemon's own reads, a person's card -- sends none."""
+    prepare(req, session=session)
     try:
         with opener(req, timeout) as res:  # type: ignore[attr-defined]
             final = getattr(res, "geturl", lambda: req.full_url)()
@@ -212,15 +246,16 @@ def _request(req: urllib.request.Request, timeout: float, opener: Opener, *,
 
 
 def get(server: str, workspace: str, path: str, query: Optional[Dict[str, str]] = None,
-        *, timeout: float = TIMEOUT, opener: Opener = _open) -> dict:
-    """``GET <server>/w/<workspace><path>`` and the JSON it answers."""
+        *, timeout: float = TIMEOUT, opener: Opener = _open, session: str = "") -> dict:
+    """``GET <server>/w/<workspace><path>`` and the JSON it answers.
+    ``session``: the calling session, for :func:`prepare`."""
     if not any(p.match(path) for p in ENDPOINTS):
         raise ValueError(f"not a planner path this panel reads: {path}")
     url = _base(server, workspace) + path
     if query:
         url += "?" + urllib.parse.urlencode(query)
     req = urllib.request.Request(url, method="GET", headers={"accept": "application/json"})
-    return _request(req, timeout, opener)
+    return _request(req, timeout, opener, session=session)
 
 
 #: The v1 exit codes a contract v2 answer is read as (gds6-worker.mjs EXIT).

@@ -94,10 +94,12 @@ SCHEDULER_SOURCE = "스케줄러"
 
 def call(server: str, workspace: str, method: str, path: str, body: Optional[dict] = None,
          query: Optional[Dict[str, str]] = None, *, timeout: float = CALL_TIMEOUT,
-         opener: planner_http.Opener = planner_http._open, raw: bool = False):
+         opener: planner_http.Opener = planner_http._open, raw: bool = False,
+         session: str = ""):
     """One planner contract v2 call: ``<method> <server>/w/<workspace><path>``
     with a JSON body for POST. A method and path outside :data:`CONTRACT`
-    is refused before anything is sent. ``raw`` returns the body as text."""
+    is refused before anything is sent. ``raw`` returns the body as text.
+    ``session`` is the calling session (:func:`planner_http.prepare`)."""
     if not any(m == method and p.match(path) for m, p in CONTRACT):
         raise ValueError(f"not a planner contract v2 call: {method} {path}")
     url = planner_http._base(server, workspace) + path
@@ -108,7 +110,8 @@ def call(server: str, workspace: str, method: str, path: str, body: Optional[dic
     if data is not None:
         headers["content-type"] = "application/json"
     req = urllib.request.Request(url, method=method, data=data, headers=headers)
-    return planner_http._request(req, timeout, opener, refuse_redirect=True, raw=raw)
+    return planner_http._request(req, timeout, opener, refuse_redirect=True, raw=raw,
+                                 session=session)
 
 
 def _listed(items, key: str) -> str:
@@ -154,7 +157,8 @@ def export(conn: dict, milestone: str, out: Out, err: Out, *, dest: str = "",
         query["drop_unincluded"] = "1"
     try:
         data = call(conn["server"], conn["workspace"], "GET", path, None,
-                    query=query, timeout=CALL_TIMEOUT, opener=opener)
+                    query=query, timeout=CALL_TIMEOUT, opener=opener,
+                    session=conn.get("session") or "")
     except planner_http.Refused as exc:
         if exc.status != 409:
             raise
@@ -196,9 +200,13 @@ class Usage(Exception):
     """A call that cannot be made as given (exit 64)."""
 
 
-def connection(planner: dict) -> dict:
-    """``{server, workspace, milestone}`` from the epic's planner block, or
-    :class:`Usage` when the block cannot reach a gds6 server."""
+def connection(planner: dict, session: str = "") -> dict:
+    """``{server, workspace, milestone, session}`` from the epic's planner
+    block, or :class:`Usage` when the block cannot reach a gds6 server.
+    ``session`` is the session the calls are made for -- the CLI passes its
+    caller's (:func:`request_context.session`), ``""`` in a person's shell --
+    and every call through this connection carries it in
+    :data:`planner_http.SESSION_HEADER` (claunch-px83d)."""
     kind = str(planner.get("kind") or "")
     if kind and kind not in planner_http.KINDS:
         raise Usage(f"planner.kind is {kind!r}; this client speaks {', '.join(planner_http.KINDS)}")
@@ -209,13 +217,14 @@ def connection(planner: dict) -> dict:
     except ValueError as exc:
         raise Usage(str(exc)) from None
     return {"server": server, "workspace": workspace,
-            "milestone": str(planner.get("milestone") or "")}
+            "milestone": str(planner.get("milestone") or ""),
+            "session": str(session or "").strip()}
 
 
 def _call(conn: dict, method: str, path: str, body: Optional[dict] = None, *,
           opener, timeout: float) -> dict:
     return call(conn["server"], conn["workspace"], method, path, body,
-                             timeout=timeout, opener=opener)
+                timeout=timeout, opener=opener, session=conn.get("session") or "")
 
 
 def _run_path(run: str) -> str:
@@ -982,13 +991,14 @@ def record_call(op: str, run_id: str, planner: dict, opts: dict, code: int, *,
 
 
 def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
-        opener=planner_http._open, calls_path=None) -> int:
+        opener=planner_http._open, calls_path=None, session: str = "") -> int:
     """One operation; returns the exit code. Refusals and unreachable
     servers are printed to ``err`` and mapped to 1 and 2. A design, wait
     or retry that names a run is recorded (:func:`record_call`); a record
     that cannot be written is one line on ``err`` and changes nothing else."""
     ran: dict = {}
-    code = _run_op(op, planner, opts, out, err, opener=opener, ran=ran, calls_path=calls_path)
+    code = _run_op(op, planner, opts, out, err, opener=opener, ran=ran, calls_path=calls_path,
+                   session=session)
     # A reject preview writes nothing to gds6 and leaves no record either.
     if op in RECORDED_OPS and not (op == "reject" and not opts.get("apply")):
         run_id = ran.get("run") if op == "design" else str(opts.get("run") or "")
@@ -1001,9 +1011,9 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
 
 
 def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
-            opener, ran: dict, calls_path=None) -> int:
+            opener, ran: dict, calls_path=None, session: str = "") -> int:
     try:
-        conn = connection(planner)
+        conn = connection(planner, session)
         need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",),
                 "retry": ("run",), "export": (), "decision": (),

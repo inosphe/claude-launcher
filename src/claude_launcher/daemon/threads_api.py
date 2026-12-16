@@ -2704,6 +2704,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return web.json_response({"error": f"a {kind.name if kind else 'unknown'} card has no action"},
                                      status=400)
         status, answer = await asyncio.to_thread(kind.action, app, refs[n], body, gds6_person())
+        # A kind whose reference carries what the person was shown (a gds6
+        # stop card's judgement, claunch-px83d) answers the reference as it
+        # is now; the message keeps that one, so the next read and the next
+        # press see the same judgement and request id.
+        embed = answer.pop("embed", None) if isinstance(answer, dict) else None
+        if isinstance(embed, dict):
+            try:
+                await asyncio.to_thread(threads.set_embed, tid, mid, n, embed)
+            except thread_store.ThreadError as exc:
+                answer["embed_error"] = str(exc)
         return web.json_response(answer, status=status)
 
     async def h_title(request):

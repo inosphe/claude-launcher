@@ -428,7 +428,7 @@ def _cmd_land(args) -> int:
 
 @_run
 def _cmd_freeze(args) -> int:
-    out = milestone.freeze(_board(args), args.spec, by=args.by)
+    out = milestone.freeze(_board(args), args.spec, by=args.by, session=_caller_session())
     _emit(args, {"ok": out["result"] == "frozen", **out},
           f"freeze {out['result']}" + (f": frozen {len(out['frozen'])}, already "
                                        f"{len(out['already'])}" if out["result"] == "frozen"
@@ -516,7 +516,17 @@ def _cmd_gds6(args) -> int:
             "apply": args.apply, "json": getattr(args, "json", False),
             "session": args.session or os.environ.get("CLAUNCH_SESSION", "")}
     return milestone_gds6.run(args.op, planner, opts, print,
-                              lambda line: print(line, file=sys.stderr))
+                              lambda line: print(line, file=sys.stderr),
+                              session=_caller_session())
+
+
+def _caller_session() -> str:
+    """The session this command runs for: its caller's ``CLAUNCH_SESSION``
+    (:func:`request_context.session`), ``""`` in a person's shell. The CLI is
+    the agent's entry point, so it is the one that names the session; the
+    gds6 clients only carry what they are given (claunch-px83d)."""
+    from . import request_context
+    return request_context.session()
 
 
 def _design_prereq_gate(board, spec: str, frame: str) -> Optional[int]:
@@ -580,10 +590,11 @@ def _cmd_pred_override(args) -> int:
     try:
         board = _board(args)
         planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
-        conn = milestone_gds6.connection(planner)
+        sess = _caller_session()
+        conn = milestone_gds6.connection(planner, sess)
     except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
         return fail("usage", str(exc))
-    caller = ps.caller_name()
+    caller = ps.caller_name(sess)
     try:
         if args.sub == "revert":
             if not args.action:
@@ -656,10 +667,11 @@ def _cmd_unlock(args) -> int:
     try:
         board = _board(args)
         planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
-        conn = milestone_gds6.connection(planner)
+        sess = _caller_session()
+        conn = milestone_gds6.connection(planner, sess)
     except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
         return fail("usage", str(exc))
-    op, caller = args.op, ps.caller_name()
+    op, caller = args.op, ps.caller_name(sess)
     try:
         if op == "candidates":
             tgt = mu.target(board, args.spec, args.scope)
@@ -691,6 +703,8 @@ def _cmd_unlock(args) -> int:
             return 0
         if not args.reason:
             return fail("usage", f"{op}: --reason is required")
+        if op == "stop":
+            return _unlock_stop(args, board, conn, caller, sess, fail)
         if op == "revert":
             out = mu.revert(board, args.spec, args.scope, reason=args.reason, conn=conn,
                             approved_by=args.approved_by, caller=caller)
@@ -770,12 +784,13 @@ def _cmd_dep(args) -> int:
     try:
         board = _board(args)
         planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
-        conn = milestone_gds6.connection(planner)
+        sess = _caller_session()
+        conn = milestone_gds6.connection(planner, sess)
     except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
         return fail("usage", str(exc))
     try:
         out = mu.record_prereqs(board, args.spec, args.scope, args.blockers,
-                                reason=args.reason, conn=conn, caller=ps.caller_name(),
+                                reason=args.reason, conn=conn, caller=ps.caller_name(sess),
                                 request_id=args.request_id)
     except mu.DepRefused as exc:
         return fail("refused", str(exc), code=exc.code)
@@ -809,6 +824,53 @@ def _cmd_dep(args) -> int:
     return mu.DEP_EXIT["pending"] if out["gds6"] == "pending" else 0
 
 
+def _unlock_stop(args, board, conn: dict, caller: str, session: str, fail) -> int:
+    """``unlock stop`` (claunch-px83d): gds6's judgement on stopping the
+    scope's (or frame's) run, posted to ``--thread`` as the person's stop
+    card. Nothing is stopped here: a session's call to gds6's stop is a
+    judgement only, and the card's press is the person's. Exit 0 posted,
+    1 refused (gds6: the run ended, no run; the daemon refused the post),
+    2 gds6 or the daemon unreachable, 64 usage."""
+    from . import daemon_client, milestone_unlock as mu, planner_scheduler as ps, thread_cards_gds6stop
+    from .planner_http import Refused, Unreachable
+    tid = str(args.thread or "").strip()
+    if not tid:
+        return fail("usage", "stop: --thread <th-id> is required (where the person's card goes)")
+    if not args.scope:
+        return fail("usage", "stop: name the scope (or frame id) whose run to stop")
+    try:
+        out = mu.stop_judge(board, args.spec, args.scope, reason=args.reason, conn=conn,
+                            caller=caller, run=args.run)
+    except Unreachable as exc:
+        return fail("unreachable", str(exc) or "no answer")
+    except Refused as exc:
+        return fail("refused", str(exc), code=ps.code_of(exc), body=exc.body)
+    except ValueError as exc:
+        return fail("usage", str(exc))
+    except milestone.MilestoneError as exc:
+        return fail("refused", str(exc))
+    j = out["judgement"]
+    ev = out["embed"][thread_cards_gds6stop.NAME].get("evidence") or {}
+    text = (f"실행 중단 요청: {j.get('question') or out['run']}\n"
+            f"근거: {args.reason}\n"
+            f"되돌릴 수 없습니다. 아래 카드에서 사람이 눌러야 중단됩니다"
+            f" ({ev.get('round_stage') or '?'} 단계 {ev.get('round')}회차, scan {ev.get('scan_id') or '-'}).")
+    client, why = daemon_client.connect_with_diagnosis()
+    if client is None:
+        return fail("unreachable", f"cannot reach the claunch daemon: "
+                                   f"{daemon_client.unreachable_reason(why)}", judgement=j)
+    try:
+        posted = client.post(f"/api/threads/{tid}/messages",
+                             {"session": session, "text": text, "embeds": [out["embed"]]})
+    except daemon_client.DaemonClientError as exc:
+        return fail("refused", f"the stop card was not posted to {tid}: {exc}", judgement=j)
+    mid = (posted.get("message") or {}).get("id") if isinstance(posted, dict) else None
+    _emit(args, {"ok": True, "result": "posted", "thread": tid, "message": mid, **out},
+          f"{out['scope'] or args.scope}: stop card for {out['run']} posted to {tid}"
+          + (f" ({mid})" if mid else "") + " -- the person's press stops it")
+    return 0
+
+
 def _cmd_reconcile(args) -> int:
     """The board against gds6's milestone placement (claunch-zgrbz): exit 0
     every scope matches (or was made to), 1 a board write failed, 2 gds6
@@ -825,7 +887,7 @@ def _cmd_reconcile(args) -> int:
     try:
         board = _board(args)
         planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
-        conn = milestone_gds6.connection(planner)
+        conn = milestone_gds6.connection(planner, _caller_session())
     except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
         return fail("usage", str(exc))
     try:
@@ -1406,9 +1468,11 @@ def register(sub) -> None:
              "the reads actions, candidates. A write is dry-run first and sent only "
              "inside the scheduler's discretion or with --approved-by; exit 0 done, "
              "1 refused, 2 unreachable, 3 the user decides (nothing written), 64 usage. "
-             "Nothing here answers a decision")
+             "Nothing here answers a decision. stop <scope|frame> --reason --thread: "
+             "gds6 judges whether the run may be stopped and a card goes to the thread; "
+             "only the person's press on it stops the run (claunch-px83d)")
     s.add_argument("op", choices=("abandon", "move-after", "defer", "revert", "actions",
-                                  "candidates"))
+                                  "candidates", "stop"))
     s.add_argument("scope", nargs="?", default="",
                    help="the scope id (revert: the action id; actions: optional)")
     s.add_argument("--reason", default="", help="writes: why (1..500 characters)")
@@ -1428,3 +1492,5 @@ def register(sub) -> None:
                    help="dry run and judge only; nothing is written")
     s.add_argument("--limit", type=int, default=0, help="actions: how many")
     s.add_argument("--before", default="", help="actions: the cursor (next) to page from")
+    s.add_argument("--thread", default="",
+                   help="stop: the thread (th-...) the person's stop card is posted to")

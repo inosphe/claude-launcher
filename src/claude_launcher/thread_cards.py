@@ -368,3 +368,4 @@ register(CardKind(
 
 # The external kinds register themselves on import.
 from . import thread_cards_gds6  # noqa: E402,F401  -- registers the gds6 kind
+from . import thread_cards_gds6stop  # noqa: E402,F401  -- registers the gds6 stop kind

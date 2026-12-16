@@ -180,7 +180,8 @@ def design_run(board, scope: str, *, conn: Optional[dict] = None, row: Optional[
         kw = {"opener": opener} if opener is not None else {}
         try:
             listed = planner_http.get(conn["server"], conn["workspace"], "/api/delivery",
-                                      {"frame_id": frame}, **kw)
+                                      {"frame_id": frame}, session=conn.get("session") or "",
+                                      **kw)
         except (planner_http.Unreachable, planner_http.Refused, ValueError):
             listed = {}
         own = {"id": scope, "branch": str((row or {}).get("branch") or "")}
@@ -680,7 +681,7 @@ def read_milestones(conn: dict, *, opener=None) -> dict:
     has no milestone list."""
     kw = {"opener": opener} if opener is not None else {}
     data = planner_http.get(conn["server"], conn["workspace"], MILESTONES_PATH,
-                            timeout=MILESTONES_TIMEOUT, **kw)
+                            timeout=MILESTONES_TIMEOUT, session=conn.get("session") or "", **kw)
     if not isinstance(data, dict) or not isinstance(data.get("milestones"), list):
         raise MilestoneError("gds6 GET /api/milestones: no milestone list in the answer")
     return data
@@ -1223,3 +1224,68 @@ def _moved_key(text: str) -> str:
     """The ``- key:`` of a ``SCOPE MOVED`` comment ("" for ``-``)."""
     m = re.search(r"^- key: (\S+)\s*$", text, re.M)
     return m.group(1) if m and m.group(1) != "-" else ""
+
+
+# --------------------------------------------------------------------------- #
+# stop: a person stops a delivery run (claunch-px83d, gds6-0qw1.68)
+# --------------------------------------------------------------------------- #
+
+#: Run states gds6 counts as ended (scheduler-actions.ts: 409 run_ended).
+ENDED = ("done", "stopped")
+
+
+def stop_run_of(board, name: str, target_id: str, *, conn: dict, run: str = "",
+                opener=None) -> dict:
+    """``{run, scope, frame}`` for ``unlock stop``: ``run`` when given; else
+    a scope id's design run (:func:`design_run`); else ``target_id`` read as
+    a frame id, whose newest run that has not ended. Raises
+    :class:`MilestoneError` when none answers."""
+    scope, frame = "", ""
+    try:
+        tgt = target(board, name, target_id)
+        scope, frame = target_id, tgt["frame"]
+    except MilestoneError:
+        frame = target_id
+    if run:
+        return {"run": run, "scope": scope, "frame": frame}
+    if scope:
+        found = design_run(board, scope, conn=conn, opener=opener,
+                           row={"frame": frame, "branch": ""})
+        if found["run"]:
+            return {"run": found["run"], "scope": scope, "frame": frame}
+        raise MilestoneError(f"{scope}: no design run found (no DESIGN comment, no run of its "
+                             "frame on gds6 that is this scope's, no run in a SCOPE FAILED "
+                             "comment); pass --run")
+    kw = {"opener": opener} if opener is not None else {}
+    listed = planner_http.get(conn["server"], conn["workspace"], "/api/delivery",
+                              {"frame_id": frame}, session=conn.get("session") or "", **kw)
+    runs = [r for r in listed.get("runs") or []
+            if isinstance(r, dict) and r.get("run_id") and str(r.get("status") or "") not in ENDED]
+    runs.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+    if not runs:
+        raise MilestoneError(f"{target_id}: not a scope of {name}, and gds6 has no open run of "
+                             "that frame; pass --run")
+    return {"run": str(runs[0]["run_id"]), "scope": "", "frame": frame}
+
+
+def stop_judge(board, name: str, target_id: str, *, reason: str, conn: dict, caller: str,
+               run: str = "", client=planner_scheduler, opener=None) -> dict:
+    """Ask gds6 whether ``target_id``'s run may be stopped and build the
+    person's card for it: ``{run, scope, judgement, embed}``. Nothing is
+    written: the scheduler only judges (gds6 answers a session's call with a
+    judgement whatever it asks), and the stop is the person's press on the
+    card (:mod:`thread_cards_gds6stop`). The card keeps the judgement and the
+    ``request_id`` the press will send; the judgement call has its own id."""
+    from . import thread_cards_gds6stop as card
+    reason = planner_scheduler.check_reason(reason)
+    found = stop_run_of(board, name, target_id, conn=conn, run=run, opener=opener)
+    kw = {"opener": opener} if opener is not None else {}
+    rid = planner_scheduler.new_request_id(caller)
+    judgement = client.stop_run(conn, found["run"], caller=caller, reason=reason,
+                                request_id=f"{rid}:judge", dry_run=True, **kw)
+    embed = card.reference(conn, found["run"], judgement, caller=caller, reason=reason,
+                           request_id=rid, scope=found["scope"],
+                           board=getattr(board, "cwd", "") if found["scope"] else "")
+    if not embed[card.NAME].get("frame") and found["frame"]:
+        embed[card.NAME]["frame"] = found["frame"]
+    return {"run": found["run"], "scope": found["scope"], "judgement": judgement, "embed": embed}

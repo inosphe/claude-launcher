@@ -51,13 +51,14 @@ REASON_MAX = 500
 
 _SEG = r"[^/?#]+"
 #: The kinds of write, as gds6 names them in an answer's ``kind``.
-WRITES = ("defer", "move-after", "close-abandoned")
+WRITES = ("defer", "move-after", "close-abandoned", "stop")
 #: Every method and path this client may send (under the base).
 CONTRACT = (
     ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/defer$")),
     ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/move-after$")),
     ("POST", re.compile(rf"^/api/scheduler/scopes/{_SEG}/pred-override$")),
     ("POST", re.compile(rf"^/api/scheduler/runs/{_SEG}/close-abandoned$")),
+    ("POST", re.compile(rf"^/api/scheduler/runs/{_SEG}/stop$")),
     ("POST", re.compile(rf"^/api/scheduler/actions/{_SEG}/revert$")),
     ("GET", re.compile(r"^/api/scheduler/actions$")),
     ("GET", re.compile(rf"^/api/scheduler/scopes/{_SEG}/prereq-candidates$")),
@@ -77,9 +78,10 @@ def base(server: str, workspace: str) -> str:
 
 def call(server: str, workspace: str, method: str, path: str, body: Optional[dict] = None,
          query: Optional[Dict[str, str]] = None, *, timeout: float = TIMEOUT,
-         opener: planner_http.Opener = planner_http._open) -> dict:
+         opener: planner_http.Opener = planner_http._open, session: str = "") -> dict:
     """One scheduler call. A method and path outside :data:`CONTRACT` is
-    refused before anything is sent."""
+    refused before anything is sent. ``session`` is the calling session
+    (:func:`planner_http.prepare`); ``""`` sends no session header."""
     if not any(m == method and p.match(path) for m, p in CONTRACT):
         raise ValueError(f"not a gds6 scheduler call: {method} {path}")
     url = base(server, workspace) + path
@@ -90,12 +92,15 @@ def call(server: str, workspace: str, method: str, path: str, body: Optional[dic
     if data is not None:
         headers["content-type"] = "application/json"
     req = urllib.request.Request(url, method=method, data=data, headers=headers)
-    return planner_http._request(req, timeout, opener)
+    return planner_http._request(req, timeout, opener, session=session)
 
 
 def caller_name(session: str = "") -> str:
-    """The ``caller`` gds6 records: ``claunch:<session>``."""
-    return f"claunch:{session or os.environ.get('CLAUNCH_SESSION', '') or 'unknown'}"
+    """The ``caller`` gds6 records: ``claunch:<session>``
+    (:func:`planner_http.session_value`, the same string a session's calls
+    carry in :data:`planner_http.SESSION_HEADER` -- gds6 refuses a write whose
+    header and caller differ, 400 ``caller_mismatch``)."""
+    return planner_http.session_value(session or os.environ.get("CLAUNCH_SESSION", "") or "unknown")
 
 
 def new_request_id(caller: str) -> str:
@@ -125,14 +130,19 @@ def _write(conn: dict, path: str, extra: dict, *, caller: str, reason: str,
     body["request_id"] = request_id or new_request_id(caller)
     if dry_run:
         body["dry_run"] = True
+    session = str(conn.get("session") or "")
+    if session and caller != planner_http.session_value(session):
+        # gds6 would answer 400 caller_mismatch; say so before sending.
+        raise ValueError(f"caller {caller!r} is not this session's "
+                         f"({planner_http.session_value(session)!r})")
     try:
         out = call(conn["server"], conn["workspace"], "POST", path, body,
-                   timeout=timeout, opener=opener)
+                   timeout=timeout, opener=opener, session=session)
     except Unreachable:
         # The request id makes the write idempotent: asking again with it
         # answers the first answer if the first call did land.
         out = call(conn["server"], conn["workspace"], "POST", path, body,
-                   timeout=timeout, opener=opener)
+                   timeout=timeout, opener=opener, session=session)
     return {**out, "request_id": body["request_id"]}
 
 
@@ -173,6 +183,30 @@ def close_abandoned(conn: dict, run_id: str, **kw) -> dict:
     return _write(conn, f"/api/scheduler/runs/{_q(run_id)}/close-abandoned", {}, **kw)
 
 
+def stop_run(conn: dict, run_id: str, *, person: str = "", expect: Optional[dict] = None,
+             **kw) -> dict:
+    """Stop a delivery run (gds6-0qw1.68, claunch-px83d). Without ``person``
+    it is a judgement only -- ``200 {written: false, needs_person, question,
+    recommendation, evidence{run_id, round, round_stage, scan_id,
+    commit_sha}, revertible: false}`` -- whatever ``dry_run`` says. With
+    ``person`` (the person who pressed the card) it is sent as
+    ``caller_kind: person``, which gds6 takes only without the session header
+    (403 ``person_not_allowed``): the connection must carry no session. A
+    confirmation sends the judgement's ``expect`` (``round``, ``round_stage``,
+    ``scan_id``) and the judgement's ``request_id``: 201 ``written: true
+    action_id``; 409 ``stale`` with a new judgement when the run moved on;
+    409 ``run_ended``; the same ``request_id`` again answers 200
+    ``replayed``."""
+    extra: dict = {}
+    if person:
+        if conn.get("session"):
+            raise ValueError("a person's stop is sent without a session (gds6 403 person_not_allowed)")
+        extra = {"caller_kind": "person", "person": person}
+        if expect:
+            extra["expect"] = {k: expect.get(k) for k in ("round", "round_stage", "scan_id")}
+    return _write(conn, f"/api/scheduler/runs/{_q(run_id)}/stop", extra, **kw)
+
+
 def revert(conn: dict, action_id: str, **kw) -> dict:
     """Revert a defer or move-after (409 stale, already_reverted). gds6 takes
     no dry run here."""
@@ -190,7 +224,8 @@ def actions(conn: dict, *, frame_id: str = "", run_id: str = "", caller: str = "
                                      ("caller", caller), ("limit", limit),
                                      ("before", before)) if v}
     return call(conn["server"], conn["workspace"], "GET", "/api/scheduler/actions",
-                query=query or None, timeout=timeout, opener=opener)
+                query=query or None, timeout=timeout, opener=opener,
+                session=str(conn.get("session") or ""))
 
 
 def prereq_candidates(conn: dict, frame: str, *, opener=planner_http._open,
@@ -199,6 +234,6 @@ def prereq_candidates(conn: dict, frame: str, *, opener=planner_http._open,
     shared_anchors}]`` (gds6-0qw1.12)."""
     out = call(conn["server"], conn["workspace"], "GET",
                f"/api/scheduler/scopes/{_q(frame)}/prereq-candidates",
-               timeout=timeout, opener=opener)
+               timeout=timeout, opener=opener, session=str(conn.get("session") or ""))
     rows = out.get("candidates")
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []

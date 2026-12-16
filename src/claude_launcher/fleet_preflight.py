@@ -409,8 +409,10 @@ def planner_probe(planner: dict, *, opener: Optional[planner_http.Opener] = None
     _context, skipped = tls.context_for(url)
     note = f" ({tls.SKIPPED_NOTE})" if skipped else ""
     req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
+    # The one gds6 header gateway (claunch-px83d): the token from the same
+    # sources read above, and no session header -- a probe is the daemon's
+    # or a preflight's, not a session's call.
+    planner_http.prepare(req, environ=environ)
     try:
         with (opener or planner_http._open)(req, timeout) as res:  # type: ignore[attr-defined]
             status, headers, body = getattr(res, "status", 200), res.headers, res.read()
