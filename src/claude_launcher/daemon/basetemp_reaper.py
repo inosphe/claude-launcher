@@ -111,6 +111,7 @@ from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Tuple
 
 from .. import atomic, pytest_basetemp
+from ..worktree_clone import links
 from . import paths
 
 log = logging.getLogger(__name__)
@@ -495,12 +496,15 @@ def describe(path: Path) -> dict:
             with os.scandir(current) as entries:
                 for entry in entries:
                     try:
-                        if entry.is_dir(follow_symlinks=False):
+                        # A junction answers is_dir(follow_symlinks=False)
+                        # True; links.classify reads the entry's own reparse
+                        # attribute, so a link is counted, never walked into.
+                        st = entry.stat(follow_symlinks=False)
+                        if links.classify(entry.path, st) == links.DIR:
                             if entry.name.startswith(_XDIST_WORKER):
                                 workers += 1
                             stack.append(entry.path)
                             continue
-                        st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
                     if first is None or st.st_mtime < first:
@@ -637,8 +641,36 @@ class _Erase:
             self.failed.append(path)
             return None
 
+    def _link(self, path: str) -> None:
+        """Remove the link ``path`` itself (claunch-t9ska.13); its target
+        stays. No mode is added to it: ``chmod`` follows a link and would
+        change the target. The parent gets its bits back for the one retry."""
+        for attempt in (0, 1):
+            try:
+                links.remove_link(path)
+                return
+            except (FileNotFoundError, ValueError):
+                return  # gone, or no longer a link: nothing of ours to remove
+            except OSError:
+                if attempt:
+                    self.failed.append(path)
+                    return
+                _add_mode(os.path.dirname(path), stat.S_IRWXU)
+
     def contents(self, top: str) -> None:
-        """Remove everything under ``top``, leaving ``top`` itself."""
+        """Remove everything under ``top``, leaving ``top`` itself.
+
+        A link is removed as itself and never walked into (claunch-t9ska.13):
+        a junction answers ``DirEntry.is_dir(follow_symlinks=False)`` True on
+        Windows, and walking it erased the files of its target -- a worktree,
+        say, that a test linked into its basetemp. Each entry is judged by
+        :func:`links.classify` on its own lstat. ``top`` itself being a link
+        (a basetemp root entry that is a junction, renamed to its tombstone)
+        is removed as a link and nothing under it is touched."""
+        if links.classify(top) in (links.DIR_LINK, links.FILE_LINK):
+            self._link(top)
+            self._count()
+            return
         # Post-order without recursion: a directory is pushed back after its
         # children so it is removed once they are gone.
         stack: List[Tuple[str, bool]] = [(top, False)]
@@ -655,19 +687,22 @@ class _Erase:
             stack.append((path, True))
             for entry in entries:
                 try:
-                    is_dir = entry.is_dir(follow_symlinks=False)
+                    st = entry.stat(follow_symlinks=False)
+                    kind = links.classify(entry.path, st)
                 except OSError:
-                    is_dir = False
-                if is_dir:
+                    st, kind = None, links.classify(entry.path)
+                if kind == links.MISSING:
+                    continue
+                if kind == links.DIR:
                     if entry.name.startswith(_XDIST_WORKER) and path == top:
                         self.workers += 1
                     stack.append((entry.path, False))
                     continue
-                try:
-                    self._note(entry.stat(follow_symlinks=False))
-                except OSError:
-                    pass
-                if not _retrying(_unlink, entry.path):
+                if st is not None:
+                    self._note(st)
+                if kind in (links.DIR_LINK, links.FILE_LINK):
+                    self._link(entry.path)
+                elif not _retrying(_unlink, entry.path):
                     self.failed.append(entry.path)
                 self._count()
 
