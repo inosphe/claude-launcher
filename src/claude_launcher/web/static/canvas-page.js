@@ -984,6 +984,17 @@ globalThis.CanvasPage = (() => {
     // the radio, and would act twice).
     root.addEventListener("change", (ev) => {
       const input = ev.target;
+      // The keep-warm timer select (claunch-uz50d) starts a timer on the
+      // tile's own session; the select returns to its prompt option.
+      if (input && input.dataset && input.dataset.sh === "term-keepwarm") {
+        const minutes = input.value;
+        input.value = "";
+        if (minutes !== "" && hooks.keepwarm) {
+          focusTile(sessionName);
+          hooks.keepwarm(sessionName, Number(minutes));
+        }
+        return;
+      }
       if (!input || input.type !== "radio" || !input.checked) return;
       const group = input.closest ? input.closest('[data-sh="term-view"]') : null;
       if (!group) return;

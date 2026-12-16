@@ -476,7 +476,11 @@ check("defupdate: the chip paints and applies for a named session",
   const paneIds = Object.keys(PANES);
   // Painted and pressed per mount by their own modules: landing-wait.js
   // (term-landing) and subprocs.js (term-subproc, its row in the tile's head).
-  const own2 = ["term-landing", "term-subproc"];
+  // The keep-warm select (claunch-uz50d) answers a change, not a press: the
+  // tile's change listener hands it to hooks.keepwarm.
+  const own2 = ["term-landing", "term-subproc", "term-keepwarm"];
+  check("canvas tile: the keep-warm select starts a timer on the tile's session",
+        /dataset\.sh === "term-keepwarm"/.test(canvas) && /hooks\.keepwarm\(sessionName/.test(canvas));
   const loose = ids.filter((id) => !tileIds.includes(id) && !ownIds.includes(id)
     && !paneIds.includes(id) && !["term-view"].includes(id)
     && !own2.includes(id));

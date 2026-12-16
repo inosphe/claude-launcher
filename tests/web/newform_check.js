@@ -150,7 +150,7 @@ check("the form's controls read in the new order", named(form.text), [
   // how it runs — folded. The score goal is a session setting the daemon
   // default already answers, not a property of the task text, so it sits
   // here rather than beside the task box it used to be fenced with.
-  "borrow", "null_token", "resume", "fork", "score_goal", "skip_permissions",
+  "borrow", "null_token", "resume", "fork", "score_goal", "window_keepwarm", "skip_permissions",
   "auto_compact", "auto_compact_window", "enable_tool_search", "mcp_surface",
   "codex_yolo", "codex_sandbox", "args",
   // worktree selection is a create-only checkout choice, after the runtime
@@ -365,8 +365,10 @@ const PROMOTED = new Function(
    alike, and the spawn policy never gates it — so the fold's face may always
    speak for it. Named here rather than waved through by a loose comparison,
    so a second such row cannot arrive without this line changing. */
-const FOLD_SETTINGS = ["score_goal"];
-check("the fold's only non-inherited row is the score goal",
+// The window keep-warm (claunch-uz50d) is the second: a per-session answer
+// whose default the template/profile env gives, and no child inherits it.
+const FOLD_SETTINGS = ["score_goal", "window_keepwarm"];
+check("the fold's only non-inherited rows are the session settings",
       named(fold.text).filter((k) => !INHERITS.includes(k)), FOLD_SETTINGS);
 /* The partition, both ways round: nothing inherited went missing in the
    move, and nothing was copied into both halves. */

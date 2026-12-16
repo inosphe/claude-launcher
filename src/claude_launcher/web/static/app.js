@@ -269,6 +269,9 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // name here; handing them over by name is what lets a tile's control act on
   // its own session instead of on whatever the session screen shows.
   verb: (id, name, btn) => runHeaderVerb(id, name, "canvas", btn),
+  // The keep-warm timer select on a tile's header (claunch-uz50d): a change,
+  // not a press, so it is not one of the verbs. Declared further down.
+  keepwarm: (name, minutes) => keepwarmSetTimer(name, minutes, false),
   // The pane buttons (claunch-1ltfz.2): the table a tile reads to know which
   // of its controls open a pane, and the press itself, which opens a canvas
   // window of the tile's session. Read when a press comes -- HEADER_PANES is
@@ -11119,7 +11122,8 @@ function railQuietFlags(name) {
 
   // Keep-warm (claunch-uz50d): the timer left, the window episode, or the
   // emergency stop when the cache is estimated gone.
-  const kwFlag = keepwarmQuietFlag(s, Date.now() / 1000);
+  const kwFlag = typeof keepwarmQuietFlag === "function"
+    ? keepwarmQuietFlag(s, Date.now() / 1000) : null;
   if (kwFlag) out.push(kwFlag);
 
   const r = sessCflowRun(name);
@@ -11154,7 +11158,9 @@ function applyRailQuiet() {
   const nowSec = Date.now() / 1000;
   for (const li of list.querySelectorAll("li[data-name]")) {
     const old = li.querySelector(".rail-quiet");
-    applyRailCacheRisk(li, (sessionsCache || []).find((x) => x.name === li.dataset.name), nowSec);
+    if (typeof applyRailCacheRisk === "function") {
+      applyRailCacheRisk(li, (sessionsCache || []).find((x) => x.name === li.dataset.name), nowSec);
+    }
     const flags = railQuietFlags(li.dataset.name);
     if (!flags.length) { if (old) old.remove(); continue; }
     const line = old || el("span", "rail-quiet");
@@ -29194,7 +29200,7 @@ function renderTermWindow(v) {
   if (v && v.session !== currentName) v = null;   // a previous session's read
   termWindowView = v;
   const rows = termWindowRows(v);
-  const kwRow = termKeepwarmRow(v, Date.now() / 1000);
+  const kwRow = typeof termKeepwarmRow === "function" ? termKeepwarmRow(v, Date.now() / 1000) : null;
   const show = (rows.length > 0 || !!kwRow) && currentPage === "terminal" && !!currentName;
   const sig = show ? rows.map((r) => r.kind).concat(kwRow ? ["kw"] : []).join(",") : "hidden";
   const changed = box.dataset.sig !== sig;
@@ -69255,7 +69261,7 @@ function renderSession(data) {
     view.appendChild(sessSandbox(data));
     view.appendChild(sessCompact(data));
     view.appendChild(sessToolSearch(data));
-    view.appendChild(sessKeepwarm(data));
+    if (typeof sessKeepwarm === "function") view.appendChild(sessKeepwarm(data));
     view.appendChild(sessMigrate(data));
   }
   keepScroll();
