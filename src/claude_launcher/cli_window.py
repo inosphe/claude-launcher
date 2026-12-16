@@ -621,6 +621,20 @@ def _cmd_run(args) -> int:
     return test_window.runner_exit(code)
 
 
+def _stdout_writable(text: str) -> str:
+    """Return *text* safe to write to ``sys.stdout`` without an encoding error."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    errors = getattr(sys.stdout, "errors", None) or "strict"
+    try:
+        text.encode(encoding, errors)
+    except (LookupError, UnicodeEncodeError):
+        try:
+            return text.encode(encoding, "replace").decode(encoding, "replace")
+        except LookupError:
+            return text
+    return text
+
+
 def _replay_remote(exc) -> int:
     """End ``window run`` as the command ended on a pool worker
     (claunch-i5bqz.32): its output on stdout, then one line a caller can read
@@ -634,7 +648,7 @@ def _replay_remote(exc) -> int:
     if remote.get("output_truncated"):
         text = "[... earlier output cut; the tail follows]\n" + text
     if text:
-        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        sys.stdout.write(_stdout_writable(text if text.endswith("\n") else text + "\n"))
         sys.stdout.flush()
     print(f"window run: REMOTE RESULT exit {exc.exit_code} on {machine} "
           f"({remote.get('platform') or '?'}, tree {str(remote.get('tree') or '')[:12]})",

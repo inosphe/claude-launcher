@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import io
+import sys
 
 from claude_launcher import cli_window
 
@@ -283,6 +285,25 @@ def test_window_run_replays_a_pytest_jobs_result_in_the_same_shape(monkeypatch, 
     assert out.out == "1 failed, 5 passed\n"
     assert out.err.strip() == ("window run: REMOTE RESULT exit 1 on pool:horde-uba-1 "
                                "(windows, tree " + "b" * 12 + ")")
+
+
+def test_replay_remote_does_not_crash_on_characters_the_console_cannot_encode(
+        monkeypatch):
+    from claude_launcher import test_window
+
+    exc = test_window.RemoteResult({
+        "exit_code": 1, "machine": "pool:horde-uba-1", "platform": "windows",
+        "tree": "c" * 40, "output": "prefix \ufffd FAILED t.py::x\n"})
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp949", errors="strict")
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(sys, "stderr", err)
+    assert cli_window._replay_remote(exc) == 1
+    stream.flush()
+    written = raw.getvalue().decode("cp949")
+    assert "prefix ? FAILED t.py::x" in written
+    assert "window run: REMOTE RESULT exit 1 on pool:horde-uba-1" in err.getvalue()
 
 
 def test_window_run_refusal_and_missing_command(monkeypatch, capsys):
