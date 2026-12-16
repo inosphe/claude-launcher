@@ -1331,6 +1331,14 @@ def build_app(
     filed_hooks = getattr(manager, "filed_hooks", None)
     if filed_hooks is not None:
         filed_hooks.append(gate_registry.lifecycle_closer(gates))
+    # A session directory that archive or clear --logs left in place for a
+    # registered worktree in it: a person hears which and why
+    # (claunch-t9ska.17).
+    kept_tree_hooks = getattr(manager, "kept_tree_hooks", None)
+    if kept_tree_hooks is not None:
+        from . import tree_delete
+
+        kept_tree_hooks.append(tree_delete.notice_hook(app))
 
     async def _uninstall_gates(_app: web.Application) -> None:
         if gate_registry.active() is gates:

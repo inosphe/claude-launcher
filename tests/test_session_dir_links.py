@@ -322,3 +322,541 @@ def time_now() -> float:
     import time
 
     return time.time()
+
+
+# -- registered worktrees inside a session tree (claunch-t9ska.17) -----------
+
+
+def _repo_with_remote(tmp_path: Path) -> Path:
+    """A repository whose master is pushed to a bare remote (origin/master)."""
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "user.name", "t")
+    (repo / "README").write_text("r\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-q", "-m", "init")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "-u", "origin", "master")
+    return repo
+
+
+def _scope_worktree(repo: Path, at: Path, *, owner: str = "", unpushed: bool = False,
+                    dirty: bool = False) -> Path:
+    """A registered worktree at ``at`` on ``scope/<name>``, as milestone made
+    them under scratch: an owner record when ``owner``, a commit only it holds
+    when ``unpushed``, an untracked file when ``dirty``."""
+    from claude_launcher import worktree as worktree_mod
+
+    _git(repo, "worktree", "add", "-q", "-b", f"scope/{at.name}", str(at), "master")
+    if owner:
+        worktree_mod._write_record(at, {"owner": owner, "purpose": "scope"})
+    if unpushed:
+        (at / "work.txt").write_text("w\n", encoding="utf-8")
+        _git(at, "add", "work.txt")
+        _git(at, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+             "commit", "-q", "-m", "work")
+        _git(at, "checkout", "-q", "--detach")  # only HEAD holds the commit
+        _git(repo, "branch", "-q", "-D", f"scope/{at.name}")
+    if dirty:
+        (at / "notes.txt").write_text("unsaved\n", encoding="utf-8")
+    return at
+
+
+def _registered(repo: Path, path: Path) -> bool:
+    listed = _git(repo, "worktree", "list", "--porcelain")
+    want = os.path.normcase(os.path.abspath(path))
+    return any(os.path.normcase(os.path.abspath(line[len("worktree "):])) == want
+               for line in listed.splitlines() if line.startswith("worktree "))
+
+
+def _scratch(name: str) -> Path:
+    from claude_launcher.daemon import paths
+
+    scratch = paths.session_scratch_dir(name)
+    scratch.mkdir(parents=True, exist_ok=True)
+    (paths.session_dir(name) / "output.log").write_text("log\n", encoding="utf-8")
+    return scratch
+
+
+def _kept_spy(mgr) -> list:
+    seen: list = []
+    mgr.kept_tree_hooks.append(lambda name, how, kept: seen.append((name, how, kept)))
+    return seen
+
+
+def test_archive_takes_a_clean_owned_scope_worktree_through_worktree_remove(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    wt = _scope_worktree(repo, _scratch("sz") / "scope-a", owner="sz")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert not paths.session_dir("sz").exists()
+    assert not _registered(repo, wt), "the git registration went with the checkout"
+    assert seen == []
+
+
+def test_archive_keeps_a_scope_worktree_with_unsaved_files_and_reports_it(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    wt = _scope_worktree(repo, _scratch("sz") / "scope-a", owner="sz", dirty=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert _registered(repo, wt)
+    assert (paths.session_dir("sz") / "output.log").exists(), "the directory stays whole"
+    [(name, how, kept)] = seen
+    assert (name, how) == ("sz", "archive")
+    assert [(Path(r["path"]).name, r["code"]) for r in kept] == [("scope-a", "changes")]
+    events = [e for e in mgr.events.rows(mgr._sessions["sz"]) if e["kind"] == "session_tree_kept"]
+    assert events and events[-1]["details"]["kept"][0]["code"] == "changes"
+
+
+def test_archive_keeps_another_sessions_scope_worktree(home, tmp_path):
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    wt = _scope_worktree(repo, _scratch("sz") / "scope-a", owner="someone-else")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert _registered(repo, wt) and (wt / "README").exists()
+    assert [r["code"] for r in seen[0][2]] == ["owner"]
+
+
+def test_an_ownerless_scope_worktree_goes_only_when_its_head_is_on_a_remote(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    scratch = _scratch("sz")
+    pushed = _scope_worktree(repo, scratch / "scope-pushed")
+    local = _scope_worktree(repo, scratch / "scope-local", unpushed=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert not _registered(repo, pushed) and not pushed.exists()
+    assert _registered(repo, local)
+    assert (local / "work.txt").read_text(encoding="utf-8") == "w\n"
+    assert [(Path(r["path"]).name, r["code"]) for r in seen[0][2]] == [("scope-local", "unpushed")]
+    assert paths.session_dir("sz").exists()
+
+
+def test_clear_logs_takes_worktrees_first_and_keeps_an_unsaved_one(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "a")
+    _dead(mgr, "b")
+    clean = _scope_worktree(repo, _scratch("a") / "scope-a", owner="a")
+    dirty = _scope_worktree(repo, _scratch("b") / "scope-b", owner="b", dirty=True)
+    seen = _kept_spy(mgr)
+
+    assert sorted(mgr.clear(logs=True)) == ["a", "b"]
+
+    assert not paths.session_dir("a").exists() and not _registered(repo, clean)
+    assert _registered(repo, dirty) and (dirty / "notes.txt").exists()
+    assert [(n, how, [r["code"] for r in kept]) for n, how, kept in seen] == [
+        ("b", "clear --logs", ["changes"])]
+
+
+def test_a_real_worktree_and_a_junction_to_another_in_one_scratch(home, tmp_path):
+    """The live shape (s1439, th-a0dbf0): scope checkouts as real directories
+    beside ``scope-<id>`` junctions to worktrees moved to another drive. The
+    real one is taken through worktree_remove; the junction goes as a link and
+    the worktree it names stays registered with its files."""
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "w2")
+    scratch = _scratch("w2")
+    real = _scope_worktree(repo, scratch / "scope-real", owner="w2")
+    moved = _scope_worktree(repo, tmp_path / "works" / "w2-5tq45", owner="w2")
+    _target(moved)
+    junction(moved, scratch / "scope-5tq.45")
+
+    mgr.archive("w2")
+
+    assert not paths.session_dir("w2").exists()
+    assert not _registered(repo, real)
+    assert _registered(repo, moved)
+    _survived(moved)
+
+
+def test_archive_on_the_loop_takes_worktrees_off_the_loop_then_the_tree(home, tmp_path):
+    import asyncio
+    import threading
+
+    from claude_launcher.daemon import paths, tree_delete
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    wt = _scope_worktree(repo, _scratch("sz") / "scope-a", owner="sz")
+    threads_seen: list = []
+    real = tree_delete.remove_worktrees
+
+    def spy(top, name):
+        threads_seen.append(threading.get_ident())
+        return real(top, name)
+
+    async def run():
+        loop_thread = threading.get_ident()
+        import claude_launcher.daemon.tree_delete as td
+
+        td.remove_worktrees = spy
+        try:
+            mgr.archive("sz")
+            for _ in range(1000):
+                if not paths.session_dir("sz").exists() and not _trash_entries():
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            td.remove_worktrees = real
+        assert threads_seen and threads_seen[0] != loop_thread
+
+    asyncio.run(run())
+    assert not paths.session_dir("sz").exists()
+    assert not _registered(repo, wt)
+    event = [e for e in mgr.events.rows(mgr._sessions["sz"]) if e["kind"] == "archive"]
+    assert event[-1]["details"]["cleaned"] == "deferred"
+
+
+def _trash_entries() -> list:
+    from claude_launcher.daemon import paths
+
+    trash = paths.sessions_trash_root()
+    return list(trash.iterdir()) if trash.exists() else []
+
+
+def test_a_session_back_before_its_worktrees_are_taken_keeps_its_directory(home, tmp_path):
+    import asyncio
+
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    _scope_worktree(repo, _scratch("sz") / "scope-a", owner="sz")
+
+    async def run():
+        mgr.archive("sz")
+        _dead(mgr, "sz")  # a respawn put a new record in its place
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert (paths.session_dir("sz") / "output.log").exists()
+    assert _trash_entries() == []
+
+
+def test_the_trash_sweep_leaves_a_tree_holding_a_worktree(home, tmp_path):
+    from claude_launcher.daemon import paths
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    repo = _repo_with_remote(tmp_path)
+    trash = paths.sessions_trash_root()
+    moved = trash / "old.1.2"
+    wt = _scope_worktree(repo, moved / "scratch" / "scope-a", owner="old")
+    plain = trash / "plain.1.3"
+    plain.mkdir(parents=True)
+
+    removed = sweep_sessions_trash(pid=999999)
+
+    assert [p.name for p in removed] == ["plain.1.3"]
+    assert (wt / "README").exists()
+
+
+def test_the_notice_names_the_kept_paths_and_goes_to_the_user_once(home, tmp_path):
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import tree_delete
+
+    posted: list = []
+
+    class Threads:
+        def by_ref(self, session, ref):
+            return next((p for p in posted if p[2] == ref), None)
+
+        def open(self, owner, session, title):
+            return {"thread": {"id": "th-1"}}
+
+        def post(self, session, tid, text, ref=None):
+            posted.append((session, text, ref))
+
+    class Manager:
+        def get(self, name):
+            return SimpleNamespace(sdef=SimpleNamespace(parent=None), exited=True)
+
+    hook = tree_delete.notice_hook({"manager": Manager(), "threads": Threads()})
+    kept = [{"path": "C:/x/scratch/scope-a", "code": "changes", "reason": "1 file"}]
+    hook("sz", "archive", kept)
+    hook("sz", "archive", kept)
+
+    assert len(posted) == 1
+    session, text, _ref = posted[0]
+    from claude_launcher.threads import store as thread_store
+
+    assert session == "sz" and text.startswith(f"@{thread_store.USER} ")
+    assert "C:/x/scratch/scope-a" in text and "changes" in text
+
+
+def test_a_submodule_in_a_plain_clone_is_no_worktree_and_goes_with_the_tree(home, tmp_path):
+    """Review (f), s1433-bl: a clone under scratch with a submodule. The
+    submodule's ``.git`` file names ``.git/modules/sub``, whose admin holds
+    no ``commondir``: it is an ordinary part of the tree, and the session
+    directory goes."""
+    from claude_launcher.daemon import paths, tree_delete
+
+    sub_src = tmp_path / "subsrc"
+    sub_src.mkdir()
+    _git(sub_src, "init", "-q", "-b", "master")
+    (sub_src / "s.txt").write_text("s\n", encoding="utf-8")
+    _git(sub_src, "add", "s.txt")
+    _git(sub_src, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+         "commit", "-q", "-m", "s")
+    mgr = _manager()
+    _dead(mgr, "sz")
+    clone = _scratch("sz") / "clone"
+    clone.mkdir()
+    _git(clone, "init", "-q", "-b", "master")
+    _git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+         str(sub_src), "sub")
+    assert (clone / "sub" / ".git").is_file()
+    assert tree_delete.find_worktrees(paths.session_dir("sz")) == []
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert not paths.session_dir("sz").exists()
+    assert seen == []
+    assert (sub_src / "s.txt").exists()
+
+
+def test_a_gitdir_file_naming_no_repository_goes_with_the_tree(home, tmp_path):
+    """Review (g): a ``.git`` file whose admin does not exist (a test
+    artefact) names no worktree; the tree goes, in archive and in the trash
+    sweep alike."""
+    from claude_launcher.daemon import paths
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    fake = _scratch("sz") / "fake"
+    fake.mkdir()
+    (fake / ".git").write_text(f"gitdir: {tmp_path / 'nowhere' / 'wt'}\n", encoding="utf-8")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert not paths.session_dir("sz").exists() and seen == []
+
+    trash = paths.sessions_trash_root()
+    left = trash / "old.1.2" / "scratch" / "fake"
+    left.mkdir(parents=True)
+    (left / ".git").write_text("gitdir: ../../nowhere\n", encoding="utf-8")
+    assert [p.name for p in sweep_sessions_trash(pid=999999)] == ["old.1.2"]
+
+
+def test_a_copy_of_a_worktrees_git_file_is_kept_by_its_back_reference(home, tmp_path):
+    """A ``.git`` file copied from a registered worktree names a real admin
+    (``commondir``), so it is a candidate; its admin names the original, so
+    the copy is kept as ``backref``. A back reference that does not match is
+    never read as "delete it" (s1433-bl @2549fa528): the directory stays,
+    with one notice, and the original keeps its files and registration."""
+    import shutil as _shutil  # copying a file in the test, not deleting
+
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    original = _scope_worktree(repo, tmp_path / "works" / "orig", owner="sz")
+    mgr = _manager()
+    _dead(mgr, "sz")
+    copy = _scratch("sz") / "copy"
+    copy.mkdir()
+    _shutil.copyfile(original / ".git", copy / ".git")
+    (copy / "only-here.txt").write_text("unique\n", encoding="utf-8")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (copy / "only-here.txt").read_text(encoding="utf-8") == "unique\n"
+    assert [r["code"] for r in seen[0][2]] == ["backref"]
+    assert paths.session_dir("sz").exists()
+    assert _registered(repo, original) and (original / "README").exists()
+
+
+def test_a_worktree_added_through_an_ancestor_junction_is_still_found(home, tmp_path):
+    """s1433-bl @2549fa528 (1): the session tree lies under a junction and
+    the worktree was added by that path; git writes the resolved path into
+    the admin's gitdir. The worktree is still found; its back reference does
+    not match as written, so it is kept (``backref``) with its unsaved file."""
+    repo = _repo_with_remote(tmp_path)
+    real = tmp_path / "real"
+    (real / "s2" / "scratch").mkdir(parents=True)
+    alias = junction(real, tmp_path / "alias")
+    top = alias / "s2"
+    wt = _scope_worktree(repo, top / "scratch" / "via-alias", owner="s2", dirty=True)
+    mgr = _manager()
+    _dead(mgr, "s2")
+    seen = _kept_spy(mgr)
+
+    assert mgr._take_session_tree("s2", top, "archive") is False
+
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert [r["code"] for r in seen[0][2]] == ["backref"]
+    assert _registered(repo, real / "s2" / "scratch" / "via-alias")
+
+
+def test_a_clean_worktree_through_an_ancestor_junction_is_kept_too(home, tmp_path):
+    """Kept even with nothing unsaved: the judgment errs toward keeping."""
+    repo = _repo_with_remote(tmp_path)
+    real = tmp_path / "real"
+    (real / "s2" / "scratch").mkdir(parents=True)
+    alias = junction(real, tmp_path / "alias")
+    wt = _scope_worktree(repo, alias / "s2" / "scratch" / "via-alias", owner="s2")
+    mgr = _manager()
+    _dead(mgr, "s2")
+
+    assert mgr._take_session_tree("s2", alias / "s2", "archive") is False
+    assert (wt / "README").exists()
+
+
+def test_a_worktree_with_a_relative_gitdir_is_still_found(home, tmp_path):
+    """s1433-bl @2549fa528 (2): ``worktree add --relative-paths`` writes
+    relative gitdir files both ways. The worktree is found and its unsaved
+    file stays."""
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "s1")
+    at = _scratch("s1") / "scope-rel"
+    done = subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--relative-paths",
+                           "-b", "scope/rel", str(at), "master"], capture_output=True, text=True)
+    if done.returncode:
+        pytest.skip(f"git has no --relative-paths: {done.stderr.strip()}")
+    assert not os.path.isabs((at / ".git").read_text(encoding="utf-8")[len("gitdir:"):].strip())
+    (at / "notes.txt").write_text("unsaved\n", encoding="utf-8")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("s1")
+
+    assert (at / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert [r["code"] for r in seen[0][2]] == ["changes"]
+    assert paths.session_dir("s1").exists()
+
+
+def test_a_second_archive_of_the_same_kept_tree_sends_no_second_notice(home, tmp_path):
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    _scope_worktree(repo, _scratch("sz") / "scope-a", owner="sz", dirty=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+    mgr.archive("sz")
+
+    assert len(seen) == 1
+
+
+def test_the_trash_sweep_leaves_a_worktree_moved_there_with_its_session(home, tmp_path):
+    """A daemon that moved a session directory to the trash before this
+    change parted its worktree from its registration: the back reference no
+    longer matches, the admin still names a worktree -- left for a person."""
+    import os as _os
+
+    from claude_launcher.daemon import paths
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    repo = _repo_with_remote(tmp_path)
+    wt = _scope_worktree(repo, _scratch("old") / "scope-a", owner="old")
+    trash = paths.sessions_trash_root()
+    trash.mkdir(parents=True, exist_ok=True)
+    moved = trash / "old.1.2"
+    _os.replace(paths.session_dir("old"), moved)
+
+    assert sweep_sessions_trash(pid=999999) == []
+    assert (moved / "scratch" / "scope-a" / "README").exists()
+    assert not wt.exists()
+
+
+def test_a_worktree_below_the_shallow_bound_takes_the_careful_path(home, tmp_path):
+    """s1433-bl @6493a5686: below SHALLOW_DEPTH the look cannot say "none";
+    it answers "maybe", so archive takes worktrees where they lie and an
+    unsaved file in a deep one stays where it was."""
+    from claude_launcher.daemon import paths, tree_delete
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    deep = _scratch("sz")
+    for i in range(tree_delete.SHALLOW_DEPTH + 1):
+        deep = deep / f"d{i}"
+    wt = _scope_worktree(repo, deep / "scope-deep", owner="sz", dirty=True)
+    assert tree_delete.may_hold_worktree(paths.session_dir("sz")) is True
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert [r["code"] for r in seen[0][2]] == ["changes"]
+    assert _registered(repo, wt)
+
+
+def test_a_shallow_tree_with_no_worktree_answers_no(home, tmp_path):
+    from claude_launcher.daemon import tree_delete
+
+    top = tmp_path / "s"
+    (top / "a" / "b").mkdir(parents=True)
+    (top / "a" / "b" / "f.txt").write_text("x", encoding="utf-8")
+    assert tree_delete.may_hold_worktree(top) is False
+
+
+def test_a_worktree_below_the_shallow_bound_stays_on_the_loop_path_too(home, tmp_path):
+    """The loop path of the same case: archive does not move the tree to the
+    trash (which would part the worktree from its registration); the
+    worktree stays where it is, unsaved file and registration with it."""
+    import asyncio
+
+    from claude_launcher.daemon import paths, tree_delete
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    deep = _scratch("sz")
+    for i in range(tree_delete.SHALLOW_DEPTH + 1):
+        deep = deep / f"d{i}"
+    wt = _scope_worktree(repo, deep / "scope-deep", owner="sz", dirty=True)
+    seen = _kept_spy(mgr)
+
+    async def run():
+        mgr.archive("sz")
+        for _ in range(1000):
+            if seen:
+                break
+            await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert _registered(repo, wt)
+    assert _trash_entries() == []
+    assert (paths.session_dir("sz") / "output.log").exists()
