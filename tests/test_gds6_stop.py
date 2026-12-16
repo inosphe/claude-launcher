@@ -350,3 +350,37 @@ def test_a_frame_id_finds_its_newest_open_run_with_the_sessions_header(gds6):
     gds6.run["status"] = "stopped"
     with pytest.raises(milestone.MilestoneError, match="no open run"):
         milestone_unlock.stop_run_of(NoScopes(), "m1", "fr-7", conn=conn(gds6, "s9"))
+
+
+def test_the_caller_never_comes_from_the_environment(monkeypatch):
+    """px83d review c: the daemon's CLAUNCH_SESSION is the shell that started
+    it; a caller named from it would be recorded in gds6's audit."""
+    monkeypatch.setenv("CLAUNCH_SESSION", "the-shell-that-started-the-daemon")
+    assert ps.caller_name("") == "claunch:" + ps.NO_SESSION
+    assert ps.caller_name("s9") == "claunch:s9"
+
+
+def test_the_stopped_note_goes_to_the_board_the_daemon_names(gds6, monkeypatch, tmp_path):
+    """px83d review b: the embed's board is the session's to write; where a
+    person's press writes STOPPED is the posting session's checkout."""
+    boards = []
+    monkeypatch.setattr(milestone, "CliBoard",
+                        lambda d: type("B", (), {"comment": lambda self, i, t: boards.append(d)})())
+    ref = judged(gds6, scope="claunch-x1", board="C:/somewhere/else")
+    assert S.with_board(ref, str(tmp_path))[S.NAME]["board"] == str(tmp_path)
+    assert S.with_board(ref, "")[S.NAME]["board"] == ""
+
+    async def scenario(req, mgr):
+        a = await req("POST", "/api/threads", {"to": "s1", "title": "Stop", "text": "see"})
+        tid = a["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/messages",
+                  {"session": "s1", "text": "stop?", "embeds": [ref]})
+        page = await req("GET", f"/api/threads/{tid}")
+        msg = [m for m in page["messages"] if m.get("embeds")][0]
+        done = await req("POST", f"/api/threads/{tid}/messages/{msg['id']}/cards/0", {"action": "stop"})
+        assert done["result"] == "stopped"
+        cwd = mgr.get("s1").sdef.cwd or ""
+        assert boards == ([cwd] if cwd else []), boards
+        assert "C:/somewhere/else" not in boards
+
+    run(tmp_path, scenario, names=("s1",), auth=True)

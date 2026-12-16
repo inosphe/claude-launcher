@@ -220,6 +220,14 @@ def stopped_text(ref: dict, action_id: str, person: str) -> str:
             f"scan {ev.get('scan_id') or '-'}{commit} — {g.get('reason') or ''}").rstrip(" —")
 
 
+def with_board(ref: dict, board: str) -> dict:
+    """``ref`` with its board replaced by ``board``: the daemon names where a
+    STOPPED note goes (the checkout of the session that posted the card), so
+    a path written into the embed never chooses which board a person's press
+    writes to. ``""`` writes no note."""
+    return {NAME: {**ref[NAME], "board": str(board or "")}}
+
+
 def _board_comment(ref: dict, text: str) -> str:
     """Write ``text`` on the scope's issue; ``"written"``, ``""`` (the card
     names no scope) or why it could not."""

@@ -1693,14 +1693,19 @@ def test_ensure_waits_for_the_measurement_and_reports_before_and_after(fake):
     assert rec["measured_sha"] == "c" * 40 and rec["catalog_id"] == "c2"
 
 
-def test_ensure_a_wait_that_runs_out_is_exit_5_and_unconfirmed(fake, monkeypatch):
+def test_ensure_a_wait_that_runs_out_is_exit_5_and_unconfirmed(fake):
     fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
     fake.on("POST", "/api/catalog/ensure", (202, {"ok": True, "state": "started", "measuring": JOB}))
     fake.on("GET", "/api/catalog/status", (200, {"ok": True, "measuring": JOB, "last": LAST}))
+    # The clock is resources_ensure's own argument: patching time.monotonic
+    # would move every timeout in the process, the HTTP calls' included.
     ticks = iter(range(0, 1000, 10))
-    monkeypatch.setattr(milestone_gds6.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(milestone_gds6.time, "sleep", lambda s: None)
-    code, out, err = _ensure(fake, ensure_wait=25, poll=1, json=True)
+    out, err, slept = [], [], []
+    conn = milestone_gds6.connection(_planner(fake.url))
+    code = milestone_gds6.resources_ensure(conn, out.append, err.append, as_json=True,
+                                           wait_timeout=25, poll=1, clock=lambda: next(ticks),
+                                           sleep=slept.append)
+    assert slept and set(slept) == {1}
     rec = json.loads(out[0])
     assert code == planner_http.EXIT["timeout"] == 5
     assert rec["result"] == "timeout" and rec["unsecured"]["after"] is None

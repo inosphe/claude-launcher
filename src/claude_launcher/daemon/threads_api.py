@@ -181,7 +181,7 @@ from urllib.parse import quote
 
 from aiohttp import web
 
-from .. import thread_cards
+from .. import thread_cards, thread_cards_gds6stop
 from ..threads import guest_brief
 from ..threads import store as thread_store
 from . import (actors, paths, shadow_threads, shared_reads, talk_links, thread_gates,
@@ -2671,6 +2671,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return web.json_response(res)
         return handler
 
+    def author_cwd(author) -> str:
+        """The checkout of the session that wrote a message, ``""`` when the
+        author is no session this daemon runs (the person, a remote guest)."""
+        try:
+            return str(manager.get(str(author or "")).sdef.cwd or "")
+        except Exception:  # noqa: BLE001 -- no such session: no board
+            return ""
+
     async def h_card_action(request):
         """``POST /api/threads/{id}/messages/{mid}/cards/{n}`` (claunch-gi2ru):
         a person's click on the ``n``-th embed card of message ``mid`` --
@@ -2703,7 +2711,13 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if kind is None or kind.action is None:
             return web.json_response({"error": f"a {kind.name if kind else 'unknown'} card has no action"},
                                      status=400)
-        status, answer = await asyncio.to_thread(kind.action, app, refs[n], body, gds6_person())
+        ref = refs[n]
+        if kind.name == thread_cards_gds6stop.NAME:
+            # The board a stop's STOPPED note goes to is the daemon's to name:
+            # the checkout of the session that posted the card, never a path
+            # the embed carries (px83d review b).
+            ref = thread_cards_gds6stop.with_board(ref, author_cwd(msg.get("author")))
+        status, answer = await asyncio.to_thread(kind.action, app, ref, body, gds6_person())
         # A kind whose reference carries what the person was shown (a gds6
         # stop card's judgement, claunch-px83d) answers the reference as it
         # is now; the message keeps that one, so the next read and the next

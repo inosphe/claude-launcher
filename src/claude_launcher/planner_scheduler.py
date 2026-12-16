@@ -30,7 +30,6 @@ what goes to the board -- is :mod:`milestone_unlock`'s.
 from __future__ import annotations
 
 import json
-import os
 import re
 import urllib.parse
 import urllib.request
@@ -96,12 +95,20 @@ def call(server: str, workspace: str, method: str, path: str, body: Optional[dic
     return planner_http._request(req, timeout, opener, session=session)
 
 
+#: The caller a call made for no session records (a person's shell).
+NO_SESSION = "unknown"
+
+
 def caller_name(session: str = "") -> str:
     """The ``caller`` gds6 records: ``claunch:<session>``
     (:func:`planner_http.session_value`, the same string a session's calls
     carry in :data:`planner_http.SESSION_HEADER` -- gds6 refuses a write whose
-    header and caller differ, 400 ``caller_mismatch``)."""
-    return planner_http.session_value(session or os.environ.get("CLAUNCH_SESSION", "") or "unknown")
+    header and caller differ, 400 ``caller_mismatch``). The session comes from
+    the caller, the same source as the header: this never reads
+    ``CLAUNCH_SESSION``, which in the daemon is the session of the shell that
+    started it (claunch-2yiij) and would be recorded as the caller of a call
+    no session made (px83d review c). No session is :data:`NO_SESSION`."""
+    return planner_http.session_value(session or NO_SESSION)
 
 
 def new_request_id(caller: str) -> str:
