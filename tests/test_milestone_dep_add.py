@@ -96,8 +96,12 @@ def test_running_it_again_after_the_run_closed_records_and_clears_the_wait(fake,
     assert milestone.pending_prereqs(b.rows["s3"]["comments"]) == []
 
 
-def test_a_blocker_without_a_frame_goes_to_the_board_only(fake, setup):
+def test_a_scope_without_a_frame_records_its_prerequisites_on_the_board_only(fake, setup):
+    # No gds6 frame to record against. A frameless blocker of a framed scope
+    # is an external prerequisite (test_milestone_external_pred.py).
     b, conn = setup
+    b.rows["s3"]["labels"].append(milestone.LABEL_DIRECT)
+    b.rows["s3"]["external_ref"] = None
     b.add("p1", parent=None, ref=None)
     out = mu.record_prereqs(b, NAME, "s3", ["p1"], reason="r", conn=conn, caller="c")
     assert posts(fake) == [] and out["gds6"] == "none" and out["plain"] == ["p1"]
