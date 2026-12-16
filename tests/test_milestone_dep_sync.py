@@ -232,6 +232,26 @@ def test_the_summary_counts_ready_scopes_a_design_would_hold(fake, setup, monkey
     assert row["missing"][0]["state"] == "merged"
 
 
+def test_a_held_scope_is_left_out_of_the_ready_count_even_when_ready_answers_it(
+        fake, setup, monkeypatch):
+    # sz-m1 bw7: `milestone ready` answers a scope with the hold label
+    # (claunch-stq9c); the summary counts only what sched would assign.
+    b, conn = setup
+    b.rows["s1"]["status"] = "closed"
+    b.rows["s3"]["blocked_by"] = ["s1"]          # gds6 lacks s1 for both
+    b.rows["s2"]["blocked_by"] = ["s1"]
+    b.rows["s2"]["labels"].append(milestone.LABEL_HOLD)
+    _gds6(monkeypatch, fake)
+    fake.on("POST", MOVE.format("s3"), (200, _move("s3", 2, 3)))
+    fake.on("POST", MOVE.format("s2"), (200, _move("s2", 1, 3)))
+    assert sorted(r["id"] for r in milestone.ready(b, NAME)) == ["s2", "s3"]
+    j = _judge(b, conn)
+    rows = {r["scope"]: r for r in j["rows"]}
+    assert rows["s2"]["board_state"] == "held" and rows["s2"]["design_held"]
+    assert not rows["s2"]["ready"] and rows["s3"]["ready"]
+    assert (j["summary"]["ready"], j["summary"]["ready_held"]) == (1, 1)
+
+
 def test_moves_forward_to_the_end_and_back_are_counted_apart(fake, setup, monkeypatch):
     b, conn = setup
     order = ("s1", "s2", "s3", "s4", "s5")

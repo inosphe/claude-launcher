@@ -177,8 +177,12 @@ def judge(board, name: str, *, conn: dict, caller: str = "", scopes: Optional[Li
         if unknown:
             raise Usage(f"not a framed scope of {name}: {' '.join(unknown)}")
     states = board_states(board, name)
-    # The same ready set ``claunch milestone ready`` answers (sched assigns from it).
-    ready_ids = {str(r.get("id")) for r in milestone.ready(board, name)}
+    # The same ready set ``claunch milestone ready`` answers (sched assigns
+    # from it), less the scopes ``milestone.state`` reads as held: ``ready``
+    # answers a held scope too (sz-m1 bw7), which is claunch-stq9c's bug, and
+    # no one assigns a held scope (sched, th-10f471 m-4a5381ae).
+    ready_ids = {str(r.get("id")) for r in milestone.ready(board, name)
+                 if states.get(str(r.get("id"))) != "held"}
     got = (read or milestone._read_preds)(planner)
     body = got.get("body") or {} if got.get("state") == "ok" else {}
     orders = _orders(body)
