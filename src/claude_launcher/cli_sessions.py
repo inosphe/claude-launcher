@@ -3224,7 +3224,7 @@ _LIVE_KEYS = (
     # daemon/compaction_state.py at each reminder / reply / signal
     # (claunch-2ybw3.2, .8; the Settings card of claunch-2ybw3.9)
     "session_reminder_reduce", "session_reminder_full_every",
-    "flow_reply_reduce", "flow_reply_full_every", "compaction",
+    "flow_reply_reduce", "flow_reply_full_every", "flow_reply_schema", "compaction",
     # read by threads_mcp.policy on every thread tool call, by
     # daemon/restart_wait.default_timeout on every await_daemon_restart and
     # by ``claunch sessions`` on every call (claunch-2ybw3.16)
@@ -3281,6 +3281,14 @@ def _cmd_daemon_config(args: argparse.Namespace) -> int:
         if args.value.strip().lower() not in install.TRANSPORTS:
             print(f"error: mcp_transport must be one of {', '.join(install.TRANSPORTS)}",
                   file=sys.stderr)
+            return 1
+        args.value = args.value.strip().lower()
+    if args.key == "flow_reply_schema":
+        from .cflow2 import reply_schema
+
+        if args.value.strip().lower() not in reply_schema.SCHEMAS:
+            print(f"error: flow_reply_schema must be one of "
+                  f"{', '.join(reply_schema.SCHEMAS)}", file=sys.stderr)
             return 1
         args.value = args.value.strip().lower()
     if args.key == "vm_softnet_block":

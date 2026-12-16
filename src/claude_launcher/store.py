@@ -760,6 +760,12 @@ DAEMON_DEFAULTS = {
     # out whole. Off keeps every reply whole (brief). Read LIVE.
     "flow_reply_reduce": False,
     "flow_reply_full_every": 8,
+    # The cflow v2 MCP reply schema (claunch-kj99i.1, cflow2/reply_schema.py):
+    # "v2" (default) is the existing next+brief reply; "v3" wraps the reply in
+    # the versioned envelope with the per-tool section registry, summary
+    # default, sections=[...] lookup and as_of/changed_since_reference. Read
+    # LIVE on every flow_* call; the default switch is a separate decision.
+    "flow_reply_schema": "v2",
     # The thread MCP tools (threads_mcp.policy, claunch-2ybw3.16): how many
     # read messages a default thread_read shows before the first unread one,
     # a guest's first read (newest N) and later reads (at most N unread),
