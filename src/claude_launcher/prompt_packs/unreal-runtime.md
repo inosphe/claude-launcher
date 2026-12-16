@@ -55,7 +55,8 @@ skill)에 둔다. 그 문서가 있으면 이 팩보다 먼저 읽고, 값이 �
 
 ### 새 worktree
 
-- `git worktree add`는 추적 파일만 체크아웃한다. 새 worktree에는 `Binaries/`, `Intermediate/`,
+- 새 worktree는 `claunch worktree create`로 만들고, 다 쓰면 `claunch worktree remove`로 지운다.
+- git의 worktree 체크아웃은 추적 파일만 담는다. 새 worktree에는 `Binaries/`, `Intermediate/`,
   gitignore된 플러그인, 생성된 스크립트 산출물이 없다.
 - 저장소에 `.claunch/worktree.yaml` 생성 훅이 있으면 그것이 복사를 맡는다. 없으면 무엇을
   복사했는지 보고에 적는다.

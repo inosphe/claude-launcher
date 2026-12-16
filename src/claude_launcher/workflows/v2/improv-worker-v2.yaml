@@ -2087,9 +2087,10 @@ nodes:
       사용한다. 대상 저장소에 그 기준이 없거나 판단할 수 없으면 추측하지 않고
       retry를 반환한다. 세션 접두사의 새 이름을
       고르고 기존 디렉터리나 브랜치와 충돌하면 다른 이름을 쓴다. 기존
-      워크트리와 브랜치를 재사용하거나 수정하지 않는다. `git worktree add
-      -b`로 전용 워크트리와 브랜치를 만들고 그 경로의 Git 저장소, 브랜치,
-      점유 상태를 확인한다. 만들기 또는 검사에 실패하면 원인과 만들어진
+      워크트리와 브랜치를 재사용하거나 수정하지 않는다. `claunch worktree create
+      <이름> --repo <대상 저장소> -b <브랜치> --start <기준> --json`으로 전용
+      워크트리와 브랜치를 만들고(경로는 답의 `path`다. 이미 있는 이름은 이
+      명령이 거절한다) 그 경로의 Git 저장소, 브랜치, 점유 상태를 확인한다. 만들기 또는 검사에 실패하면 원인과 만들어진
       경로를 기록하고 retry를 반환한다. 생성된 파일을 임의로 삭제하지 않는다.
 
       이슈 보드는 원래 런이 사용한 보드다. 그 기준 디렉터리에서
@@ -2475,8 +2476,10 @@ nodes:
       노드다 — 지금 체크아웃의 HEAD·브랜치·index는 건드리지 않는다.
 
       계획의 worktree 경로와 branch가 비어 있거나 이미 있는 디렉터리·브랜치와
-      충돌하면 만들지 않고 fail로 보고한다. `git worktree add <worktree>
-      -b <branch> <base>`로 전용 워크트리와 브랜치를 함께 만든다. 기준
+      충돌하면 만들지 않고 fail로 보고한다. `claunch worktree create <계획 경로의
+      디렉터리 이름> -b <branch> --start <base> --json`으로 전용 워크트리와
+      브랜치를 함께 만든다. 실제 경로는 답의 `path`이고, 계획의 경로와
+      다르면(저장소의 worktrees 디렉터리 설정) 답의 경로를 보고한다. 기준
       커밋이 계획의 base_hash와 같은지 `git rev-parse <base>`로 확인한다.
       만들기 또는 검사에 실패하면 원인과 만들어진 경로를 기록하고 fail로
       보고한다. 생성된 파일을 임의로 삭제하지 않는다.
@@ -2486,7 +2489,7 @@ nodes:
       branch-plan이 정한 결과 대기 항목 목록(covers)도 그대로 보고한다 —
       비어 있으면 빈 목록을 보고한다(claunch-jsnxt).
     done_when: |
-      계획의 경로에 새 워크트리와 브랜치가 만들어졌고, 그 경로의 Git
+      새 워크트리와 브랜치가 만들어졌고(경로는 create 답의 `path`), 그 경로의 Git
       저장소·브랜치·점유 상태가 확인되었으며, 브랜치·기준 해시·워크트리
       경로·shared·mode가 보고에 있다. land-only 회차면 `covers`가 보고에
       있다(빈 목록 포함).
@@ -4325,9 +4328,11 @@ nodes:
       그 항목을 처리한다(claunch-uucld, claunch-az237.35).
       카드에 실린 항목은 결정이 없는 running·lost뿐이다 — skipped·dropped는
       settled이고 사람이 이미 결정했으므로 여기 오지 않으며 다시 묻지 않는다.
-      · rerun: 그 실행을 멈추고(pid로 kill) 같은 tip을 $CLAUNCH_SCRATCH
-        아래 분리 워크트리(`git worktree add --detach <경로> <tip>`)에서
-        targeted-test의 결과 대기 실행 형식으로 다시 띄운다. `flow_collection
+      · rerun: 그 실행을 멈추고(pid로 kill) 같은 tip을 분리 워크트리
+        (`claunch worktree create <세션>-rerun-<tip 앞 8자> --detach --start <tip>
+        --json`, 경로는 답의 `path`)에서 targeted-test의 결과 대기 실행
+        형식으로 다시 띄운다. 그 워크트리는 실행이 끝나 수집된 뒤
+        `claunch worktree remove <경로>`로 지운다. `flow_collection
         set`으로 done·pid를 새 값으로 바꾸고 status는 running으로 둔다.
         lost 항목은 살아 있는 pid가 없을 수 있으니 그때는 띄우기만 한다.
       · drop: `flow_collection set`으로 status dropped. 항목의 이슈에
@@ -4414,15 +4419,17 @@ nodes:
       아니다. 여기 남은 lost는 결정이 없는 행뿐이므로 다시 띄우거나 카드로 묻는다.
       done 파일 없이 프로세스가 사라졌다(세션·셸이 끝났다). 항목의 `measure`가
       정한 도구로 다시 띄운다 — `targeted`(또는 옛 항목)는 같은 tip을
-      $CLAUNCH_SCRATCH 아래의 분리 워크트리(`git worktree add --detach <경로>
-      <tip>`)에서 changed_tests의 결과 대기 실행 형식으로, `preview`는 같은
+      분리 워크트리(`claunch worktree create <세션>-rerun-<tip 앞 8자> --detach
+      --start <tip> --json`, 경로는 답의 `path`)에서 changed_tests의 결과 대기
+      실행 형식으로, `preview`는 같은
       분리 워크트리를 `tools/preview_land.py --worktree --base <target_ref>`로
       잰다(--expect-base는 항목의 target_tip). done·pid를 새 값으로, status를
       running으로 set한다. tip이 아직 없는 항목(마감 전에 lost)은 브랜치 끝을
       tip으로 쓴다. 같은 항목이 세 번째로
       lost면 다시 띄우지 않고 status dropped로 두고 그 이슈에
       `TESTS PENDING DROPPED @ <tip>: lost x3`을 남긴 뒤 상위에 알린다.
-      분리 워크트리는 그 실행이 끝나 수집된 뒤 지운다(`git worktree remove`).
+      분리 워크트리는 그 실행이 끝나 수집된 뒤 지운다(`claunch worktree remove
+      <경로>`).
 
       하지 않는 것: green 항목의 착지(queue-recheck의 land-round가 연다),
       running 항목 기다리기, 전체 스위트.
@@ -4906,9 +4913,10 @@ nodes:
         base에서 가른다.
         영수증에는 `base_seconds`·`base_cached`도 있다. 새 실패가 0이면 영수증
         `exit_code`는 1 그대로다. 끄려면 `--no-compare-base`.
-      · 그 비교가 없는 저장소에서는 실패한 node id만 `git worktree add --detach
-        <임시 경로> <base_hash>`(임시 경로는 `$CLAUNCH_SCRATCH` 아래)에서 같은 명령으로
-        돌려 가르고, 돌린 것을 보고에 적는다.
+      · 그 비교가 없는 저장소에서는 실패한 node id만 분리 워크트리(`claunch worktree
+        create <세션>-base-<base_hash 앞 8자> --detach --start <base_hash> --json`,
+        경로는 답의 `path`)에서 같은 명령으로 돌려 가르고, 돌린 것을 보고에 적는다.
+        다 돌린 뒤 `claunch worktree remove <경로>`로 지운다.
       · 빼야 하는 테스트는 손으로 pytest를 치지 않고 도구에 `--deselect <nodeid>`
         (반복 가능) 또는 `--known-failures <파일>`(줄마다 node id, `#` 주석)로 준다.
       · 보고: `failed`=전체 실패 수, `new_failed`=새 실패 수, `preexisting`=기존 실패
@@ -6264,7 +6272,7 @@ nodes:
       실제로 일어날 머지를 만들어 그 위에서 다시 잰다 — 브랜치 자체는 안
       움직이므로 리뷰어가 승인한 tip이 그대로 착지한다:
         uv run --no-sync python tools/preview_land.py --branch <브랜치> --base <대상>
-      이 한 줄이 실제로 일어날 머지를 임시 워크트리에 만들고(`git worktree add`·
+      이 한 줄이 실제로 일어날 머지를 임시 워크트리에 만들고(`worktree.create`·
       `merge --no-ff`), 그 트리에서 `uv sync`와 `changed_tests.py --repo <tmp>`로
       재고, 녹색이면 `refs/claunch/preview/<브랜치>`를 남기고 워크트리를 지운다
       (claunch-az237.8.4). 직접 다섯 줄로 치던 방식은 사람이 헤더바 Defer를 눌러도
@@ -7879,8 +7887,10 @@ nodes:
       · local: 대상 브랜치를 체크아웃한 작업 트리를 `git worktree list
         --porcelain`에서 찾는다.
         1) 임시 detached 워크트리에서 머지 커밋 M을 만든다:
-             git worktree add --detach "$CLAUNCH_SCRATCH/self-merge" <T>
-             git -C "$CLAUNCH_SCRATCH/self-merge" merge --no-ff <브랜치>
+             claunch worktree create <세션>-self-merge --detach --start <T> --plain --json
+             git -C <답의 path> merge --no-ff <브랜치>
+           `--plain`은 git만 읽는 체크아웃이라는 용도 선언이다 — 저장소의
+           worktree.yaml 규칙을 바꾸지 않는다.
            behind=0이므로 충돌하지 않는다. 충돌하면 그 자체가 T가 고정되지
            않았다는 뜻이다 — `merge --abort` 뒤 moved.
         2) 대상 브랜치를 체크아웃한 작업 트리가 있으면 그 트리가 깨끗한지
@@ -7891,7 +7901,7 @@ nodes:
         3) 체크아웃한 곳이 없으면 `git update-ref refs/heads/<기준> M T`.
            셋째 인자가 compare-and-swap이다 — 대상이 T가 아니면 거절되고,
            그때 moved.
-        끝나면 임시 워크트리를 `git worktree remove`로 지운다.
+        끝나면 임시 워크트리를 `claunch worktree remove <경로>`로 지운다.
       어느 쪽이든 기준 브랜치로의 강제 push, `reset --hard`, 다른 브랜치로의
       머지는 하지 않는다. 원격이 있는 로컬 매체에서 기준 브랜치를 원격에
       push하는 것도 이 스텝의 일이 아니다(리더의 통합 단계에서도 따로 하는
