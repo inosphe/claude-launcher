@@ -11117,6 +11117,11 @@ function railQuietFlags(name) {
     });
   }
 
+  // Keep-warm (claunch-uz50d): the timer left, the window episode, or the
+  // emergency stop when the cache is estimated gone.
+  const kwFlag = keepwarmQuietFlag(s, Date.now() / 1000);
+  if (kwFlag) out.push(kwFlag);
+
   const r = sessCflowRun(name);
   const rem = r && r.timers && r.timers.reminder;
   if (rem && rem.enabled === false) {
@@ -11146,8 +11151,10 @@ function railQuietFlags(name) {
 function applyRailQuiet() {
   const list = $("session-list");
   if (!list) return;
+  const nowSec = Date.now() / 1000;
   for (const li of list.querySelectorAll("li[data-name]")) {
     const old = li.querySelector(".rail-quiet");
+    applyRailCacheRisk(li, (sessionsCache || []).find((x) => x.name === li.dataset.name), nowSec);
     const flags = railQuietFlags(li.dataset.name);
     if (!flags.length) { if (old) old.remove(); continue; }
     const line = old || el("span", "rail-quiet");
@@ -23062,6 +23069,11 @@ $("new-session").addEventListener("submit", async (e) => {
   // that never showed the row (a single-key pool) cannot turn it on. The box
   // lives in the usage block and is hidden unless the pool has two keys.
   if (f.auto_key_switch && f.auto_key_switch.checked) body.auto_key_switch = true;
+  // Window keep-warm (claunch-uz50d): sent only when chosen, so an empty
+  // answer leaves the template/profile default (CLAUNCH_WINDOW_KEEPWARM).
+  if (f.window_keepwarm && f.window_keepwarm.value) {
+    body.window_keepwarm = f.window_keepwarm.value === "on";
+  }
   // The operator's note goes on the session record with the launch
   // (claunch-zy9yk); empty is left off, which is "no note".
   if (f.note && f.note.value.trim()) body.note = f.note.value.trim();
@@ -29182,8 +29194,9 @@ function renderTermWindow(v) {
   if (v && v.session !== currentName) v = null;   // a previous session's read
   termWindowView = v;
   const rows = termWindowRows(v);
-  const show = rows.length > 0 && currentPage === "terminal" && !!currentName;
-  const sig = show ? rows.map((r) => r.kind).join(",") : "hidden";
+  const kwRow = termKeepwarmRow(v, Date.now() / 1000);
+  const show = (rows.length > 0 || !!kwRow) && currentPage === "terminal" && !!currentName;
+  const sig = show ? rows.map((r) => r.kind).concat(kwRow ? ["kw"] : []).join(",") : "hidden";
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
   if (!show) {
@@ -29233,8 +29246,9 @@ function renderTermWindow(v) {
     }
     box.appendChild(line);
   }
+  if (kwRow) box.appendChild(keepwarmLine(kwRow, currentName, Date.now() / 1000));
   if (termWindowError) box.appendChild(el("div", "tw-error", termWindowError));
-  box.appendChild(el("div", "tw-load", termWindowLoad(v)));
+  if (rows.length) box.appendChild(el("div", "tw-load", termWindowLoad(v)));
   box.classList.remove("hidden");
   if (!termWindowTick) {
     termWindowTick = setInterval(() => renderTermWindow(termWindowView), 1000);
@@ -29255,6 +29269,273 @@ async function refreshTermWindow() {
   }
   if (name !== currentName || currentPage !== "terminal") return;
   renderTermWindow(v);
+}
+
+/* ---- keep-warm (claunch-uz50d) ----
+   The daemon's keep-warm clock (daemon/keepwarm.py) types a short ping into
+   an idle session before its prompt cache expires, in two cases: the session
+   holds or waits for the measurement window and its window keep-warm is on
+   (guaranteed for at most 2 h from the episode's start), or a keep timer the
+   user started runs (header's ♨ select: 30m / 1h / 2h / 3h, extendable here).
+   The clock's last view rides the session rows (`keepwarm`) and the /window
+   read; the strip and the rail compute the countdowns between polls. */
+const KEEPWARM_EXTEND_MIN = 30;
+const keepwarmSpans = new Map();   // session -> {until, span}: the timer bar's 100%
+
+/* Seconds since the last model activity over the TTL, by this browser's
+   clock; null when the daemon does not know the last activity. */
+function keepwarmRisk(kw, nowSec) {
+  if (!kw || kw.last_activity === null || kw.last_activity === undefined) return null;
+  const ttl = Number(kw.ttl_seconds) || 300;
+  return Math.max(0, (nowSec - Number(kw.last_activity)) / ttl);
+}
+
+/* The rail's colour for a risk: green at 0 through yellow and orange to red
+   at the TTL; grey once past it (the cache is estimated gone). */
+function keepwarmRiskColor(r) {
+  if (r === null || r === undefined) return "";
+  if (r > 1) return "#6e7681";
+  const hue = Math.round(120 * (1 - Math.min(1, r)));
+  return `hsl(${hue}, 70%, 48%)`;
+}
+
+function keepwarmRiskBand(r) {
+  if (r === null || r === undefined) return "unknown";
+  if (r < 0.5) return "0–50% of TTL";
+  if (r < 0.8) return "50–80% of TTL";
+  if (r <= 1) return "80–100% of TTL";
+  return "past the TTL";
+}
+
+/* The strip's keep-warm row, as data; null when there is none to show. */
+function termKeepwarmRow(v, nowSec) {
+  const kw = v && v.keepwarm;
+  if (!kw) return null;
+  const inWindow = !!(((v.holding || []).length) || ((v.waiting || []).length));
+  const timerLeft = kw.timer_until ? Number(kw.timer_until) - nowSec : 0;
+  if (!inWindow && timerLeft <= 0) return null;
+  const parts = [];
+  const state = kw.state || "off";
+  parts.push(state === "on" ? "on" : state === "stopped" ? "만료 추정 — 정지" : "off");
+  parts.push(`TTL ${kw.ttl || "5m"}` + (kw.ttl_source ? ` (${kw.ttl_source})` : ""));
+  if (state === "on" && kw.next_ping_at) {
+    const left = Number(kw.next_ping_at) - nowSec;
+    parts.push(left > 0 ? `next ping in ${fmtSpan(left)}` : "ping due when idle");
+  }
+  let windowLeft = null;
+  if (inWindow) {
+    if (kw.window_on && kw.window_until) {
+      windowLeft = Number(kw.window_until) - nowSec;
+      parts.push(windowLeft > 0
+        ? `window: ${fmtSpan(windowLeft)} of the 2h guarantee left`
+        : "window: past the 2h guarantee");
+    } else {
+      parts.push(`window: ${kw.window_on ? "on" : "off"}` +
+        (kw.window_source ? ` (${kw.window_source})` : ""));
+    }
+  }
+  if (timerLeft > 0) parts.push(`timer ${fmtSpan(timerLeft)} left`);
+  return { inWindow, timerLeft, windowLeft, state, parts, kw };
+}
+
+/* The timer bar's fill (0..1): the remaining time over the span the timer
+   had when this page first saw its current end. */
+function keepwarmTimerFill(name, until, nowSec) {
+  if (!until) { keepwarmSpans.delete(name); return 0; }
+  let rec = keepwarmSpans.get(name);
+  if (!rec || rec.until !== until) {
+    rec = { until, span: Math.max(1, until - nowSec) };
+    keepwarmSpans.set(name, rec);
+  }
+  return Math.max(0, Math.min(1, (until - nowSec) / rec.span));
+}
+
+function keepwarmLine(r, name, nowSec) {
+  const line = el("div", "tw-line tw-kw-line");
+  const row = el("div", `tw-row tw-keepwarm tw-kw-${r.state}`);
+  row.appendChild(el("span", "tw-head", "♨ keep-warm"));
+  row.appendChild(el("span", "tw-facts", r.parts.join(" · ")));
+  row.title = "keep-warm: the daemon types a short ping into this session while it is idle, " +
+    "before its prompt cache expires. It stops by itself when the last model activity is " +
+    "already older than the TTL (cache estimated expired) and resumes at the next activity.";
+  if (r.timerLeft > 0) {
+    const bar = el("span", "tw-kw-bar");
+    const fill = el("span", "tw-kw-fill");
+    fill.style.width = `${Math.round(keepwarmTimerFill(name, r.kw.timer_until, nowSec) * 100)}%`;
+    bar.appendChild(fill);
+    row.appendChild(bar);
+  } else {
+    keepwarmSpans.delete(name);
+  }
+  line.appendChild(row);
+  const acts = line.appendChild(el("span", "tw-acts"));
+  if (r.inWindow) {
+    const on = !!r.kw.window_on;
+    const b = el("button", "wf-btn clear tw-kw-toggle", on ? "window keep-warm: on" : "window keep-warm: off");
+    b.type = "button";
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+    b.title = on
+      ? "turn window keep-warm off for this session"
+      : "turn window keep-warm on for this session (at most 2 h from the episode's start)";
+    b.addEventListener("click", () => keepwarmSetWindow(name, !on));
+    acts.appendChild(b);
+  }
+  const ext = el("button", "wf-btn clear tw-kw-extend", `+${KEEPWARM_EXTEND_MIN}m`);
+  ext.type = "button";
+  ext.title = r.timerLeft > 0
+    ? `extend the keep-warm timer by ${KEEPWARM_EXTEND_MIN} minutes`
+    : `start a ${KEEPWARM_EXTEND_MIN}-minute keep-warm timer`;
+  ext.addEventListener("click", () => keepwarmSetTimer(name, KEEPWARM_EXTEND_MIN, true));
+  acts.appendChild(ext);
+  if (r.timerLeft > 0) {
+    const stop = el("button", "wf-btn clear tw-kw-stop", "stop timer");
+    stop.type = "button";
+    stop.title = "stop the keep-warm timer";
+    stop.addEventListener("click", () => keepwarmSetTimer(name, 0, false));
+    acts.appendChild(stop);
+  }
+  return line;
+}
+
+/* Fold a keep-warm write's answer into the cached row and redraw. */
+function keepwarmApply(name, doc) {
+  if (Array.isArray(sessionsCache)) {
+    const at = sessionsCache.findIndex((x) => x.name === name);
+    if (at >= 0) {
+      sessionsCache[at] = {
+        ...sessionsCache[at],
+        window_keepwarm: doc.window_keepwarm,
+        keepwarm_until: doc.keepwarm_until,
+        keepwarm: { ...(sessionsCache[at].keepwarm || {}), ...(doc.keepwarm || {}) },
+      };
+    }
+  }
+  if (typeof applyRailQuiet === "function") applyRailQuiet();
+  if (name === currentName) refreshTermWindow();
+}
+
+async function keepwarmPost(name, path, body) {
+  termWindowError = "";
+  let resp;
+  let doc = {};
+  try {
+    resp = await api(`/api/sessions/${encodeURIComponent(name)}/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    doc = await resp.json().catch(() => ({}));
+  } catch {
+    termWindowError = "keep-warm: could not reach the daemon";
+    renderTermWindow(termWindowView);
+    return null;
+  }
+  if (!resp.ok) {
+    termWindowError = `keep-warm: ${doc.error || `HTTP ${resp.status}`}`;
+    renderTermWindow(termWindowView);
+    return null;
+  }
+  keepwarmApply(name, doc);
+  return doc;
+}
+
+function keepwarmSetTimer(name, minutes, extend) {
+  if (!name) return null;
+  return keepwarmPost(name, "keepwarm-timer", { minutes, extend: !!extend });
+}
+
+function keepwarmSetWindow(name, on) {
+  if (!name) return null;
+  return keepwarmPost(name, "window-keepwarm", { on });
+}
+
+if ($("term-keepwarm")) {
+  $("term-keepwarm").addEventListener("change", (ev) => {
+    const sel = ev.target;
+    const value = sel.value;
+    sel.value = "";
+    if (value === "" || !currentName) return;
+    keepwarmSetTimer(currentName, Number(value), false);
+  });
+}
+
+/* The rail's pill for a session keep-warm is active on (or stopped for). */
+function keepwarmQuietFlag(s, nowSec) {
+  const kw = s && s.status !== "exited" ? s.keepwarm : null;
+  if (!kw || !(kw.state === "on" || kw.state === "stopped")) return null;
+  const bits = [];
+  const timerLeft = kw.timer_until ? Number(kw.timer_until) - nowSec : 0;
+  if (timerLeft > 0) bits.push(fmtSpan(timerLeft));
+  else if ((kw.modes || []).includes("window")) bits.push("window");
+  const stopped = kw.state === "stopped";
+  return {
+    cls: stopped ? "quiet-keepwarm stopped" : "quiet-keepwarm",
+    glyph: "♨",
+    text: stopped ? "만료 추정 — 정지" : bits.join(" ") || "keep-warm",
+    title:
+      "keep-warm: the daemon pings this idle session before its prompt cache expires " +
+      `(TTL ${kw.ttl || "5m"}, ${kw.ttl_source || "?"}).\n` +
+      `Cache-expiry risk: ${keepwarmRiskBand(keepwarmRisk(kw, nowSec))}.\n` +
+      (timerLeft > 0 ? `Timer: ${fmtSpan(timerLeft)} left.\n` : "") +
+      ((kw.modes || []).includes("window") ? "In a window episode (at most 2 h).\n" : "") +
+      (stopped
+        ? "Stopped: the last model activity is older than the TTL, so the cache is " +
+          "estimated expired. It resumes after the next model activity."
+        : ""),
+  };
+}
+
+/* The cache-expiry risk colour on a rail card (every live session). */
+function applyRailCacheRisk(li, s, nowSec) {
+  const kw = s && s.status !== "exited" ? s.keepwarm : null;
+  const r = keepwarmRisk(kw, nowSec);
+  if (r === null) {
+    delete li.dataset.cacheRisk;
+    li.style.removeProperty("--cache-risk-color");
+    return;
+  }
+  li.dataset.cacheRisk = r > 1 ? "expired" : r > 0.8 ? "high" : r > 0.5 ? "mid" : "low";
+  li.style.setProperty("--cache-risk-color", keepwarmRiskColor(r));
+}
+
+/* The detail panel's keep-warm settings (live; no restart). */
+function sessKeepwarm(data) {
+  const s = data.session || {};
+  const box = el("div", "sess-perms sess-keepwarm");
+  box.appendChild(el("h3", null, "Keep-warm"));
+  box.appendChild(el(
+    "p", "wf-note",
+    "While the session holds or waits for the measurement window (at most 2 h), the " +
+    "daemon types a short ping into it when idle so its prompt cache does not expire. " +
+    "The default comes from CLAUNCH_WINDOW_KEEPWARM in the template/profile env. " +
+    "Changes apply at once, without a restart."
+  ));
+  const select = document.createElement("select");
+  select.className = "ws-input";
+  for (const [value, label] of [["", "profile default (CLAUNCH_WINDOW_KEEPWARM)"],
+                                ["on", "on"], ["off", "off"]]) {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = label;
+    select.appendChild(opt);
+  }
+  select.value = s.window_keepwarm === true ? "on" : s.window_keepwarm === false ? "off" : "";
+  const label = el("label", null, "Window keep-warm ");
+  label.appendChild(select);
+  const status = el("p", "wf-note hidden");
+  box.append(label, status);
+  select.addEventListener("change", async () => {
+    const on = select.value === "" ? null : select.value === "on";
+    select.disabled = true;
+    const doc = await keepwarmSetWindow(s.name, on);
+    select.disabled = false;
+    status.className = "wf-note";
+    status.textContent = doc
+      ? `window keep-warm: ${doc.keepwarm && doc.keepwarm.window_on ? "on" : "off"}` +
+        (doc.keepwarm && doc.keepwarm.window_source ? ` (${doc.keepwarm.window_source})` : "")
+      : "the daemon refused the change";
+  });
+  return box;
 }
 
 /* ---- session timer line (#term-timers, claunch-7dzae) ----
@@ -68974,6 +69255,7 @@ function renderSession(data) {
     view.appendChild(sessSandbox(data));
     view.appendChild(sessCompact(data));
     view.appendChild(sessToolSearch(data));
+    view.appendChild(sessKeepwarm(data));
     view.appendChild(sessMigrate(data));
   }
   keepScroll();
