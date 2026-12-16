@@ -598,6 +598,78 @@ def test_the_session_key_route_pins(home, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_the_session_key_route_types_continue(home, tmp_path, monkeypatch):
+    """The manual switch tells the relaunched session 'continue' — the same
+    line the automatic key switch types (key_switch.CONTINUE)."""
+    from claude_launcher.daemon import key_switch, session_input
+
+    prof, ids = _pooled_profile()
+    _register_py_harness()
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+    typed = []
+
+    async def fake_type_line(session, text, **_kwargs):
+        typed.append((session.sdef.name, text))
+        return b""
+
+    monkeypatch.setattr(session_input, "type_line", fake_type_line)
+
+    async def run():
+        mgr = _manager()
+        mgr.create(
+            SessionDef(name="s1", harness="py", profile=prof.selector, cwd=str(tmp_path))
+        )
+        client = await _serve(mgr, tmp_path)
+        auth = {"Authorization": "Bearer sekrit"}
+        try:
+            resp = await client.post(
+                "/api/sessions/s1/key", json={"key_id": ids[0]}, headers=auth
+            )
+            assert resp.status == 200
+            assert typed == [("s1", key_switch.CONTINUE)]
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_continue_that_does_not_go_in_leaves_the_switch_done(
+    home, tmp_path, monkeypatch
+):
+    """The relaunch already happened; a session that cannot be told is still
+    switched."""
+    from claude_launcher.daemon import session_input
+
+    prof, ids = _pooled_profile()
+    _register_py_harness()
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+
+    async def failing_type_line(session, text, **_kwargs):
+        raise RuntimeError("no input")
+
+    monkeypatch.setattr(session_input, "type_line", failing_type_line)
+
+    async def run():
+        mgr = _manager()
+        mgr.create(
+            SessionDef(name="s1", harness="py", profile=prof.selector, cwd=str(tmp_path))
+        )
+        client = await _serve(mgr, tmp_path)
+        auth = {"Authorization": "Bearer sekrit"}
+        try:
+            resp = await client.post(
+                "/api/sessions/s1/key", json={"key_id": ids[0]}, headers=auth
+            )
+            assert resp.status == 200
+            assert mgr.get("s1").sdef.key_id == ids[0]
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 # --------------------------------------------------------------------------- #
 # end to end: the process that comes up carries the chosen key in its env
 # --------------------------------------------------------------------------- #
