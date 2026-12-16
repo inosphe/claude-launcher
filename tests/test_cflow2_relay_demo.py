@@ -242,10 +242,8 @@ def test_scaffold_verify_refuses_an_empty_demo_dir(tmp_path):
     # read the empty output of a failed `git status` as a clean tree.
     base = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "CFLOW_"))}
 
-    def exit_for(demo_dir: str, path: str | None = None) -> int:
-        env = {**base, "CFLOW_IN_DEMO_DIR": demo_dir}
-        if path is not None:
-            env["PATH"] = path
+    def exit_for(demo_dir: str, extra: dict[str, str] | None = None) -> int:
+        env = {**base, "CFLOW_IN_DEMO_DIR": demo_dir, **(extra or {})}
         return subprocess.run([shutil.which("sh") or "sh", "-c", run], cwd=repo,
                               env=env, capture_output=True).returncode
 
@@ -256,8 +254,11 @@ def test_scaffold_verify_refuses_an_empty_demo_dir(tmp_path):
     assert exit_for("demos/other") != 0  # uncommitted work
     (repo / "stray.txt").unlink()
     assert exit_for("demos/other") == 0
-    # git that cannot run is not a clean tree.
-    assert exit_for("demos/other", path=str(tmp_path / "no-git")) != 0
+    # git that fails is not a clean tree. GIT_DIR points at no repository
+    # instead of PATH lacking git: Git for Windows' bin/sh.exe launcher prepends
+    # its own /mingw64/bin and /usr/bin to PATH, so git stayed reachable there
+    # and the verify read the clean empty output as success (claunch-0vtm9.2).
+    assert exit_for("demos/other", {"GIT_DIR": str(tmp_path / "not-a-repo")}) != 0
 
 
 CALLER = """
