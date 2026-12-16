@@ -365,6 +365,14 @@ nodes:
              「scan skipped: integration push not approved」를 적는다 — 이 자리에서 즉석 질문으로 push 를 묻지 않는다.
              hosts 가 비어 있지 않으면 같은 publish --integration 으로 새 통합 HEAD 를 올린다
              (재실측에서 이미 올렸으면 다시 올리지 않는다).
+             그 뒤 gds6 리소스 실측을 한 번 요청한다(claunch-0136j): `claunch milestone gds6
+             resources --spec ${data.inputs.spec} --ensure --wait 1800 --json`. state fresh 면
+             새 실측이 없으므로 보고하지 않는다. result measured 면 실행 시각(finished_at)·기준
+             커밋(measured_ref@measured_sha)·미확보 수 전→후(unsecured.before → after)를 사용자
+             스레드에 그대로 보고한다. exit 5(1800초 안에 끝나지 않음)면 「실측 시작됨 — 결과
+             미확인」으로 보고하고 후 값을 적지 않는다. exit 1·2·12 는 한 줄 사유를 보고한다.
+             최신이어도 다시 재는 forced reimport 는 사람 몫이다(gds6 화면의 버튼) — 이
+             명령에는 그 옵션이 없다.
            - failed: ref·범위 상태는 그대로다. stage 로 나눈다(claunch-7rmck):
              · stage merge·test·allowlist: 범위 실패로 셌다. 워커에게 실패 요지와 코멘트
                위치를 보낸다. deferred 가 true 면 범위가 미뤄졌다 — 사용자에게 thread 로

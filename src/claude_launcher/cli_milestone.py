@@ -517,6 +517,7 @@ def _cmd_gds6(args) -> int:
             "options": pairs, "rules": list(args.rule),
             "feedback": args.feedback, "keep": args.keep, "round": args.round,
             "apply": args.apply, "json": getattr(args, "json", False),
+            "ensure": args.ensure, "ensure_wait": args.ensure_wait,
             "session": args.session or os.environ.get("CLAUNCH_SESSION", "")}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr),
@@ -1391,7 +1392,11 @@ def register(sub) -> None:
              "revert --action <id> undoes one; exit 4 gds6 refused a predecessor cycle), "
             "ui-drafts (read only: the UI design request drafts that block a scope, as one JSON line); "
              "resources (read only: the resource needs nothing secures yet, per scope; --json prints "
-             "gds6's answer as it is; it never re-reads the catalog); "
+             "gds6's answer as it is; it never re-reads the catalog; with --ensure it asks gds6 to "
+             "measure when its catalog is not current, trigger scheduler, and with --wait <s> waits "
+             "for it and prints the measurement time, ref@sha and the unsecured count before -> after; "
+             "without --wait the result is unconfirmed and no after value is printed; there is no "
+             "forced measurement, that is a person's button in gds6); "
              "exit 0 ok, 1 refused, 2 unreachable, "
              "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
              "7 retry needed (design, status, or wait: the run's last turn failed; the first line "
@@ -1399,7 +1404,8 @@ def register(sub) -> None:
              "8 export refused with 409 (gds6's error is printed), "
              "9 export refused by the permissions table (an agent; no request is sent), "
              "10 decision answer or new refused with 409 (gds6's current state is printed; "
-             "nothing is written), 64 usage; "
+             "nothing is written), 11 design held by a prerequisite mismatch (nothing sent), "
+             "12 gds6 answered 5xx (resources --ensure), 64 usage; "
              "decision answer --decision <id> --option <number> --revision <n> --ref <where>: "
              "answers a gds6 card; decision new --question <q> --option label=proposal (2 to 4) "
              "--rule <lineage id> --ref <where>: opens a card the scheduler raised")
@@ -1475,7 +1481,15 @@ def register(sub) -> None:
     s.add_argument("--run", default="", help="wait, status, packet, retry, reject: the design run id")
     s.add_argument("--timeout", type=float, default=1800,
                    help="wait: seconds before exit 5")
-    s.add_argument("--poll", type=float, default=5.0, help="wait: seconds between reads")
+    s.add_argument("--poll", type=float, default=5.0,
+                   help="wait, resources --ensure --wait: seconds between reads")
+    s.add_argument("--ensure", action="store_true",
+                   help="resources: ask gds6 to measure the catalog when it is not current "
+                        "(POST /api/catalog/ensure, trigger scheduler); fresh does nothing")
+    s.add_argument("--wait", type=float, default=0.0, dest="ensure_wait",
+                   help="resources --ensure: seconds to wait for the measurement to end "
+                        "(default 0: start it and report it unconfirmed); exit 5 when it "
+                        "is still measuring")
     s = verb("reconcile", _cmd_reconcile,
              "make the board follow gds6's milestone placement (claunch-zgrbz): a "
              "scope gds6 placed in another milestone or out is unassigned, labelled "

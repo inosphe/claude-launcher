@@ -72,6 +72,11 @@ CONTRACT = (
     ("POST", re.compile(r"^/api/plane/decisions/[^/?#]+/resolve$")),
     ("GET", re.compile(r"^/api/plane/ui-designs$")),
     ("GET", re.compile(r"^/api/resource-needs/unsecured$")),
+    # resources --ensure (claunch-0136j): the automatic measurement, measured
+    # only when not current, and its status. POST /api/catalog (a person's
+    # re-read, and the forced reimport button) stays outside.
+    ("POST", re.compile(r"^/api/catalog/ensure$")),
+    ("GET", re.compile(r"^/api/catalog/status$")),
 )
 
 #: Exit code of ``spec`` when gds6 answers 409 (the milestone cannot be
@@ -83,6 +88,13 @@ EXIT_SPEC_CONFLICT = 8
 #: (the card's revision moved, or it is answered already; an open card with the
 #: same question exists). Nothing is written. 1 stays "refused" for the rest.
 EXIT_DECISION_CONFLICT = 10
+
+#: Exit code of ``resources --ensure`` when gds6 answered 5xx with an error of
+#: its own (claunch-0136j): gds6 is there and failed, which is neither a 4xx
+#: refusal (1) nor no answer (2). Not one of the milestone commands' other
+#: codes: 8 spec conflict, 9 refused by the permissions table, 10 decision
+#: conflict, 11 design held by a prerequisite mismatch (milestone.EXIT_PREREQ_MISMATCH).
+EXIT_SERVER_ERROR = 12
 
 #: Most options a gds6 decision card takes (gds6 plane gaps.ts MAX_OPTIONS).
 MAX_DECISION_OPTIONS = 4
@@ -717,6 +729,120 @@ def resources(conn: dict, out: Out, *, as_json: bool = False, opener=planner_htt
     return EXIT["ok"]
 
 
+#: The trigger name gds6 records with a measurement the scheduler asked for
+#: (POST /api/catalog/ensure ``trigger``; gds6 catalog-job.ts keeps it on the job).
+ENSURE_TRIGGER = "scheduler"
+
+#: The line a ``--ensure`` that did not wait prints in place of the result:
+#: the measurement runs on in gds6 and nothing after it is known here.
+ENSURE_UNCONFIRMED = "실측 시작됨 — 결과 미확인"
+
+
+def _unsecured_count(conn: dict, *, opener, timeout: float):
+    """``counts.unsecured`` of ``GET /api/resource-needs/unsecured``, or None
+    when this gds6 has no such list (404, an older gds6) or did not say."""
+    try:
+        r = _call(conn, "GET", "/api/resource-needs/unsecured", opener=opener, timeout=timeout)
+    except Refused as exc:
+        if exc.status == 404:
+            return None
+        raise
+    counts = r.get("counts") if isinstance(r.get("counts"), dict) else {}
+    n = counts.get("unsecured")
+    return n if isinstance(n, int) else None
+
+
+def resources_ensure(conn: dict, out: Out, err: Out, *, as_json: bool = False,
+                     wait_timeout: float = 0.0, poll: float = POLL,
+                     opener=planner_http._open, timeout: float = CALL_TIMEOUT,
+                     clock=time.monotonic, sleep=time.sleep) -> int:
+    """``resources --ensure`` (claunch-0136j): ask gds6 for a measurement
+    when its catalog is not current (``POST /api/catalog/ensure``, trigger
+    :data:`ENSURE_TRIGGER`). gds6 answers ``fresh`` (nothing to do),
+    ``skipped`` (it cannot scan this workspace), or ``started``/``joined``
+    without waiting for the measurement, which can take tens of minutes
+    (gds6 catalog-job.ts ``ensureCatalog``). With ``wait_timeout`` > 0 this
+    reads ``GET /api/catalog/status`` every ``poll`` seconds until nothing is
+    measuring, then reports the last measurement (time, ref@sha) and the
+    unsecured count before and after. Without waiting, or when the wait runs
+    out, the after values are None: the result is not known, and the count
+    before is never shown as the count after. There is no forced
+    measurement here: that is a person's button in gds6.
+
+    Exit 0 fresh or measured, 1 refused (4xx), skipped, or the measurement
+    failed, 2 unreachable, 5 still measuring when the wait ran out,
+    :data:`EXIT_SERVER_ERROR` gds6 answered 5xx."""
+    rec: dict = {"op": "ensure", "trigger": ENSURE_TRIGGER, "state": None, "fresh": False,
+                 "waited": wait_timeout > 0, "result": None, "started_at": None,
+                 "measure": None, "triggers": None, "finished_at": None,
+                 "measured_ref": None, "measured_sha": None, "catalog_id": None,
+                 "unsecured": {"before": None, "after": None}, "last_error": None,
+                 "reason": None}
+
+    def emit(code: int, lines) -> int:
+        if as_json:
+            out(json.dumps(rec, ensure_ascii=False, sort_keys=True))
+        else:
+            for line in lines:
+                out(line)
+        return code
+    try:
+        rec["unsecured"]["before"] = _unsecured_count(conn, opener=opener, timeout=timeout)
+        r = _call(conn, "POST", "/api/catalog/ensure", {"trigger": ENSURE_TRIGGER},
+                  opener=opener, timeout=timeout)
+        state = str(r.get("state") or "")
+        rec["state"] = state
+        if state == "fresh":
+            rec["fresh"], rec["result"] = True, "fresh"
+            return emit(EXIT["ok"], ["실측 최신(fresh) — 새 실측 없음"])
+        if state == "skipped":
+            rec["result"], rec["reason"] = "skipped", r.get("reason")
+            err(f"gds6 가 이 워크스페이스를 잴 수 없다(skipped): {r.get('reason') or '-'}")
+            return emit(EXIT["refused"], [f"실측 건너뜀(skipped): {r.get('reason') or '-'}"])
+        if state not in ("started", "joined"):
+            raise Refused(f"POST /api/catalog/ensure answered an unknown state {state!r}", body=r)
+        job = r.get("measuring") if isinstance(r.get("measuring"), dict) else {}
+        rec.update(started_at=job.get("started_at"), measure=job.get("measure"),
+                   triggers=job.get("triggers"))
+        head = (f"실측 {'시작' if state == 'started' else '합류'}({state}) "
+                f"{job.get('measure') or '-'} · {job.get('started_at') or '-'}")
+        if wait_timeout <= 0:
+            rec["result"] = "unconfirmed"
+            return emit(EXIT["ok"], [head, ENSURE_UNCONFIRMED])
+        deadline = clock() + wait_timeout
+        while True:
+            st = _call(conn, "GET", "/api/catalog/status", opener=opener, timeout=timeout)
+            if not st.get("measuring"):
+                break
+            if clock() >= deadline:
+                rec["result"] = "timeout"
+                return emit(EXIT["timeout"], [head, f"{ENSURE_UNCONFIRMED} "
+                                              f"({wait_timeout:g}초 안에 끝나지 않음)"])
+            sleep(poll)
+        failure = st.get("last_error") if isinstance(st.get("last_error"), dict) else None
+        if failure and str(failure.get("at") or "") >= str(rec["started_at"] or ""):
+            rec["result"], rec["last_error"] = "failed", failure
+            err(f"gds6 실측 실패: {failure.get('message')}")
+            return emit(EXIT["refused"], [head, f"실측 실패: {failure.get('message')}"])
+        last = st.get("last") if isinstance(st.get("last"), dict) else {}
+        rec.update(finished_at=last.get("finished_at"), measured_ref=last.get("measured_ref"),
+                   measured_sha=last.get("measured_sha"), catalog_id=last.get("catalog_id"),
+                   result="measured")
+        rec["unsecured"]["after"] = _unsecured_count(conn, opener=opener, timeout=timeout)
+    except Refused as exc:
+        if exc.status >= 500:
+            err(f"gds6 서버 오류(HTTP {exc.status}): {exc}")
+            rec.update(result="server_error", reason=str(exc))
+            return emit(EXIT_SERVER_ERROR, [])
+        raise
+    before, after = rec["unsecured"]["before"], rec["unsecured"]["after"]
+    change = ("미확보 " + ("?" if before is None else str(before)) + " → "
+              + ("?" if after is None else str(after)))
+    return emit(EXIT["ok"], [head, f"실측 끝남 {rec['finished_at'] or '-'} · 기준 "
+                                   f"{rec['measured_ref'] or '-'}@{str(rec['measured_sha'] or '-')[:12]}",
+                             change])
+
+
 def _request_id(*parts: str) -> str:
     """An idempotence key from the call's own inputs: the same answer or the
     same new question sent again carries the same key, so gds6 replays it."""
@@ -1019,6 +1145,10 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
                 "retry": ("run",), "export": (), "decision": (),
                 "reject": ("run", "feedback"), "ui-drafts": (), "resources": ()}[op]
         missing = [k for k in need if not opts.get(k)]
+        if (opts.get("ensure") or opts.get("ensure_wait")) and op != "resources":
+            raise Usage("--ensure and --wait belong to resources")
+        if opts.get("ensure_wait") and not opts.get("ensure"):
+            raise Usage("resources --wait needs --ensure")
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
         if op == "export":
@@ -1031,6 +1161,12 @@ def _run_op(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         if op == "decision":
             return decision(opts.get("sub") or "", conn, opts, out, err, opener=opener)
         if op == "resources":
+            if opts.get("ensure"):
+                wait_for = opts.get("ensure_wait")
+                poll = opts.get("poll")
+                return resources_ensure(conn, out, err, as_json=bool(opts.get("json")),
+                                        wait_timeout=float(wait_for or 0),
+                                        poll=POLL if poll is None else float(poll), opener=opener)
             return resources(conn, out, as_json=bool(opts.get("json")), opener=opener)
         if op == "ui-drafts":
             public = opts["public"] if "public" in opts else _public_for(conn["server"])
