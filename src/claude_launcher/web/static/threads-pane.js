@@ -2394,6 +2394,12 @@ function ThreadsPaneModule(deps) {
      them back. */
   const GDS6_STATE_LABEL = {open: "답 대기", answered: "확정됨", closed: "닫힘", proposing: "제안 대기"};
   let gds6Seq = 0;
+  // An option as a person reads it: its label, or its id when it has none
+  // (or is not among the options any more).
+  function optionLabel(options, id) {
+    const o = (options || []).find((x) => x.id === id);
+    return o && o.label ? o.label : id;
+  }
   function gds6Card(c, where) {
     const g = c.gds6 || {};
     const card = node("div", `th-embed th-embed-gds6 th-embed-${c.status || "ok"}`);
@@ -2420,6 +2426,9 @@ function ThreadsPaneModule(deps) {
     }
     card.append(head);
     if (c.status !== "ok") {
+      // A failed card names its question when the read carries one (the
+      // daemon's failed_card does not today, so the head's run/key stays).
+      if (c.question) card.append(node("div", "th-gds6-question", c.question));
       const lead = c.status === "remote" ? "gds6가 지금 답하지 않습니다" : "gds6 결정을 읽지 못했습니다";
       card.append(node("div", "th-embed-body", c.why ? `${lead}: ${c.why}` : `${lead}.`));
       card.title = "링크가 있으면 gds6 배달 화면으로 갑니다";
@@ -2439,10 +2448,7 @@ function ThreadsPaneModule(deps) {
     const opts = node("div", "th-gds6-options");
     const note = node("div", "th-gds6-result");
     const buttons = [];
-    const labelOf = (id) => {
-      const o = (c.options || []).find((x) => x.id === id);
-      return o && o.label ? o.label : id;
-    };
+    const labelOf = (id) => optionLabel(c.options, id);
     let busy = false;
     for (const o of c.options || []) {
       const row = node("div", "th-gds6-option");
@@ -2493,7 +2499,7 @@ function ThreadsPaneModule(deps) {
           if (doc.card && doc.card.gds6) {
             const fresh = gds6Card(doc.card, where);
             const msg = res.status === 200 ? `기록했습니다: ${o.label || o.id}`
-              + (doc.previous && doc.previous.option ? ` (이전 선택 ${doc.previous.option}을 바꿈)` : "")
+              + (doc.previous && doc.previous.option ? ` (이전 선택 ${optionLabel(doc.card.options, doc.previous.option)}을 바꿈)` : "")
               : res.status === 409 ? (doc.state === "answered" ? "이미 확정된 결정입니다."
                 : doc.state === "closed" ? "닫힌 결정입니다."
                 : `회차가 바뀌었습니다 (지금 회차 ${doc.round ?? "없음"}). 다시 고르세요.`)
