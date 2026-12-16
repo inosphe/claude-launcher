@@ -584,7 +584,66 @@ class MemoryGuardClock:
             session = self.manager.get(name)
         except Exception:  # noqa: BLE001 - no such session
             return
-        if getattr(session, "exited", False):
+        if not getattr(session, "exited", False):
+            with contextlib.suppress(Exception):
+                await session.deliver(holder_notice(holder, pct, left))
+        await self._tell_parent(session, holder, pct, left)
+
+    async def _tell_parent(self, session, holder: dict, pct: float, left=()) -> None:
+        """Tell the holder session's parent that its child's run was ended and
+        the window reclaimed -- only when the child's ``to_parent`` and the
+        parent's ``from_children`` both name ``window-reclaimed``
+        (claunch-0d6c2 acceptance 5). The signal restarts the same wait's
+        stalled clock so the same event is not told twice."""
+        from . import child_restart, child_signals, session_state
+
+        sdef = getattr(session, "sdef", None)
+        parent = str(getattr(sdef, "parent", "") or "")
+        cwd = str(getattr(sdef, "cwd", "") or "")
+        name = str(getattr(sdef, "name", "") or "")
+        if not parent or not cwd or not session_state.notify_enabled(sdef):
             return
-        with contextlib.suppress(Exception):
-            await session.deliver(holder_notice(holder, pct, left))
+        try:
+            parent_sess = self.manager.get(parent)
+        except Exception:  # noqa: BLE001 - no parent session
+            return
+        parent_sdef = getattr(parent_sess, "sdef", None)
+        if not session_state.notify_enabled(parent_sdef):
+            return
+        parent_cwd = str(getattr(parent_sdef, "cwd", "") or "")
+        child_decl = child_signals.to_parent_of(cwd, name)
+        parent_decl = child_signals.from_children_of(parent_cwd, parent) if parent_cwd else {}
+        if not child_signals.allowed("window-reclaimed", child_decl, parent_decl):
+            return
+        runs = child_restart.live_runs(cwd, name)
+        if runs:
+            main_scope, _main = runs[0]
+            inner_scope, inner = runs[-1]
+            wait_names = child_restart._wait_of(inner)
+            on = child_signals.run_wait_line(wait_names, inner_scope)
+            issue = (child_signals.issue_of(cwd, inner_scope)
+                     or child_signals.issue_of(cwd, main_scope))
+        else:
+            on, issue = "", ""
+        line = child_signals.signal_summary_line("window-reclaimed", name, on, issue)
+        extra = [f"grant: {holder.get('grant_id') or '?'} ({holder.get('cls') or '?'})",
+                 f"label: {holder.get('label') or '-'}",
+                 f"memory: {pct:.0f}% of physical memory in use"]
+        if left:
+            extra.append(leftover_line(left))
+        policy = child_signals.receiver_policy(parent_decl)
+        sent = False
+        if policy["deliver"] == "task":
+            sent = child_signals.deliver_tasks(
+                parent_cwd, parent, policy["task"],
+                [{"signal": "window-reclaimed", "child": name, "on": on,
+                  "issue": issue, "line": line}])
+        text = child_signals.signal_block(
+            "window-reclaimed", name, on=on, issue=issue, extra=extra,
+            protocol=("your child session's run was ended under memory pressure and "
+                      "its window was reclaimed; the run's result is not a verdict. "
+                      "Note it and decide whether to rerun."))
+        if not sent:
+            sent = child_restart._deliver(self.manager, parent, text)
+        if sent:
+            session_state.request_run_wait_reset(name)

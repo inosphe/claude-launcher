@@ -70,7 +70,10 @@ inputs:
 # 있으면 그 자리(callee 슬롯)에서 잰다. 화면만 조용한 것은 무시한다. decision-wait·hold
 # 라벨이 붙은 범위와, 배정 대기(await-scope)·범위 런(scope)·완료 보고와 병합 결과
 # 대기(report) 노드의 대기는 억제한다. publish 뒤 integrate(병합)를 기다리는 동안
-# 워커의 런은 이 노드들에 서 있다. window/job 대기는 기본 구현이 이미 제외한다.
+# 워커의 런은 report 노드에 서 있다. scope(call 노드)의 억제는 callee 대기까지 덮지
+# 않는다(억제는 callee 슬롯 자신의 to_parent 로 판정하고, callee 가 있으면 main 슬롯은
+# publish되지 않는다) — call 을 열기 전·닫은 뒤의 짧은 틈에 main 슬롯이 scope 노드에
+# 실제로 서 있을 때 알리지 않으려고 남긴다. window/job 대기는 기본 구현이 이미 제외한다.
 to_parent:
   signals: [stalled, error, gone, restarted, result-ready, window-reclaimed]
   stalled:

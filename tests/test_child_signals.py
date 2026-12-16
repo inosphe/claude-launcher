@@ -169,7 +169,7 @@ def test_the_bundled_milestone_declarations():
     scope = layers.load("milestone-scope-v2", ".")
     assert scope.to_parent["stalled"]["after"] == 1200.0
     assert "hold" in scope.to_parent["stalled"]["suppress"]["labels"]
-    assert scope.to_parent["stalled"]["suppress"]["nodes"] == ["build"]
+    assert scope.to_parent["stalled"]["suppress"]["nodes"] == []
     sched = layers.load("milestone-scheduler-v2", ".")
     assert sched.from_children["deliver"] == "task"
     assert sched.from_children["task"] == "woke"
@@ -358,24 +358,7 @@ def test_a_milestone_worker_at_report_or_scope_is_not_told_stalled(home, tmp_pat
     assert row["state"] == "stalled" and not row.get("suppressed")
 
 
-def test_a_scope_run_at_build_is_not_told_stalled(home, tmp_path):
-    _start(tmp_path, """
-        cflow: 2
-        name: scope-probe
-        to_parent:
-          signals: [stalled]
-          stalled: {after: 1200, suppress: {nodes: [build]}}
-        nodes:
-          build: {prompt: B}
-          design: {prompt: D}
-        body: [design, build]
-    """)
-    app = {"manager": _Manager(w1=_Sess("w1", cwd=str(tmp_path), parent="lead",
-                                        quiet=5000.0))}
-    row = _row(app, "w1", _rw("w1", ["build"], 5000.0, nodes=["build"]))
-    assert row["state"] == "stalled" and row.get("suppressed") is True
-    row = _row(app, "w1", _rw("w1", ["design"], 5000.0, nodes=["design"]))
-    assert row["state"] == "stalled" and not row.get("suppressed")
+# (the real two-chart case: test_a_callee_at_build_is_told_while_main_waits_on_its_call)
 
 
 def test_a_default_label_suppresses_stalled(home, monkeypatch):
@@ -612,3 +595,220 @@ def test_the_settle_window_delays_no_other_signal(tmp_path, monkeypatch):
         assert len(child_restart._PENDING) == 1
 
     asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# memory guard: window-reclaimed goes to the parent only when declared
+# --------------------------------------------------------------------------- #
+class _WSess:
+    def __init__(self, name, cwd, parent="", exited=False):
+        self.sdef = SimpleNamespace(name=name, cwd=cwd, parent=parent)
+        self.exited = exited
+        self.delivered = []
+
+    def queue_delivery(self, text):
+        self.delivered.append(text)
+        return True
+
+    async def deliver(self, text):
+        self.delivered.append(text)
+        return True
+
+
+class _WWindow:
+    def __init__(self, holder):
+        self.holder = holder
+        self.evicted = []
+
+    def memory_victims(self):
+        return [self.holder]
+
+    def evict(self, grant_id, **kw):
+        self.evicted.append((grant_id, kw))
+
+
+def _tick_reclaim(tmp_path, parent_chart, child_chart, monkeypatch):
+    from claude_launcher.daemon import memory_guard
+
+    _start(tmp_path, parent_chart, scope="boss")
+    _start(tmp_path, child_chart, scope="w1")
+    boss = _WSess("boss", str(tmp_path))
+    child = _WSess("w1", str(tmp_path), parent="boss")
+    mgr = _Manager(boss=boss, w1=child)
+    holder = {"grant_id": "g1", "cls": "heavy", "session": "w1", "pid": 123,
+              "label": "tests"}
+    window = _WWindow(holder)
+    monkeypatch.setattr(memory_guard, "used_pct", lambda **kw: 95.0)
+    clock = memory_guard.MemoryGuardClock(window, mgr, ender=lambda pid: (1, []))
+    asyncio.run(clock.tick())
+    return window, boss, child
+
+
+child_decl = """
+    cflow: 2
+    name: child
+    to_parent: {signals: [window-reclaimed]}
+    nodes: {a: {prompt: A}}
+    body: a
+"""
+parent_terminal = """
+    cflow: 2
+    name: parent
+    from_children: {signals: [window-reclaimed], deliver: terminal}
+    nodes: {a: {prompt: A}}
+    body: a
+"""
+
+
+def test_window_reclaimed_reaches_a_parent_that_declares_it(tmp_path, monkeypatch):
+    window, boss, child = _tick_reclaim(tmp_path, parent_terminal, child_decl, monkeypatch)
+    assert window.evicted and window.evicted[0][0] == "g1"
+    assert child.delivered and "window: test run ended" in child.delivered[0]
+    (text,) = boss.delivered
+    assert "event: child-window-reclaimed" in text
+    assert "signal: window-reclaimed · issue: - · child: w1 · on: run:a" in text
+    assert "grant: g1 (heavy)" in text
+    assert ss.take_run_wait_reset("w1") is not None
+
+
+def test_window_reclaimed_is_not_sent_to_a_parent_without_the_declaration(tmp_path, monkeypatch):
+    plain = "cflow: 2\nname: p\nnodes: {a: {prompt: A}}\nbody: a\n"
+    window, boss, child = _tick_reclaim(tmp_path, plain, plain, monkeypatch)
+    assert child.delivered
+    assert boss.delivered == []
+    assert ss.take_run_wait_reset("w1") is None
+
+
+def test_window_reclaimed_ends_the_parent_task_with_the_one_line(tmp_path, monkeypatch):
+    parent_task = """
+        cflow: 2
+        name: parent
+        from_children:
+          signals: [window-reclaimed]
+          deliver: task
+          task: woke
+        nodes:
+          woke:
+            prompt: wait
+            standby: true
+            returns: {ok: {event: str}}
+          after: {prompt: A}
+        body: [woke, after]
+    """
+    window, boss, child = _tick_reclaim(tmp_path, parent_task, child_decl, monkeypatch)
+    assert boss.delivered == []
+    st = runtime.status(cwd=str(tmp_path), scope="boss", tick=False)
+    assert st["result"]["woke"]["value"]["event"] == \
+        "signal: window-reclaimed · issue: - · child: w1 · on: run:a"
+
+
+# --------------------------------------------------------------------------- #
+# real charts: main at scope (call open) + callee at build (구현·시험) idle
+# --------------------------------------------------------------------------- #
+class _LiveSess(_Sess):
+    def queue_delivery(self, text):
+        self.delivered.append(text)
+        return True
+
+
+class _LiveManager(_Manager):
+    def list(self):
+        return list(self.sessions.values())
+
+
+def _no_labels(monkeypatch):
+    from claude_launcher import milestone
+
+    class Board:
+        def __init__(self, cwd=None):
+            self.cwd = cwd
+
+        def show(self, issue):
+            return {"id": issue, "labels": []}
+
+    monkeypatch.setattr(milestone, "CliBoard", Board)
+
+
+def _milestone_worker_at_scope(tmp_path):
+    """Start the real milestone-worker-v2, report await-scope, open the real
+    milestone-scope-v2 call from the ``scope`` task and advance it to ``build``.
+    Returns ``(worker manager, callee scope)``."""
+    from claude_launcher.cflow2 import layers
+
+    worker = layers.load("milestone-worker-v2", str(tmp_path))
+    runtime.start(worker, cwd=str(tmp_path), scope="w1", caps={}, now=T0,
+                  inputs={"issue": "m-1.1", "spec": "s"})
+    runtime.report("await-scope", "ok",
+                   {"issue": "m-1.3", "spec": "s", "branch": "b", "head": "", "repo": ""},
+                   cwd=str(tmp_path), scope="w1", now=T0 + 1)
+    called = runtime.call("milestone-scope-v2", "scope",
+                          {"issue": "m-1.3", "spec": "s", "branch": "b",
+                           "head": "", "repo": ""},
+                          cwd=str(tmp_path), scope="w1", now=T0 + 2)
+    callee = called["called"]["scope"]
+    runtime.report("rebase", "ok", {"base_sha": "a", "started": "t",
+                                    "workdir": str(tmp_path), "direct": False},
+                   cwd=str(tmp_path), scope=callee, now=T0 + 3)
+    runtime.report("design", "ok", {"design": "d", "design_base": "b", "base_line": "l"},
+                   cwd=str(tmp_path), scope=callee, now=T0 + 4)
+    return callee
+
+
+def test_a_callee_at_build_is_told_while_main_waits_on_its_call(tmp_path, monkeypatch):
+    """sched th-e8db67: with the worker main run at ``scope`` (call open)
+    and the scope-v2 callee idle at ``build`` (the GTest stage, tb1ux's
+    original case), the signal is sent -- judged by the callee run's own
+    to_parent (scope-v2 declares no node suppression), not main's."""
+    from claude_launcher.daemon import cflow2_clock
+
+    _no_labels(monkeypatch)
+    callee = _milestone_worker_at_scope(tmp_path)
+    assert any(t["node"] == "build"
+               for t in runtime.status(cwd=str(tmp_path), scope=callee, tick=False)["tasks"])
+    lead = _LiveSess("lead", cwd=str(tmp_path), busy=True)
+    w1 = _LiveSess("w1", cwd=str(tmp_path), parent="lead", quiet=0.0)
+    mgr = _LiveManager(lead=lead, w1=w1)
+    clock = cflow2_clock.Cflow2Clock(mgr, poll=5, probe_runner=None, threaded=False,
+                                     renudge_interval=0.0, child_stall_after=1200.0)
+    clock.scan(now=T0 + 10)
+    clock.scan(now=T0 + 10 + 1200)
+    rw = ss.run_wait("w1", ttl=1e9)
+    assert rw is not None and rw["scope"] == callee and rw["wait_nodes"] == ["build"]
+    assert rw["issue"] == "m-1.3"
+    sclock = ss.StateClock({"manager": mgr},
+                           summarize_fn=lambda a, n: ss.summarize(a, n,
+                                                                  run=lambda name, c: {}))
+    try:
+        # first scan caches the working row (quiet_for 0, elapsed < 1200 at
+        # that point is not needed: publish the wait past the threshold)
+        ss.set_run_wait("w1", {**rw, "idle_for": 1300.0})
+        due = sclock.scan()
+        assert [(d[0], d[1], d[2]) for d in due] == [("lead", "w1", "stalled")]
+        row = due[0][3]
+        assert not row.get("suppressed")
+        assert row["on"]["id"] == "build"
+        assert row["run_issue"] == "m-1.3"
+    finally:
+        ss.clear_run_wait("w1")
+
+
+def test_the_worker_main_at_scope_or_report_is_suppressed_on_real_charts(tmp_path, monkeypatch):
+    _no_labels(monkeypatch)
+    from claude_launcher.cflow2 import layers
+
+    _milestone_worker_at_scope(tmp_path)
+    # main at await-scope is the first task; scope (after await-scope reports
+    # and the call returned) and report are suppressed by the worker to_parent;
+    # here the main run's own wait is published as the clock does for main.
+    app = {"manager": _Manager(w1=_LiveSess("w1", cwd=str(tmp_path), parent="lead",
+                                            quiet=5000.0))}
+    try:
+        for node, label in (("scope", "scope"), ("report", "report")):
+            row = _row(app, "w1", {"cwd": str(tmp_path), "scope": "w1", "driver": "w1",
+                                   "wait": ["x@1"], "wait_names": [label],
+                                   "wait_nodes": [node], "since": 0.0,
+                                   "idle_for": 5000.0, "restarted": False,
+                                   "issue": "m-1.3"})
+            assert row["state"] == "stalled" and row.get("suppressed") is True, node
+    finally:
+        ss.clear_run_wait("w1")

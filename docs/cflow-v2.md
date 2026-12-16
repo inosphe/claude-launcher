@@ -146,7 +146,9 @@ from_children:                 # 부모 런 — 자식에게서 받음
   `to_parent`/`from_children` 도 그 차트에서 읽힌다(파일 mtime 캐시).
 - `window-reclaimed` 를 보낸 뒤에는 같은 대기의 stalled 시계를 처음부터 다시 잰다.
 - `milestone-worker-v2`·`milestone-scope-v2` 는 `to_parent` 를(1200초, decision-wait·hold
-  라벨, 배정 대기·범위 런·완료 보고/병합 대기·scope 의 build 노드 억제),
+  라벨, worker main 의 배정 대기·범위 런·완료 보고/병합 대기 노드 억제 — scope(call
+  노드) 억제는 call 을 열기 전·닫은 뒤 main 슬롯이 서 있는 틈만 덮고 callee 대기는
+  callee 런의 판정; scope-v2 는 노드 억제 없음 — build 는 구현·시험 노드다),
   `milestone-scheduler-v2` 는 `from_children`(`deliver: task`, `task: woke`,
   `group-restarts: true`)을 선언한다.
 
