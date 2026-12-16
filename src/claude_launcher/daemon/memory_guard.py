@@ -563,7 +563,7 @@ class MemoryGuardClock:
             except Exception:  # noqa: BLE001 - the next holder still goes
                 log.exception("memory guard: could not end pid %s", pid)
                 continue
-            self.window.evict(holder["grant_id"], end="memory")
+            self.window.evict(holder["grant_id"], end="memory", left=left)
             log.warning(
                 "memory guard: %.0f%% memory in use; ended window holder %s "
                 "(%s, session %s, pid %s, %d process(es))%s: %s",

@@ -520,8 +520,23 @@ def _watch_root(fd: int) -> None:
     threading.Thread(target=watch, name="defer-root-watch", daemon=True).start()
 
 
+#: The exit ``run_command_report`` answers when the command exited cleanly
+#: but processes it started were still alive after its job was closed
+#: (claunch-brdp5). A command that leaves processes behind but whose job
+#: ends them keeps its own exit code: resident build helpers (MSBuild node
+#: reuse, mspdbsrv, VBCSCompiler) are normal and must not fail a build.
+LEFTOVER_EXIT = 86
+
+
 def run_command(argv: Sequence[str], env: Optional[Mapping[str, str]] = None) -> int:
-    """Run ``argv`` to its end for ``window run`` and answer its exit code.
+    """Run ``argv`` to its end for ``window run`` and answer its exit code."""
+    return run_command_report(argv, env=env)[0]
+
+
+def run_command_report(
+    argv: Sequence[str], env: Optional[Mapping[str, str]] = None
+) -> Tuple[int, dict]:
+    """Run ``argv`` to its end for ``window run`` and answer ``(code, info)``.
 
     On Windows the command is put in a kill-on-close Job Object (claunch-iw67w).
     The daemon ends a run at memory pressure by ending the wrapper process;
@@ -533,10 +548,17 @@ def run_command(argv: Sequence[str], env: Optional[Mapping[str, str]] = None) ->
     (``memory_guard.end_tree``, Toolhelp32) ends its descendants. When the
     command exits, the job is closed too, so nothing it started outlives it.
     On POSIX ``subprocess.run`` as before (the wrapper's own process group
-    is what the daemon ends)."""
+    is what the daemon ends).
+
+    ``info`` is empty unless the command exited leaving processes in its
+    job (claunch-brdp5): then ``left_by_command`` is their pids and
+    ``ended_by_job`` says whether closing the job ended them. A process
+    still alive after the close is ``still_alive`` and, when the command's
+    own code was 0, turns the code into :data:`LEFTOVER_EXIT`. What the job
+    ended is a warning on stderr only; the command's code is kept."""
     env = dict(os.environ) if env is None else env
     if os.name != "nt":
-        return subprocess.run(list(argv), env=env).returncode
+        return subprocess.run(list(argv), env=env).returncode, {}
     from .daemon import win_job
 
     job = win_job.ProcessJob.create()
@@ -544,11 +566,38 @@ def run_command(argv: Sequence[str], env: Optional[Mapping[str, str]] = None) ->
     if job is not None and not job.assign(proc.pid):
         job.close()      # the OS refused: the tree walk ends it instead
         job = None
+    info: dict = {}
     try:
-        return proc.wait()
+        code = proc.wait()
+        if job is not None:
+            left = job.running_members()
+            if left:
+                info = {"left_by_command": left}
     finally:
         if job is not None:
             job.close()
+    if info:
+        left = info["left_by_command"]
+        still = [p for p in left if win_job.pid_running(p)]
+        deadline = time.monotonic() + 2.0
+        while still and time.monotonic() < deadline:
+            time.sleep(0.05)
+            still = [p for p in left if win_job.pid_running(p)]
+        pids = ", ".join(str(p) for p in (still or left))
+        if still:
+            info["ended_by_job"] = False
+            info["still_alive"] = still
+            print(f"window run: the command exited (code {code}) and {len(still)} "
+                  f"process(es) are STILL ALIVE after its job was closed: pid {pids}",
+                  file=sys.stderr)
+            if code == 0:
+                code = LEFTOVER_EXIT
+        else:
+            info["ended_by_job"] = True
+            print(f"window run: the command exited (code {code}) leaving {len(left)} "
+                  f"process(es) running: pid {pids}; the job ended them",
+                  file=sys.stderr)
+    return code, info
 
 
 def is_runner() -> bool:

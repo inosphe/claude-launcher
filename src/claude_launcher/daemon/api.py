@@ -1727,6 +1727,7 @@ def build_app(
     r.add_post("/api/window/prioritize", h_window_prioritize)
     r.add_post("/api/window/force", h_window_force)
     r.add_post("/api/window/report", h_window_report)
+    r.add_post("/api/window/leftovers/clear", h_window_leftovers_clear)
     r.add_post("/api/window/verdict", h_window_verdict)
     r.add_get("/api/window/verdict", h_window_verdict_get)
     r.add_post("/api/window/handoff", h_window_handoff)
@@ -4012,6 +4013,19 @@ async def h_window_status(request: web.Request) -> web.Response:
         except Exception:  # noqa: BLE001 - a note must not fail the window read
             log.exception("window status: pool route unreadable")
     return json_response(status)
+
+
+async def h_window_leftovers_clear(request: web.Request) -> web.Response:
+    """Forget a reclaim leftover record so it stops blocking new sweeps and
+    heavy runs (claunch-brdp5): ``{"grant_id": "<grant>"}`` (``all`` or ``*``
+    clears every record). Does not end any process."""
+    body = await _json_body(request)
+    grant_id = str(body.get("grant_id") or "").strip()
+    if not grant_id:
+        return json_response({"error": "leftovers clear wants a grant_id"}, status=400)
+    cleared = request.app["window"].clear_leftover(grant_id)
+    return json_response({"cleared": cleared,
+                          "leftovers": request.app["window"].leftovers()})
 
 
 async def h_window_acquire(request: web.Request) -> web.Response:
