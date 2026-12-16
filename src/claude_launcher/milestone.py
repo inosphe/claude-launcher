@@ -68,6 +68,14 @@ LABEL_RECONCILE = "reconcile"
 LABEL_HOLD = "hold"
 #: The human check's label (the import gives ``assignee: human`` this label).
 LABEL_HUMAN = "human"
+#: A scope whose worker published its result and waits for ``integrate``
+#: (claunch-0d6c2, sched th-e8db67 m-42746270): attached by the worker's
+#: ``claunch milestone publish`` (scope branches only), removed by
+#: ``integrate`` whatever its answer (merged/failed/held/deferred, or a
+#: refusal) except ``stale``. A worker waiting here is not stalled; the label
+#: is in the milestone workflows' ``to_parent`` suppression, not in the
+#: daemon's default labels.
+LABEL_AWAITING_INTEGRATE = "awaiting-integrate"
 #: A scope closed because gds6 moved its frame to another milestone (or out
 #: of every milestone) -- claunch-zgrbz. It is not done work: :func:`is_scope`
 #: leaves it out, so :func:`state`, :func:`check_request` and the Fleet rows
@@ -2154,6 +2162,63 @@ def hold(board, name: str, scope: str, reason: str = "", *,
     return {"scope": scope, "held": True, "changed": not has}
 
 
+def mark_awaiting_integrate(board, issue: str) -> dict:
+    """Put :data:`LABEL_AWAITING_INTEGRATE` on scope ``issue`` (the worker
+    published its result; it now waits for ``integrate``). Idempotent;
+    returns ``{"scope", "labeled", "changed"}``. Raises when the board
+    refuses the write (the publish caller reports it as a warning)."""
+    if not issue:
+        return {"scope": issue, "labeled": False, "changed": False}
+    try:
+        present = LABEL_AWAITING_INTEGRATE in _labels(board.show(issue))
+    except Exception:  # noqa: BLE001 - unknown: try to add it anyway
+        present = False
+    if present:
+        return {"scope": issue, "labeled": True, "changed": False}
+    board.update(issue, "--add-label", LABEL_AWAITING_INTEGRATE)
+    return {"scope": issue, "labeled": True, "changed": True}
+
+
+def clear_awaiting_integrate(board, issue: str, *, known: Optional[bool] = None) -> bool:
+    """Take :data:`LABEL_AWAITING_INTEGRATE` off ``issue`` when it is there;
+    whether it was removed. Never raises: the caller (``integrate``) must not
+    fail a merge or a refusal because the label could not be read or removed.
+    ``known`` is the answer from a row the caller already read (True: the
+    label is there, False: it is not); None reads the row here."""
+    if not issue:
+        return False
+    try:
+        if known is None:
+            known = LABEL_AWAITING_INTEGRATE in _labels(board.show(issue))
+        if not known:
+            return False
+        board.update(issue, "--remove-label", LABEL_AWAITING_INTEGRATE)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def mark_candidates_awaiting(board, name: str) -> dict:
+    """One-off catch-up for runs already in flight (sched th-e8db67
+    m-42746270): scopes whose state is ``candidate`` (open, the worker's
+    ``SCOPE REPORT`` newer than the last assignment and candidate failure)
+    get :data:`LABEL_AWAITING_INTEGRATE`. Answers ``{"labeled", "already"}``
+    lists of scope ids; other scopes are left alone."""
+    labeled: List[str] = []
+    already: List[str] = []
+    for row in scope_rows(board, name):
+        if row.get("state") != "candidate":
+            continue
+        iid = str(row.get("id") or "")
+        try:
+            out = mark_awaiting_integrate(board, iid)
+        except Exception as exc:  # noqa: BLE001 - report, keep going
+            raise MilestoneError(f"{iid}: could not add "
+                                 f"{LABEL_AWAITING_INTEGRATE}: {exc}") from None
+        (already if not out["changed"] else labeled).append(iid)
+    return {"labeled": labeled, "already": already}
+
+
 def adopt(board, name: str, scope: str, commits: List[str], *, by: str) -> dict:
     """Record the user's approval to adopt ``commits`` (authored before the
     scope was assigned) as part of the worker's result. Without it
@@ -3608,7 +3673,7 @@ def _full(cwd: str, sha: str, what: str) -> str:
 
 
 def publish(planner: dict, workdir: str, branch: str, *, sha: str = "",
-            remote: str = "", integration: bool = False) -> dict:
+            remote: str = "", integration: bool = False, board=None) -> dict:
     """Push one commit to ``remote``'s ``refs/heads/<branch>`` and confirm the
     remote holds it there (:func:`commit_ref.check_pushed`) -- the sending side
     of a result crossing hosts. ``sha`` defaults to ``workdir``'s HEAD.
@@ -3648,8 +3713,21 @@ def publish(planner: dict, workdir: str, branch: str, *, sha: str = "",
     code, lines = commit_ref.check_pushed(workdir, remote, name, full)
     if code != commit_ref.CONFIRMED:
         raise MilestoneError("; ".join(lines))
-    return {"remote": remote, "branch": name, "sha": full,
-            "ref": f"{full} @ {remote}/{name}", "line": lines[0]}
+    out = {"remote": remote, "branch": name, "sha": full,
+           "ref": f"{full} @ {remote}/{name}", "line": lines[0]}
+    # claunch-0d6c2: a worker's scope push marks the scope as waiting for
+    # integrate (scope/<id> branches only; never the integration publish).
+    # The push is already confirmed: a failed label write is a warning, not
+    # a failed publish.
+    if board is not None and not integration and name.startswith("scope/"):
+        issue = name[len("scope/"):]
+        try:
+            mark_awaiting_integrate(board, issue)
+            out["awaiting_integrate"] = issue
+        except Exception as exc:  # noqa: BLE001
+            out["warning"] = (f"{LABEL_AWAITING_INTEGRATE} label not added on "
+                              f"{issue}: {exc}")
+    return out
 
 
 def fetch_result(worktree: str, remote: str, ref: str, sha: str, *,
@@ -3969,12 +4047,28 @@ def _recover(board, scope: str, row: dict, *, worktree: str, branch: str, head: 
             **({"fetched": fetched} if fetched else {})}
 
 
-def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
-              worker_sha: str, base_sha: str, test_cmd: str,
-              scratch: Optional[str] = None, partial: bool = False,
-              limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
-              unverified: str = "", worker_ref: str = "", remote: str = "origin",
-              verify=()) -> dict:
+def integrate(board, name: str, scope: str, *args, **kw) -> dict:
+    """:func:`_integrate_impl`, with the :data:`LABEL_AWAITING_INTEGRATE`
+    label taken off the scope whatever the answer is (merged/failed/held/
+    deferred, or a refusal raised) -- except ``stale``, where nothing was
+    written and the scheduler runs it again (claunch-0d6c2)."""
+    known: Dict[str, bool] = {}
+    try:
+        out = _integrate_impl(board, name, scope, *args, _awaiting=known, **kw)
+    except Exception:
+        clear_awaiting_integrate(board, scope, known=known.get("present"))
+        raise
+    if out.get("result") != "stale":
+        clear_awaiting_integrate(board, scope, known=known.get("present"))
+    return out
+
+
+def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
+                    worker_sha: str, base_sha: str, test_cmd: str,
+                    scratch: Optional[str] = None, partial: bool = False,
+                    limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
+                    unverified: str = "", worker_ref: str = "", remote: str = "origin",
+                    verify=(), _awaiting: Optional[dict] = None) -> dict:
     """Merge one worker result into the integration branch, or leave it.
 
     ``worktree`` is the scheduler's worktree of ``branch``. The candidate is
@@ -4015,6 +4109,8 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     verify = [v if isinstance(v, dict) else parse_verify(v) for v in verify or ()]
     row = _scope(board, name, scope)
     labels = _labels(row)
+    if _awaiting is not None:
+        _awaiting["present"] = LABEL_AWAITING_INTEGRATE in labels
     # One ``show`` of the scope answers both its comments and its dependents
     # (the sub-issues below): a relayed board pays one round trip per read.
     shown = board.show(scope)

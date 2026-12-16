@@ -539,6 +539,46 @@ def _sender_policy(cwd: str, scope: str) -> dict:
         return child_signals.sender_policy({})
 
 
+#: (cwd, issue) -> (read_at, labels) for the suppression check: one board
+#: ``show`` per issue per TTL, shared by every tick (claunch-0d6c2).
+_LABEL_CACHE_TTL = 60.0
+_label_cache: Dict[tuple, tuple] = {}
+_label_cache_lock = threading.Lock()
+
+
+def _issue_labels(cwd: str, issue: str) -> Optional[set]:
+    """The issue's labels from the board ``cwd`` reads, cached for
+    :data:`_LABEL_CACHE_TTL` seconds; None when the board cannot be read
+    (the caller then does not suppress: a notice is sent)."""
+    key = (str(cwd), str(issue))
+    now = time.monotonic()
+    with _label_cache_lock:
+        hit = _label_cache.get(key)
+    if hit is not None and now - hit[0] < _LABEL_CACHE_TTL:
+        return hit[1]
+    try:
+        from .. import milestone
+
+        have = set(milestone._labels(milestone.CliBoard(cwd).show(issue)))
+    except Exception:  # noqa: BLE001 - unreadable: tell anyway
+        log.info("session_state: labels of %s unread", issue)
+        return None
+    with _label_cache_lock:
+        _label_cache[key] = (now, have)
+        while len(_label_cache) > 512:
+            _label_cache.pop(next(iter(_label_cache)))
+    return have
+
+
+def forget_labels(cwd: str = "", issue: str = "") -> None:
+    """Drop the label cache (tests, and after a label write in-process)."""
+    with _label_cache_lock:
+        if not cwd and not issue:
+            _label_cache.clear()
+        else:
+            _label_cache.pop((str(cwd), str(issue)), None)
+
+
 def _suppressed(cwd: str, name: str, rw: dict) -> bool:
     """Whether the child's ``to_parent`` suppresses a stalled notice for the
     wait it sits at: an issue label, the waiting node's name, or a named
@@ -554,14 +594,9 @@ def _suppressed(cwd: str, name: str, rw: dict) -> bool:
     if labels:
         issue = str(rw.get("issue") or "")
         if issue:
-            try:
-                from .. import milestone
-
-                have = set(milestone._labels(milestone.CliBoard(cwd).show(issue)))
-                if have & set(labels):
-                    return True
-            except Exception:  # noqa: BLE001 - unreadable labels: tell anyway
-                log.info("session_state: labels of %s unread", issue)
+            have = _issue_labels(cwd, issue)
+            if have is not None and have & set(labels):
+                return True
     names = set(sup.get("nodes") or []) | set(sup.get("on_waits") or [])
     if names:
         here = {str(x) for x in (rw.get("wait_names") or []) + (rw.get("wait") or [])
@@ -841,6 +876,10 @@ def transition(old: Optional[dict], new: Optional[dict]) -> Optional[str]:
         if state == STALLED and new.get("suppressed"):
             return None
         if state != old_state:
+            return state
+        if state == STALLED and (old or {}).get("suppressed") and not new.get("suppressed"):
+            # the suppression lifted (the label went away): the same wait is
+            # now a real stall and is told (claunch-0d6c2)
             return state
         if state == STALLED and _wait_key(new) and _wait_key(new) != _wait_key(old):
             return state

@@ -68,9 +68,11 @@ inputs:
 # 부모에게 보내는 신호 (claunch-0d6c2). 기본 구현(session_state) 위에 이 런만의
 # 특수화다: stalled 는 같은 런 대기에서 20분(1200초) 이상일 때만, 하위 런(call)이
 # 있으면 그 자리(callee 슬롯)에서 잰다. 화면만 조용한 것은 무시한다. decision-wait·hold
-# 라벨이 붙은 범위와, 배정 대기(await-scope)·범위 런(scope)·완료 보고와 병합 결과
-# 대기(report) 노드의 대기는 억제한다. publish 뒤 integrate(병합)를 기다리는 동안
-# 워커의 런은 report 노드에 서 있다. scope(call 노드)의 억제는 callee 대기까지 덮지
+# 라벨이 붙은 범위(decision-wait, hold, awaiting-integrate)와, 배정
+# 대기(await-scope)·범위 런(scope)·완료 보고와 병합 결과 대기(report) 노드의 대기는
+# 억제한다. publish 뒤 integrate(병합)를 기다리는 동안 워커의 런은 scope-v2 의 build
+# 노드에 서 있고, 범위에는 publish 가 붙인 awaiting-integrate 라벨이 있으므로 그 대기는
+# 라벨로 억제된다(integrate 가 결과를 내면 라벨이 떼진다). scope(call 노드)의 억제는 callee 대기까지 덮지
 # 않는다(억제는 callee 슬롯 자신의 to_parent 로 판정하고, callee 가 있으면 main 슬롯은
 # publish되지 않는다) — call 을 열기 전·닫은 뒤의 짧은 틈에 main 슬롯이 scope 노드에
 # 실제로 서 있을 때 알리지 않으려고 남긴다. window/job 대기는 기본 구현이 이미 제외한다.
@@ -82,7 +84,7 @@ to_parent:
     deepest-call: true
     ignore-screen-only: true
     suppress:
-      labels: [decision-wait, hold]
+      labels: [decision-wait, hold, awaiting-integrate]
       nodes: [await-scope, scope, report]
 
 data:
