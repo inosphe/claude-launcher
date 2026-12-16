@@ -191,6 +191,22 @@ PYTEST_ARTIFACT_DIR = re.compile(r"^(?:popen-gw\d+|test_.*\d+)$")
 _POPEN_WORKER_DIR = re.compile(r"^popen-gw\d+$")
 _PYTEST_TMP_DIR = re.compile(r"^test_.*\d+$")
 
+#: A directory name pytest's ``tmp_path_factory.mktemp`` makes inside a
+#: basetemp (claunch-ef0q8): ``<name><N>``, and the ``-wt`` / ``-clone``
+#: siblings tests make beside it (``repo-templates0``, ``explicit0``,
+#: ``explicit0-wt``, ``upstream0-clone``). Counts only as an entry directly
+#: under a pytest basetemp root (one that also holds at least one
+#: :data:`PYTEST_ARTIFACT_DIR` name, :func:`_basetemp_entries`), never by
+#: itself.
+PYTEST_MKTEMP_DIR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\d+(?:-(?:wt|clone))?$")
+
+#: How much of a directory must hold strict pytest names to still read as a
+#: basetemp root when a few entries are not mktemp-shaped either (one test
+#: may make a plain ``tree-checkout`` beside its tmp dirs). At least one
+#: strict name is required as well, so a person's ``run1``, ``run2`` never
+#: qualifies.
+BASETEMP_STRICT_RATIO = (9, 10)
+
 #: A remote URL with a scheme (``ssh://``, ``https://``, ``git://``) or
 #: scp-like (``user@host:path``, ``host:path``): outside whatever tree is
 #: being deleted. A Windows drive path (``C:\...``, ``C:/...``) is a local
@@ -254,15 +270,40 @@ def _remote_is_outside(url: str, clone_dir: str, top_written: str) -> bool:
     return not _under(target, top_written)
 
 
+def _mktemp_name(name: str) -> bool:
+    """Whether ``name`` has the :data:`PYTEST_MKTEMP_DIR` shape (a strict
+    :data:`PYTEST_ARTIFACT_DIR` name matches it too; callers that need the
+    strict set apart check that first)."""
+    return bool(PYTEST_MKTEMP_DIR.match(name))
+
+
+def _basetemp_strict(entries) -> bool:
+    """Whether every entry is a strict :data:`PYTEST_ARTIFACT_DIR` name (the
+    t9ska.19 rule; claunch-ef0q8 keeps this strict test for the worktree
+    judgement of a session's own repository, without the mktemp widening)."""
+    return bool(entries) and all(PYTEST_ARTIFACT_DIR.match(n) for n in entries)
+
+
 def _basetemp_entries(names) -> bool:
     """Whether a directory's entry names read as those of a pytest basetemp
-    directory: every one is a name pytest makes (:data:`PYTEST_ARTIFACT_DIR`,
-    i.e. a ``test_<name><N>`` tmp_path or a ``popen-gw<N>`` worker directory).
-    A directory that also holds anything else -- a person's own
-    ``test_feature2`` beside their notes -- is not one (s1433
-    msg-38e49beb5160)."""
+    directory (claunch-ef0q8): at least one strict pytest name
+    (:data:`PYTEST_ARTIFACT_DIR`, a ``test_<name><N>`` tmp_path or a
+    ``popen-gw<N>`` worker directory), and either every entry is strict or a
+    :data:`PYTEST_MKTEMP_DIR` name, or at least :data:`BASETEMP_STRICT_RATIO`
+    of the entries are strict (a few plain names like ``tree-checkout`` may
+    sit beside the test dirs). A directory without any strict pytest name --
+    a person's ``run1``, ``run2``, or ``test_feature2`` beside their notes
+    -- is not one (s1433 msg-38e49beb5160)."""
     names = list(names)
-    return bool(names) and all(PYTEST_ARTIFACT_DIR.match(n) for n in names)
+    if not names:
+        return False
+    strict = sum(1 for n in names if PYTEST_ARTIFACT_DIR.match(n))
+    if not strict:
+        return False
+    if all(PYTEST_ARTIFACT_DIR.match(n) or _mktemp_name(n) for n in names):
+        return True
+    num, den = BASETEMP_STRICT_RATIO
+    return strict * den >= len(names) * num
 
 
 def _basetemp_root(path: str) -> bool:
@@ -274,13 +315,25 @@ def _basetemp_root(path: str) -> bool:
     return _basetemp_entries(entries)
 
 
-def _pytest_artifact(clone_dir: str, top_written: str, is_basetemp=None) -> bool:
+def _basetemp_root_strict(path: str) -> bool:
+    """Whether ``path`` holds a strict pytest basetemp directory right now
+    (:func:`_basetemp_strict`)."""
+    try:
+        entries = os.listdir(path)
+    except OSError:
+        return False
+    return _basetemp_strict(entries)
+
+
+def _pytest_artifact(clone_dir: str, top_written: str, is_basetemp=None,
+                     allow_mktemp: bool = True) -> bool:
     """Whether ``clone_dir`` sits under a name pytest makes below
     ``top_written``, as written: a ``popen-gw<N>`` directory anywhere, or a
-    ``test_<name><N>`` directory directly under a pytest basetemp root.
-    ``is_basetemp(path)`` says whether a directory was a basetemp root; the
-    deletion walk passes the entries it saw before it removed any of them
-    (:meth:`_Walk._tree`), ``None`` lists the directory now."""
+    ``test_<name><N>`` or :data:`PYTEST_MKTEMP_DIR` directory directly under
+    a pytest basetemp root (claunch-ef0q8). ``is_basetemp(path)`` says
+    whether a directory was a basetemp root; the deletion walk passes the
+    entries it saw before it removed any of them (:meth:`_Walk._tree`),
+    ``None`` lists the directory now."""
     rel = os.path.relpath(_as_written(clone_dir), top_written)
     if rel in (os.curdir, os.pardir) or rel.startswith(os.pardir + os.sep):
         return False
@@ -289,10 +342,22 @@ def _pytest_artifact(clone_dir: str, top_written: str, is_basetemp=None) -> bool
     for part in rel.split(os.sep):
         if _POPEN_WORKER_DIR.match(part):
             return True
-        if _PYTEST_TMP_DIR.match(part) and root(here):
-            return True
+        if _PYTEST_TMP_DIR.match(part) or (allow_mktemp and _mktemp_name(part)):
+            if root(here):
+                return True
         here = os.path.join(here, part)
     return False
+
+
+def strict_pytest_artifact(path: str, top) -> bool:
+    """Whether ``path`` sits under a strict pytest basetemp artifact name
+    below ``top`` as written: a ``popen-gw<N>`` directory anywhere, or a
+    ``test_<name><N>`` directory directly under a basetemp root whose entries
+    are all strict :data:`PYTEST_ARTIFACT_DIR` names. The mktemp widening and
+    its ratio guard do not apply here (claunch-ef0q8, s1433 msg-9737cb3fe9c6).
+    Links are not resolved."""
+    return _pytest_artifact(path, _as_written(top), _basetemp_root_strict,
+                            allow_mktemp=False)
 
 
 def _clone_git(clone_dir: str, *args: str):
