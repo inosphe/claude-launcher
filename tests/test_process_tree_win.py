@@ -327,9 +327,11 @@ def test_a_refused_job_falls_back_to_running_the_command(monkeypatch, tmp_path):
 
 
 @WIN
-def test_a_command_that_leaves_a_child_behind_takes_it_when_it_ends(tmp_path):
+def test_a_command_that_leaves_a_child_behind_takes_it_when_it_ends(tmp_path, capsys):
     # The job is closed when the command exits: a child it left running does
-    # not outlive the window run.
+    # not outlive the window run. It is reported (stderr and result info),
+    # and the command's own exit code is kept (claunch-brdp5): resident
+    # build helpers are normal and must not fail a build.
     from claude_launcher import test_window
 
     marker = str(tmp_path / "left.pid")
@@ -337,9 +339,14 @@ def test_a_command_that_leaves_a_child_behind_takes_it_when_it_ends(tmp_path):
             "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']);"
             "open(sys.argv[1], 'w').write(str(c.pid))")
     try:
-        assert test_window.run_command(
-            [sys.executable, "-c", code, marker]) == 0
+        code_rc, info = test_window.run_command_report(
+            [sys.executable, "-c", code, marker])
+        err = capsys.readouterr().err
         pid = int(open(marker, encoding="ascii").read())
+        assert code_rc == 0
+        assert set(info) == {"left_by_command", "ended_by_job"}
+        assert info["ended_by_job"] is True and pid in info["left_by_command"]
+        assert "the job ended them" in err and f"pid {pid}" in err
         assert _wait_until(lambda: not memory_guard._alive(pid))
     finally:
         if os.path.exists(marker):
@@ -347,3 +354,57 @@ def test_a_command_that_leaves_a_child_behind_takes_it_when_it_ends(tmp_path):
                 mp.setattr(memory_guard, "_alive", lambda pid: False)
                 memory_guard.end_tree(pid, grace=0)
             os.remove(marker)
+
+
+@WIN
+def test_a_command_that_leaves_nothing_reports_nothing(capsys):
+    from claude_launcher import test_window
+
+    assert test_window.run_command_report([sys.executable, "-c", "pass"]) == (0, {})
+    assert capsys.readouterr().err == ""
+
+
+@WIN
+def test_a_process_the_job_cannot_end_is_reported_as_still_alive(capsys):
+    # The real process is a Windows sleeper the fake job never ends. A
+    # process alive after job.close is the real leftover: it is reported in
+    # stderr and info, and turns a zero exit into LEFTOVER_EXIT (a non-zero
+    # command code is kept).
+    from claude_launcher import test_window
+    from claude_launcher.daemon import win_job
+
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+
+    class _StuckJob:
+        closed = False
+
+        def assign(self, pid):
+            return True
+
+        def running_members(self):
+            return [] if self.closed else [sleeper.pid]
+
+        def close(self):
+            self.closed = True
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(win_job.ProcessJob, "create",
+                       classmethod(lambda cls: _StuckJob()))
+            rc, info = test_window.run_command_report([sys.executable, "-c", "pass"])
+        err = capsys.readouterr().err
+        assert rc == test_window.LEFTOVER_EXIT == 86
+        assert info == {"left_by_command": [sleeper.pid], "ended_by_job": False,
+                        "still_alive": [sleeper.pid]}
+        assert "STILL ALIVE" in err and f"pid {sleeper.pid}" in err
+        assert memory_guard._alive(sleeper.pid)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(win_job.ProcessJob, "create",
+                       classmethod(lambda cls: _StuckJob()))
+            rc, info = test_window.run_command_report(
+                [sys.executable, "-c", "import sys; sys.exit(5)"])
+        assert rc == 5 and info["still_alive"] == [sleeper.pid]
+        capsys.readouterr()
+    finally:
+        sleeper.kill()
+        sleeper.wait(timeout=10)

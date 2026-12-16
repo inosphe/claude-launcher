@@ -91,6 +91,19 @@ def _fmt_holder(entry: dict) -> str:
     )
 
 
+def _fmt_leftover(view: dict) -> str:
+    who = view.get("session") or view.get("requested_by") or "-"
+    procs = "; ".join(
+        f"pid {p.get('pid')} {p.get('name') or '?'}"
+        + (f": {p.get('cmdline')}" if p.get("cmdline") else "")
+        for p in view.get("processes") or []
+    )
+    return (
+        f"{view.get('grant_id', '?')} {view.get('cls', '?')}:{who} at "
+        f"{view.get('at') or '?'} -- {procs}"
+    )
+
+
 def _cmd_status(args) -> int:
     client = _client()
     if client is None:
@@ -125,13 +138,40 @@ def _cmd_status(args) -> int:
         )
     elif limits:
         print("lanes: off (a sweep needs the window empty)")
+    leftovers = status.get("leftovers") or []
     for entry in holders:
         print(f"  held: {_fmt_holder(entry)}")
     for i, entry in enumerate(queue, 1):
         print(f"  {i}. {_fmt_holder(entry)}")
-    if not holders and not queue:
+    for view in leftovers:
+        print(f"  leftover: {_fmt_leftover(view)}")
+    if not holders and not queue and not leftovers:
         print("  free")
     _print_unwindowed(status.get("unwindowed") or {})
+    return 0
+
+
+def _cmd_leftovers(args) -> int:
+    """Processes a memory reclaim could not end: what they are now, and the
+    person's way to clear a record that keeps blocking new work."""
+    client = _client()
+    if client is None:
+        return 2
+    if args.clear:
+        result = client.post("/api/window/leftovers/clear", {"grant_id": args.clear})
+        print(f"cleared {result.get('cleared', 0)} leftover record(s)")
+        leftovers = result.get("leftovers") or []
+    else:
+        leftovers = client.get("/api/window").get("leftovers") or []
+    if args.json:
+        import json
+
+        print(json.dumps(leftovers, indent=2, ensure_ascii=False))
+        return 0
+    for view in leftovers:
+        print(f"  leftover: {_fmt_leftover(view)}")
+    if not leftovers:
+        print("  none")
     return 0
 
 
@@ -600,9 +640,10 @@ def _cmd_run(args) -> int:
         finally:
             grant.release()
     started = time.monotonic()
+    leftover: dict = {}
     try:
         try:
-            code = test_window.run_command(command, grant.child_env())
+            code, leftover = test_window.run_command_report(command, grant.child_env())
         except FileNotFoundError:
             print(f"window run: command not found: {command[0]}", file=sys.stderr)
             code = 127
@@ -615,6 +656,7 @@ def _cmd_run(args) -> int:
                 "outcome": "passed" if code == 0 else "failed" if code == 1 else "error",
                 "exit_code": code,
                 "duration": round(time.monotonic() - started, 1),
+                **leftover,
             })
     finally:
         grant.release()
@@ -1209,6 +1251,19 @@ def register(sub) -> None:
     p.add_argument("--limit", type=int, default=20, help="entries to list (default 20)")
     p.add_argument("--json", action="store_true", help="the API answer as JSON")
     p.set_defaults(func=_cmd_history)
+
+    p = wsub.add_parser(
+        "leftovers",
+        help="processes a memory reclaim left running (they keep new sweeps and "
+        "heavy runs out until they end or their record is cleared)",
+    )
+    p.add_argument(
+        "--clear", metavar="GRANT", default="",
+        help="clear the leftover record of GRANT (or 'all'): the way out when a "
+        "process cannot be ended; does not end processes",
+    )
+    p.add_argument("--json", action="store_true", help="the leftovers as JSON")
+    p.set_defaults(func=_cmd_leftovers)
 
     p = wsub.add_parser(
         "pool",

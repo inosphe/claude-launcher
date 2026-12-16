@@ -224,6 +224,45 @@ def test_window_run_holds_a_grant_for_any_command_and_reports_its_exit(monkeypat
     assert calls[1:] == [("report", "g-run", "error", 3), "release"]
 
 
+def test_window_run_reports_a_missing_command_without_a_leftover_name_error(monkeypatch, capsys):
+    # (1) a command that cannot start: the same error line and exit code as
+    # before (claunch-brdp5 review), and the report carries no leftover keys.
+    import sys
+    from claude_launcher import test_window
+
+    reports = []
+    calls = []
+
+    class _Grant:
+        grant_id = "g-run"
+        source = "disabled"
+
+        def child_env(self):
+            import os
+            return {**os.environ, test_window.WINDOW_GRANT_ENV: "g-run"}
+
+        def release(self):
+            calls.append("release")
+
+        def verdict(self):
+            return None
+
+    monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: _Grant())
+    monkeypatch.setattr(test_window, "report_result",
+                        lambda gid, result: reports.append((gid, result)))
+    monkeypatch.setattr(cli_window, "_reported", lambda gid: False)
+    missing = "claude-no-such-command-9f3a" + ("x" * 0)
+    code = cli_window._cmd_run(_run_args(missing))
+    err = capsys.readouterr().err
+    assert code == 127
+    assert f"window run: command not found: {missing}" in err
+    assert calls == ["release"]
+    assert len(reports) == 1 and reports[0][0] == "g-run"
+    result = reports[0][1]
+    assert result["exit_code"] == 127 and result["outcome"] == "error"
+    assert "left_by_command" not in result and "ended_by_job" not in result
+
+
 def test_window_run_keeps_a_nested_pytests_own_report(monkeypatch):
     import sys
     from claude_launcher import test_window

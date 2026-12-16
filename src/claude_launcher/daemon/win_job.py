@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import Optional
+from typing import List, Optional
 
 log = logging.getLogger("claunch.daemon.win_job")
 
@@ -71,6 +71,16 @@ def _kernel32():
     k32.TerminateJobObject.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    k32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryInformationJobObject.restype = wintypes.BOOL
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
     return k32
 
 
@@ -115,9 +125,36 @@ def _extended_limit_struct():
 
 
 _JobObjectExtendedLimitInformation = 9
+_JobObjectBasicProcessIdList = 3
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_SET_QUOTA = 0x0100
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
+def pid_running(pid: int) -> bool:
+    """Is ``pid`` a process still running? Windows only; False when it is
+    gone or cannot be queried (claunch-brdp5)."""
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        k32 = _kernel32()
+        proc = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not proc:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            if not k32.GetExitCodeProcess(proc, ctypes.byref(code)):
+                return False
+            return code.value == _STILL_ACTIVE
+        finally:
+            k32.CloseHandle(proc)
+    except Exception:
+        return False
 
 
 class ProcessJob:
@@ -192,6 +229,40 @@ class ProcessJob:
         _warn_once(f"job object unavailable for pid {pid}; session trees "
                    "will not be ended as a unit")
         return None
+
+    def members(self) -> List[int]:
+        """The pids currently in the job (``JobObjectBasicProcessIdList``).
+        Empty when the job is closed or the query fails."""
+        if self._handle is None:
+            return []
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            count = 256
+            for _ in range(4):
+                size = 8 + count * ctypes.sizeof(ctypes.c_size_t)
+                raw = ctypes.create_string_buffer(size)
+                if not self._k32.QueryInformationJobObject(
+                    self._handle, _JobObjectBasicProcessIdList, raw, size, None
+                ):
+                    return []
+                assigned = ctypes.c_uint32.from_buffer(raw, 0).value
+                listed = ctypes.c_uint32.from_buffer(raw, 4).value
+                if assigned > count:
+                    count = assigned + 16
+                    continue
+                arr = ctypes.cast(ctypes.addressof(raw) + 8,
+                                  ctypes.POINTER(ctypes.c_size_t))
+                return [int(arr[i]) for i in range(min(listed, count))]
+            return []
+        except Exception:
+            return []
+
+    def running_members(self) -> List[int]:
+        """Job members whose process is still running (an exited process a
+        handle still pins is not one)."""
+        return [p for p in self.members() if pid_running(p)]
 
     def terminate(self, exit_code: int = 1) -> None:
         """End every process in the job right now."""
