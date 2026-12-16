@@ -111,18 +111,40 @@ def _remove_tree(path: Path) -> bool:
     a process still maps). Retries briefly where that is common. The walk is
     :func:`worktree_remove.delete_directory` (claunch-t9ska.3): a link inside
     goes as itself, never followed; a directory that is itself a checkout
-    (its own ``.git``) is refused and stays."""
+    (its own ``.git``) is refused and stays. The walk never enters a linked
+    worktree (claunch-t9ska.12): the slot's own ``checkout`` goes first as
+    a worktree (:func:`_remove_slot_checkout`); any other stays."""
     from . import worktree_remove
     from .worktree_clone import links
 
     for _ in range(25 if os.name == "nt" else 1):
-        worktree_remove.delete_directory(path)
+        done = worktree_remove.delete_directory(path)
+        if done.get("nested") and _remove_slot_checkout(path, done["nested"]):
+            done = worktree_remove.delete_directory(path)
         if not os.path.lexists(path):
             return True
         if links.classify(path) != links.DIR or links.classify(path / ".git") != links.MISSING:
             return False  # refused, not held: waiting changes nothing
         time.sleep(0.2)
     return not os.path.lexists(path)
+
+
+def _remove_slot_checkout(slot_dir: Path, nested: List[str]) -> bool:
+    """Take ``<slot_dir>/checkout`` as the worktree it is when the walk left
+    it (``nested``): :func:`worktree_remove.remove` in its own repository,
+    changes discarded (a slot's checkout is reset with ``clean -fdx`` too).
+    True when it went. Only the slot's own checkout; nothing else nested."""
+    from . import worktree_remove
+
+    checkout = slot_dir / CHECKOUT
+    want = os.path.normcase(os.path.abspath(str(checkout)))
+    if want not in {os.path.normcase(os.path.abspath(p)) for p in nested}:
+        return False
+    common = _common_dir(checkout)
+    if common is None or common.name != ".git":
+        return False
+    done = worktree_remove.remove(str(common.parent), checkout, explicit=True, force=True)
+    return done["state"] == worktree_remove.REMOVED
 
 
 def _remove_foreign(checkout: Path) -> bool:

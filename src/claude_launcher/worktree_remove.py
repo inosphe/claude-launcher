@@ -506,7 +506,12 @@ def remove(root, path, *, session: Optional[str] = None, explicit: bool = False,
         gone = "" if dry_run else _unregister(root, path)
         return _answer(root, path, REMOVED, "the directory was already gone; "
                        + (gone or "git's record of it is removed"), dry_run=dry_run)
+    # A record milestone wrote when it reused a checkout made before records
+    # existed (``adopted``, milestone._claim_scope) is not one worktree.create
+    # wrote: the checkout is judged as one without a record.
     record = worktree_mod._read_record(path)
+    if record.get("adopted"):
+        record = {}
     if record:
         if not worktree_mod._registered(root, path):
             return kept(f"not a worktree of {root} (not in git worktree list)", NOT_WORKTREE)

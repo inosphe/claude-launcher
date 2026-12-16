@@ -138,8 +138,8 @@ def test_test_exec_checkout_and_workdir_go_and_the_junction_target_stays(repo, s
     workdir.mkdir()
     checkout = workdir / "checkout"
     test_exec.add_detached(str(repo), checkout, git("rev-parse", "HEAD", cwd=repo))
-    record = worktree._read_record(checkout)
-    assert (record["purpose"], record["mode"]) == ("session", worktree.MODE_GIT)
+    # no creation record: removed by its git registration (claunch-t9ska.12)
+    assert worktree._read_record(checkout) == {}
     junction(source, checkout / "shared")
     junction(source, workdir / "beside")          # a link beside the checkout too
     assert test_exec.remove_checkout(str(repo), workdir, checkout) is True
