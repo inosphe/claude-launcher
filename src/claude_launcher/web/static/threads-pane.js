@@ -2543,6 +2543,150 @@ function ThreadsPaneModule(deps) {
   }
   registerCardKind("gds6", gds6Card);
 
+  /* A gds6 stop card (claunch-px83d): the scheduler asked gds6 whether a
+     delivery run may be stopped, and the person decides here. The card is
+     the decision card's layout -- head, question, reason, one option row,
+     what was recorded -- with the evidence the stop will be checked against
+     (run, stage, round, scan, commit) and a "되돌릴 수 없음" badge: a stop is
+     not revertible. The press is two steps (the first arms the row, the
+     second sends) because it cannot be undone. The daemon sends it to gds6
+     as the person; a run that moved on since the judgement comes back as a
+     new judgement (409 stale) and the card is redrawn from it, a run that
+     ended draws no button. */
+  const GDS6STOP_STATE = {open: ["확인 대기", "open"], ended: ["이미 끝남", "closed"], stopped: ["중단됨", "answered"]};
+  function gds6stopCard(c, where) {
+    const g = c.gds6stop || {};
+    const ev = c.evidence || {};
+    const card = node("div", `th-embed th-embed-gds6 th-embed-gds6stop th-embed-${c.status || "ok"}`);
+    card.dataset.gds6stop = `${g.ws || ""}/${g.run || ""}`;
+    const head = node("div", "th-embed-head th-gds6-head");
+    head.append(node("span", "th-embed-who th-gds6-kind", "gds6 실행 중단"));
+    if (c.status === "ok") {
+      const [label, tone] = GDS6STOP_STATE[c.state] || [c.state || "", "closed"];
+      const chip = node("span", "th-gds6-state", label);
+      chip.dataset.state = tone;
+      head.append(chip);
+      if (ev.round !== undefined && ev.round !== null) head.append(node("span", "th-gds6-round", `회차 ${ev.round}`));
+    }
+    if (c.link) {
+      const a = node("a", "th-embed-link th-gds6-link", "gds6에서 열기 ↗");
+      a.href = c.link;
+      a.setAttribute("target", "_blank");
+      a.setAttribute("rel", "noopener");
+      head.append(a);
+    }
+    card.append(head);
+    if (c.question) card.append(node("div", "th-gds6-question", c.question));
+    if (c.status !== "ok") {
+      const lead = c.status === "remote" ? "gds6가 지금 답하지 않습니다" : "gds6 판정을 읽지 못했습니다";
+      card.append(node("div", "th-embed-body", c.why_not ? `${lead}: ${c.why_not}` : `${lead}.`));
+      return card;
+    }
+    if (c.why) card.append(node("div", "th-gds6-rationale", c.why));
+    const facts = [`실행 ${g.run || ev.run_id || "?"}`,
+                   ev.round_stage ? `${ev.round_stage} 단계` : "",
+                   ev.round !== undefined && ev.round !== null ? `${ev.round}회차` : "",
+                   ev.scan_id ? `scan ${ev.scan_id}` : "",
+                   ev.commit_sha ? `commit ${String(ev.commit_sha).slice(0, 12)}` : ""].filter(Boolean);
+    card.append(node("div", "th-gds6-evidence", facts.join(" · ")));
+    if (c.state === "open" && c.moved && c.live) {
+      const lv = c.live;
+      card.append(node("div", "th-gds6-moved",
+        `판정 뒤 실행이 바뀌었습니다(지금 ${lv.round_stage || "?"} 단계 ${lv.round ?? "?"}회차). `
+        + "누르면 gds6가 새 판정을 돌려주고 카드가 다시 그려집니다."));
+    }
+    const opts = node("div", "th-gds6-options");
+    const row = node("div", "th-gds6-option th-gds6-stop");
+    if (c.state === "stopped") row.classList.add("th-gds6-chosen");
+    const line = node("span", "th-gds6-line");
+    line.append(node("span", "th-gds6-mark"));
+    const seq = ++gds6Seq;
+    const label = node("span", "th-gds6-label", c.state === "stopped" ? "이 실행을 중단했습니다"
+      : c.state === "ended" ? "중단할 실행이 없습니다" : "이 실행을 중단합니다");
+    label.id = `th-gds6-l${seq}`;
+    line.append(label);
+    line.append(node("span", "th-gds6-badge th-gds6-badge-irrev", "되돌릴 수 없음"));
+    if (c.state === "stopped") line.append(node("span", "th-gds6-badge th-gds6-badge-chosen", "중단됨"));
+    const desc = node("span", "th-gds6-desc", "gds6 배달 실행을 멈춥니다. 멈춘 실행은 다시 열 수 없습니다.");
+    desc.id = `th-gds6-d${seq}`;
+    const note = node("div", "th-gds6-result");
+    if (c.state !== "open" || !where.mid) {
+      const body = node("div", "th-gds6-static");
+      body.append(line, desc);
+      row.append(body);
+    } else {
+      const b = node("button", "th-gds6-pick");
+      b.type = "button";
+      b.dataset.action = "stop";
+      b.setAttribute("aria-labelledby", label.id);
+      b.setAttribute("aria-describedby", desc.id);
+      b.append(line, desc);
+      let busy = false;
+      b.addEventListener("click", async (e) => {
+        if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+        if (busy) return;
+        // The first press arms the row; only the second sends.
+        if (b.dataset.armed !== "true") {
+          b.dataset.armed = "true";
+          row.classList.add("th-gds6-armed");
+          label.textContent = "한 번 더 누르면 중단합니다";
+          note.classList.remove("th-gds6-result-err");
+          note.textContent = "되돌릴 수 없습니다. 확인했으면 한 번 더 누르세요.";
+          return;
+        }
+        busy = true;
+        b.disabled = true;
+        b.setAttribute("aria-busy", "true");
+        note.classList.remove("th-gds6-result-err");
+        note.textContent = "gds6에 중단을 보내는 중…";
+        let res;
+        try {
+          res = await cardAction(where, {action: "stop"});
+        } catch (err) {
+          res = {status: 0, doc: {error: String(err && err.message || err)}};
+        }
+        const doc = res.doc || {};
+        if (doc.card && doc.card.gds6stop) {
+          const fresh = gds6stopCard(doc.card, where);
+          const ok = res.status === 200;
+          const msg = ok ? `중단했습니다${doc.answer && doc.answer.action_id ? ` (${doc.answer.action_id})` : ""}.`
+            : doc.result === "stale" ? "판정 뒤 실행이 바뀌었습니다. 새 판정을 확인하고 다시 누르세요."
+            : doc.result === "ended" ? "이미 끝난 실행입니다."
+            : (doc.error || `HTTP ${res.status}`);
+          const r = fresh.querySelectorAll(".th-gds6-result")[0];
+          if (r) {
+            r.textContent = msg;
+            if (!ok) r.classList.add("th-gds6-result-err");
+          }
+          if (typeof card.replaceWith === "function") card.replaceWith(fresh);
+          else { card.replaceChildren(...fresh.children); }
+          return;
+        }
+        note.textContent = res.status === 403 ? "에이전트 세션은 이 카드를 누를 수 없습니다."
+          : `중단하지 못했습니다: ${doc.error || `HTTP ${res.status}`}`;
+        note.classList.add("th-gds6-result-err");
+        b.disabled = false;
+        if (typeof b.removeAttribute === "function") b.removeAttribute("aria-busy");
+        else b.setAttribute("aria-busy", "false");
+        busy = false;
+      });
+      row.append(b);
+    }
+    opts.append(row);
+    card.append(opts);
+    const foot = node("div", "th-gds6-foot");
+    if (c.state === "stopped") {
+      foot.append(node("div", "th-gds6-picked-by",
+        `중단: ${c.action_id || ""}${c.person ? ` — ${c.person}` : ""}${c.at ? ` · ${stamp(c.at)}` : ""}`));
+    } else if (c.state === "ended") {
+      foot.append(node("div", "th-gds6-closed", "이미 끝난 실행입니다. 중단할 것이 없습니다."));
+    }
+    foot.append(note);
+    card.append(foot);
+    return card;
+  }
+  registerCardKind("gds6stop", gds6stopCard);
+
   /* A plan item's kind and state as the card's chip (claunch-8aw16.11): the
      plan store's own words, so the card says what the pane would say. An
      unknown or absent value draws nothing rather than a guess. */

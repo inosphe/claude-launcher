@@ -5347,18 +5347,22 @@ def _close_check(board, check: str, aid: str, master: str) -> None:
                           assignee=str(row.get("assignee") or ""))
 
 
-def _post(url: str, body: dict, timeout: float):
+def _post(url: str, body: dict, timeout: float, *, session: str = ""):
+    """POST ``body`` to the planner, its headers from the one gds6 header
+    gateway (:func:`planner_http.prepare`: the machine token, and the session
+    header when ``session`` names the calling session, claunch-px83d)."""
     from . import planner_http
     req = urllib.request.Request(url, method="POST", data=json.dumps(body).encode("utf-8"),
                                  headers={"content-type": "application/json",
-                                          "accept": "application/json",
-                                          **planner_http.auth_headers()})
+                                          "accept": "application/json"})
+    planner_http.prepare(req, session=session)
     context, _skipped = tls.context_for(url)  # logs a skipped verification
     return urllib.request.urlopen(req, timeout=timeout,  # noqa: S310 -- http(s), checked
                                   context=context)
 
 
-def freeze(board, name: str, *, by: str, poster=None, timeout: float = 30.0) -> dict:
+def freeze(board, name: str, *, by: str, poster=None, timeout: float = 30.0,
+           session: str = "") -> dict:
     """Trigger the planner's one-time freeze of the milestone's results
     (mrfkg CHANGED 2; gds6-4e7m CONTRACT v1): ``POST <server>/w/<workspace>
     /api/rule-ledger/freeze`` with ``{milestone, by}``. Only after
@@ -5379,7 +5383,8 @@ def freeze(board, name: str, *, by: str, poster=None, timeout: float = 30.0) -> 
         raise MilestoneError(f"planner: {exc}") from exc
     body = {"milestone": str(planner.get("milestone") or ""), "by": by.strip()}
     try:
-        with (poster or _post)(url, body, timeout) as res:
+        send = poster or (lambda u, b, t: _post(u, b, t, session=session))
+        with send(url, body, timeout) as res:
             data = json.loads(res.read().decode("utf-8", "replace") or "{}")
     except urllib.error.HTTPError as exc:
         text = exc.read().decode("utf-8", "replace") if exc.fp else ""

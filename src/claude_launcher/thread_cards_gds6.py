@@ -221,7 +221,9 @@ def read_decision(server: str, ws: str, run: str, key: str, *, timeout: float,
                   opener: planner_http.Opener = planner_http._open) -> dict:
     url = planner_http._base(server, ws) + _path(run, key)
     req = urllib.request.Request(url, method="GET", headers={"accept": "application/json"})
-    return planner_http._request(req, timeout, opener)
+    # The daemon reads for whoever opens the thread: no session header
+    # (claunch-px83d), whatever the daemon's own environment carries.
+    return planner_http._request(req, timeout, opener, session="")
 
 
 def post_pick(server: str, ws: str, run: str, key: str, body: dict, *, timeout: float = PICK_TIMEOUT,
@@ -229,7 +231,8 @@ def post_pick(server: str, ws: str, run: str, key: str, body: dict, *, timeout: 
     url = planner_http._base(server, ws) + _path(run, key, "/pick")
     req = urllib.request.Request(url, method="POST", data=json.dumps(body).encode("utf-8"),
                                  headers={"accept": "application/json", "content-type": "application/json"})
-    return planner_http._request(req, timeout, opener)
+    # A person's pick from the dashboard: never a session's header.
+    return planner_http._request(req, timeout, opener, session="")
 
 
 #: Tests replace this to talk to a fake server.

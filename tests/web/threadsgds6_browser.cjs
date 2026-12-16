@@ -66,10 +66,21 @@ const ANSWERED = {
 const FAILED = {
   gds6: { ws: "ws1", run: "run-1", key: "d3" }, status: "missing", why: "gone", question: "남은 질문", link: "",
 };
+/* A gds6 stop card (claunch-px83d): the scheduler's judgement on stopping a
+   run, for the person to press; and one whose run already ended. */
+const EV = { run_id: "run.5a1", round: 2, round_stage: "review", scan_id: "sc-9", commit_sha: "0123456789abcdef" };
+const STOP = {
+  gds6stop: { ws: "ws1", run: "run.5a1" }, status: "ok", state: "open",
+  question: "배달 실행 run.5a1(fr-7, review 단계 2회차)를 중단할까요?", why: "선행 범위가 아직 없다",
+  reason: "선행 범위가 아직 없다", evidence: EV, live: EV, moved: false, revertible: false,
+  scope: "claunch-x1", action_id: "", person: "", at: "",
+  link: "https://relay.example/w/ws1/plane/#/frames/fr-7?tab=delivery",
+};
+const STOP_ENDED = { ...STOP, gds6stop: { ws: "ws1", run: "run.0ld" }, state: "ended", link: "" };
 const CONVO = {
   thread: THREAD,
   messages: [{ id: "m-00000001", seq: 1, author: "session", text: "결정 요청", at: "2026-12-16T00:00:00+00:00",
-               embed_cards: [OPEN, ANSWERED, FAILED] }],
+               embed_cards: [OPEN, ANSWERED, FAILED, STOP, STOP_ENDED] }],
 };
 
 /* The pick endpoint holds each request until the test releases it. */
@@ -169,8 +180,8 @@ function read(page) {
       document.body.append(host);
       globalThis.TalkPane.mount(host, "s1", { mode: "threads", api: (p, o) => fetch(p, o) });
     });
-    await until(() => page.evaluate(() => document.querySelectorAll("#probe-host .th-embed-gds6").length === 3),
-                "the three gds6 cards drew");
+    await until(() => page.evaluate(() => document.querySelectorAll("#probe-host .th-embed-gds6").length === 5),
+                "the five gds6 cards drew");
 
     let [open, answered, failed] = await read(page);
 
@@ -234,7 +245,7 @@ function read(page) {
     assert.ok(open.rows.every((r) => r.disabled), "every row button is disabled while the pick is on its way");
     assert.equal(open.rows[2].busy, "true", "the pressed row is aria-busy");
     await page.evaluate(() => {
-      for (const b of document.querySelectorAll("#probe-host .th-gds6-pick")) b.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      for (const b of document.querySelectorAll("#probe-host .th-embed-gds6")[0].querySelectorAll(".th-gds6-pick")) b.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     await new Promise((ok) => setTimeout(ok, 200));
     assert.equal(posts.length, 1, "a second press while busy posts nothing");
@@ -279,6 +290,61 @@ function read(page) {
     assert.equal(open.buttons, 3, "the redrawn open decision can be pressed again");
     assert.ok(open.rows.every((r) => !r.disabled && !r.cls.includes("th-gds6-picked")),
               "the redrawn card has no pick and nothing disabled");
+
+    // 9. The stop card (claunch-px83d): the decision card's rows, the evidence,
+    //    an irreversible badge, a two-step press; ended draws no button.
+    let [, , , stop, ended] = await read(page);
+    assert.equal(stop.chip, "확인 대기", "an open stop waits on the person");
+    assert.equal(stop.round, "회차 2");
+    assert.match(stop.links[0], DELIVERY, "the stop card links the delivery screen");
+    assert.equal(stop.buttons, 1, "one stop button");
+    assert.equal(stop.rows[0].tag, "BUTTON");
+    assert.deepEqual(stop.rows[0].badges, ["되돌릴 수 없음"], "the stop says it cannot be undone");
+    const evidence = await page.evaluate(() =>
+      document.querySelectorAll("#probe-host .th-embed-gds6stop")[0].querySelector(".th-gds6-evidence").textContent);
+    for (const part of ["run.5a1", "review 단계", "2회차", "scan sc-9", "commit 0123456789ab"]) {
+      assert.ok(evidence.includes(part), `the evidence names ${part}: ${evidence}`);
+    }
+    assert.equal(ended.chip, "이미 끝남");
+    assert.equal(ended.buttons, 0, "an ended run draws no button");
+    assert.deepEqual(ended.links, [], "no link, no anchor");
+
+    const stopBtn = () => page.getByRole("button", { name: /중단합니다/ });
+    await stopBtn().click();
+    await new Promise((ok) => setTimeout(ok, 150));
+    assert.equal(posts.length, 4, `the first press only arms the row: ${JSON.stringify(posts.slice(4))}`);
+    [, , , stop] = await read(page);
+    assert.ok(stop.rows[0].cls.includes("th-gds6-armed"), "the armed row is marked");
+    await stopBtn().click();
+    await until(() => posts.length === 5, "the second press sends the stop");
+    assert.match(posts[4].url, /\/cards\/3$/, `the stop goes to card 3: ${posts[4].url}`);
+    assert.deepEqual(posts[4].body, { action: "stop" });
+    [, , , stop] = await read(page);
+    assert.ok(stop.rows[0].disabled && stop.rows[0].busy === "true", "the row is busy while the stop is on its way");
+
+    // ... the run moved on (409 stale): redrawn from the new judgement.
+    const EV3 = { ...EV, round: 3, scan_id: "sc-10" };
+    pending(409, { result: "stale", card: { ...STOP, evidence: EV3, live: EV3,
+      question: "배달 실행 run.5a1(fr-7, review 단계 3회차)를 중단할까요?" } });
+    await until(async () => (await read(page))[3].round === "회차 3", "the stale answer redrew the card");
+    [, , , stop] = await read(page);
+    assert.ok(stop.result.includes("판정 뒤 실행이 바뀌었습니다") && stop.resultErr, `stale is an error: ${stop.result}`);
+    assert.equal(stop.buttons, 1, "the new judgement can be pressed");
+    assert.ok(!stop.rows[0].cls.includes("th-gds6-armed"), "and starts unarmed again");
+
+    // ... pressed twice again: stopped.
+    await stopBtn().click();
+    await stopBtn().click();
+    await until(() => posts.length === 6, "the stop was sent again");
+    pending(200, { result: "stopped", answer: { action_id: "act-77" },
+      card: { ...STOP, evidence: EV3, state: "stopped", action_id: "act-77", person: "person:kim",
+              at: "2026-12-16T04:00:00+00:00" } });
+    await until(async () => (await read(page))[3].chip === "중단됨", "the card shows the stop");
+    [, , , stop] = await read(page);
+    assert.equal(stop.buttons, 0, "a stopped run draws no button");
+    assert.ok(stop.rows[0].cls.includes("th-gds6-chosen"), "the stopped row has the confirmed edge");
+    assert.ok(stop.foot.includes("act-77") && stop.foot.includes("person:kim"), `the foot names the action: ${stop.foot}`);
+    assert.ok(stop.result.includes("중단했습니다 (act-77)") && !stop.resultErr, `the stop is reported: ${stop.result}`);
 
     assert.deepEqual(errors, [], `no page errors: ${errors.join("; ")}`);
     console.log("ok");

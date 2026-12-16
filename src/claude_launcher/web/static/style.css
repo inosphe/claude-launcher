@@ -15395,6 +15395,18 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .th-gds6-result { opacity: 1; color: var(--gds6-c); }
 .th-gds6-result-err { color: var(--warn, #d6a04a); }
 .th-gds6-result:empty { display: none; }
+/* The gds6 stop card (claunch-px83d) reuses the decision card. Its extras:
+   the evidence line the stop is checked against, the notice when the run
+   moved since the judgement, the irreversible badge, and the armed row (the
+   first press of two) in the warning colour. */
+.th-gds6-evidence {
+  margin-top: 4px; font-size: .82em; opacity: .7; font-family: var(--mono, monospace);
+  overflow-wrap: anywhere;
+}
+.th-gds6-moved { margin-top: 6px; font-size: .85em; color: var(--gds6-wait); overflow-wrap: anywhere; }
+.th-gds6-badge-irrev { color: #f7768e; border: 1px solid #f7768e; }
+.th-gds6-armed .th-gds6-pick { border-color: #f7768e; box-shadow: inset 3px 0 0 #f7768e; }
+.th-gds6-armed .th-gds6-label { color: #f7768e; }
 .th-embed-remote, .th-embed-missing { border-left-color: var(--warn, #d6a04a); }
 
 /* A work report (thread_work_report, claunch-z9bx5): one card, one row per

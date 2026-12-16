@@ -2474,6 +2474,34 @@ class ThreadStore:
                            (str(mid or ""), str(tid or ""))).fetchone()
             return _message(r) if r is not None else None
 
+    def set_embed(self, tid: str, mid: str, index: int, ref: dict) -> dict:
+        """Replace the ``index``-th embed of message ``mid`` of thread ``tid``
+        with ``ref`` (claunch-px83d): a card kind whose stored reference
+        carries what a person was shown -- a gds6 stop card's judgement and
+        its request id -- writes the new one when the original moved on. The
+        reference goes through the same parser as a new message's, so it
+        must stay the same kind; the thread's activity is not touched."""
+        parsed = thread_cards.parse_embeds([ref])
+        if not parsed:
+            raise ThreadError("set_embed: no reference")
+        with self._write() as db:
+            r = db.execute("SELECT * FROM messages WHERE mid = ? AND thread = ?",
+                           (str(mid or ""), str(tid or ""))).fetchone()
+            if r is None:
+                raise NotFound(f"{tid} has no message {mid}")
+            refs = json.loads(r["embeds"]) if r["embeds"] is not None else []
+            if not 0 <= int(index) < len(refs):
+                raise NotFound(f"message {mid} of {tid} has no card {index}")
+            old = thread_cards.kind_of(refs[int(index)])
+            new = thread_cards.kind_of(parsed[0])
+            if old is None or new is None or old.name != new.name:
+                raise ThreadError(f"set_embed: card {index} of {mid} is not a "
+                                  f"{new.name if new else 'known'} card")
+            refs[int(index)] = parsed[0]
+            db.execute("UPDATE messages SET embeds = ? WHERE seq = ?",
+                       (json.dumps(refs, ensure_ascii=False), r["seq"]))
+            return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (r["seq"],)).fetchone())
+
     def by_mids(self, tid: str, mids) -> dict:
         """The messages of thread ``tid`` whose ids are among ``mids``, keyed by
         id (claunch-jh22y): the same answer as :meth:`by_mid` for every id, in
