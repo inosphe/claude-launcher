@@ -373,7 +373,11 @@ def test_a_subset_absent_at_base_runs_nothing_there(two_commits, monkeypatch):
                         SimpleNamespace(returncode=0, stdout=""))
     monkeypatch.setattr(bj.changed_tests.pytest_basetemp, "ensure", lambda *a: None)
     monkeypatch.setenv("CLAUNCH_SCRATCH", str(repo.parent / "scratch"))
-    monkeypatch.setattr(bj, "_git", lambda *a: str(repo / ".git"))   # no worktree made
+    # no worktree made (worktree.create runs git through the patched subprocess)
+    empty = repo.parent / "base-checkout"  # the base: no harness of the subset
+    empty.mkdir()
+    monkeypatch.setattr(bj.changed_tests, "_add_temp_worktree", lambda *a: (empty, ""))
+    monkeypatch.setattr(bj.changed_tests, "_drop_base_worktree", lambda *a: [])
     out = bj.run_side(repo, base, "base", repeats=3, timeout_ms=1, node_path="/nm", workers=1,
                base_env={}, only=("new_browser.cjs",))
     assert ran == [] and out["runs"] == []

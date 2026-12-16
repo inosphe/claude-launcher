@@ -2867,32 +2867,10 @@ def _volume(path: str):
 
 def _temp_path(cwd: str, kind: str) -> Tuple[str, dict]:
     """Where a temporary checkout (``kind`` ``c`` candidate, ``b`` base,
-    ``l`` landing) of the repository of ``cwd`` goes, not yet created, and
-    what to report of it (claunch-t9ska.3): ``<worktrees_dir>/t/<kind>-<6
-    hex>``, the repository's own volume (a block-cloning hook works only
-    there, claunch-f0rjn) and a short name (a deep path breaks MAX_PATH in a
-    CMake try-compile, claunch-5psuz); ``CLAUNCH_WORKTREE_DIR`` moves it as
-    it moves every checkout (I15). Temporary checkouts of ended processes
-    are reaped first (:func:`worktree_remove.reap_temp`, ``cleaned``).
-    ``path_len`` is for reference only: what the test makes below it is not
-    known here."""
-    from pathlib import Path
-
+    ``l`` landing) of the repository of ``cwd`` goes: :func:`worktree.temp_path`."""
     from . import worktree as worktree_mod
-    from . import worktree_remove
 
-    root = Path(worktree_mod.repo_root(cwd) or cwd)
-    cleaned = worktree_remove.reap_temp(root)
-    base, _ = worktree_mod.worktree_root(root)
-    where = base / worktree_mod.PURPOSE_DIRS[worktree_mod.PURPOSE_TEMP]
-    worktree_mod.hide_worktrees(root)
-    while True:
-        path = str(where / f"{kind}-{os.urandom(3).hex()}")
-        if not os.path.lexists(path):
-            break
-    info = {"root": str(where), "path": path, "path_len": len(path),
-            **({"cleaned": cleaned} if cleaned else {})}
-    return path, info
+    return worktree_mod.temp_path(cwd, kind)
 
 
 def _temp_checkout(cwd: str, path: str, at: str, *, plain: bool = False) -> None:

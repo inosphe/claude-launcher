@@ -75,12 +75,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Callable, Optional
+
+# worktree.create / worktree_remove from this checkout's own src, the way
+# changed_tests.py reads it: tools and src are always one commit.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 TRAILER = "Claunch-Session"
 LIST_CAP = 50
@@ -363,11 +365,21 @@ def _replay(repo: str, remote: str, base: str, report: dict) -> int:
     chain = _git(repo, "rev-list", "--first-parent", "--reverse",
                  f"{upstream}..{base}").stdout.split()
     tips: list = []
-    root = Path(tempfile.mkdtemp(prefix="sync-replay-",
-                                 dir=os.environ.get("CLAUNCH_SCRATCH") or None))
-    tree = str(root / "tree")
+    from claude_launcher import worktree as worktree_mod
+    from claude_launcher import worktree_remove
+
+    top = Path(worktree_mod.repo_root(repo) or repo)
+    tree = ""
     try:
-        _git(repo, "worktree", "add", "-q", "--detach", tree, onto)
+        # through worktree.create (claunch-t9ska.14) at <worktrees_dir>/t:
+        # git worktree add only, a temp record naming this process for the
+        # temp reaper
+        try:
+            tree, _ = worktree_mod.temp_path(top, "sr")
+            worktree_mod.create(top, Path(tree).name, path=Path(tree), start=onto,
+                                detach=True, plain=True, purpose=worktree_mod.PURPOSE_TEMP)
+        except worktree_mod.WorktreeError as exc:
+            raise GitError(f"cannot check out {upstream}: {exc}") from None
         for sha in chain:
             parents = _git(repo, "rev-list", "--parents", "-n", "1", sha).stdout.split()[1:]
             env = _ident(repo, sha)
@@ -408,8 +420,9 @@ def _replay(repo: str, remote: str, base: str, report: dict) -> int:
         else:
             _git(repo, "update-ref", f"refs/heads/{base}", new, old)
     finally:
-        _git(repo, "worktree", "remove", "--force", tree, check=False)
-        shutil.rmtree(root, ignore_errors=True)
+        # the one removal (claunch-t9ska.4): a link inside goes as itself
+        if tree:
+            worktree_remove.remove(repo, tree, explicit=True, force=True)
     report["rebased"] = {"from": old, "onto": onto, "to": new,
                          "replayed": len(chain), "tips": tips[:LIST_CAP]}
     return EXIT_OK

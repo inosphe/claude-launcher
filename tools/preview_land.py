@@ -144,12 +144,16 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import List, Optional
+
+# worktree.create / worktree_remove from this checkout's own src, the way
+# changed_tests.py and browser_job.py read it: tools and src are always one
+# commit, so an old checkout's tools run with that checkout's src.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 PREVIEW_NS = "refs/claunch/preview"
 TRAIN_NS = "refs/claunch/train"
@@ -356,9 +360,9 @@ def _prepare(repo: str, scratch: str, base_tip: str, base_name: str,
     tree = _train_worktree(scratch)
     Path(scratch).mkdir(parents=True, exist_ok=True)
     if not tree.is_dir():
-        added = _git(repo, "worktree", "add", "--detach", str(tree), base_tip)
-        if added.returncode != 0:
-            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+        added = _add_worktree(repo, str(tree), base_tip)
+        if added:
+            print(f"cannot run: git worktree add: {added}", file=sys.stderr)
             return CANNOT_RUN
     moved = _git(str(tree), "checkout", "--detach", "--force", base_tip)
     if moved.returncode != 0:
@@ -482,10 +486,49 @@ def _snapshot(repo: str) -> Optional[str]:
     return made.stdout.strip() if made.returncode == 0 else None
 
 
+def _add_worktree(repo: str, wt: str, base_tip: str) -> str:
+    """A detached checkout of ``base_tip`` at ``wt`` through ``worktree.create``
+    (claunch-t9ska.14): ``git worktree add`` only (``plain``), no create hook.
+
+    Not a ``temp`` checkout: a deferred measurement (exit 75) goes on in the
+    gate's runner after this process has ended, so a record naming this
+    process would let the temp reaper take a tree still being measured. It
+    is made with no creation record (``record=False``): its removal is judged
+    by its git registration alone until it moves under ``worktrees_dir``
+    (claunch-t9ska.15). Who removes it is unchanged: this command's
+    ``finally``, the runner's ``--then-json``, and :func:`_sweep_stale` by its
+    lease -- whichever session that runs in. Answers ``""`` or why it could
+    not be made."""
+    from claude_launcher import worktree as worktree_mod
+
+    try:
+        os.rmdir(wt)  # mkdtemp made it empty; create makes it again
+    except OSError:
+        pass
+    root = worktree_mod.repo_root(repo) or Path(repo)
+    try:
+        worktree_mod.create(Path(root), Path(wt).name, path=Path(wt), start=base_tip,
+                            detach=True, plain=True, purpose=worktree_mod.PURPOSE_SESSION,
+                            owner="", record=False)
+    except worktree_mod.WorktreeError as exc:
+        return str(exc)
+    return ""
+
+
 def _remove_worktree(repo: str, wt: str) -> None:
-    _git(repo, "worktree", "remove", "--force", wt)
-    shutil.rmtree(wt, ignore_errors=True)
-    _git(repo, "worktree", "prune")
+    """Remove a scratch worktree through the one removal (claunch-t9ska.4):
+    a link inside goes as itself, never followed. A directory git no longer
+    lists goes through ``delete_directory`` under the same rules. No
+    ``git worktree prune``: the removal unregisters this tree's own entry,
+    and a global prune would take every out-of-sight worktree (claunch-u87as)."""
+    from claude_launcher import worktree_remove
+
+    answer = worktree_remove.remove(repo, wt, explicit=True, force=True)
+    if answer.get("state") != worktree_remove.REMOVED and os.path.lexists(wt):
+        rest = worktree_remove.delete_directory(wt)
+        if not rest["removed"]:
+            print(f"WARNING: scratch worktree {wt} not fully removed "
+                  f"({answer.get('reason') or rest.get('reason')})", file=sys.stderr)
 
 
 def _lease(wt: str) -> Path:
@@ -647,9 +690,9 @@ def _preview_one(repo: str, scratch: str, name: str, tip: str, base_tip: str, ba
     wt = tempfile.mkdtemp(prefix="preview-", dir=scratch)
     deferred = False
     try:
-        added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
-        if added.returncode != 0:
-            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+        added = _add_worktree(repo, wt, base_tip)
+        if added:
+            print(f"cannot run: git worktree add: {added}", file=sys.stderr)
             return CANNOT_RUN
         merged = _git(wt, "-c", "user.name=preview-land", "-c", "user.email=preview@claunch.invalid",
                       "merge", "--no-ff", "-m", f"preview of {name}", tip)
@@ -699,9 +742,9 @@ def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_nam
     code = OK
     merged: List[tuple] = []
     try:
-        added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
-        if added.returncode != 0:
-            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+        added = _add_worktree(repo, wt, base_tip)
+        if added:
+            print(f"cannot run: git worktree add: {added}", file=sys.stderr)
             return CANNOT_RUN
         for name, tip, ref in cands:
             done = _git(wt, "-c", "user.name=preview-land", "-c", "user.email=preview@claunch.invalid",
@@ -734,9 +777,7 @@ def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_nam
         print(f"bundle measure failed: exit {measured} on {len(merged)} candidate(s) together; "
               f"measuring them one by one")
     finally:
-        _git(repo, "worktree", "remove", "--force", wt)
-        shutil.rmtree(wt, ignore_errors=True)
-        _git(repo, "worktree", "prune")
+        _remove_worktree(repo, wt)
     for name, tip, ref in merged:
         # One by one inside a bundle that already ran: a deferred candidate would
         # leave the rest of the bundle unmeasured behind an exit 75.
@@ -764,9 +805,9 @@ def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name
     wt = str(_train_worktree(scratch)) if prepared else tempfile.mkdtemp(prefix="train-", dir=scratch)
     try:
         if not prepared:
-            added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
-            if added.returncode != 0:
-                print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+            added = _add_worktree(repo, wt, base_tip)
+            if added:
+                print(f"cannot run: git worktree add: {added}", file=sys.stderr)
                 return CANNOT_RUN
         else:
             print(f"train: reusing the prepared worktree ({TRAIN_WT})")
@@ -824,9 +865,7 @@ def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name
             below = head
         return OK
     finally:
-        _git(repo, "worktree", "remove", "--force", wt)
-        shutil.rmtree(wt, ignore_errors=True)
-        _git(repo, "worktree", "prune")
+        _remove_worktree(repo, wt)
         if prepared:
             (Path(scratch) / PREPARE_MARK).unlink(missing_ok=True)
 

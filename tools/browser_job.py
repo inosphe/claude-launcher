@@ -679,12 +679,13 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
     scratch = os.environ.get("CLAUNCH_SCRATCH") or None
     if scratch:
         Path(scratch).mkdir(parents=True, exist_ok=True)
-    where = Path(tempfile.mkdtemp(prefix=f"{session}-browser-{label}-", dir=scratch))
-    _git(repo, "worktree", "add", "--detach", "--force", str(where), commit)
-    try:
-        admin: Optional[Path] = Path(_git(where, "rev-parse", "--absolute-git-dir"))
-    except LookupError:
-        admin = None
+    # the checkout under <worktrees_dir>/t (claunch-t9ska.14); the junit
+    # reports stay in this session's scratch, beside no checkout
+    made, failed = changed_tests._add_temp_worktree(repo, commit, "br")
+    if made is None:
+        raise LookupError(f"no worktree at {commit[:12]}: {failed}")
+    where = made
+    reports = Path(tempfile.mkdtemp(prefix=f"{session}-browser-{label}-", dir=scratch))
     runs: List[Dict[str, str]] = []
     failures: List[Dict[str, str]] = []
     details: List[Dict[str, str]] = []
@@ -701,7 +702,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
         # handed to ``run_command`` would mean "every harness".
         for i in range(repeats if (selected or not only) else 0):
             basetemp = f"{changed_tests.session_basetemp(session)}{label[0]}{i}"
-            junit = where.parent / f"{where.name}-run{i}.xml"
+            junit = reports / f"run{i}.xml"
             cmd = run_command(repo, basetemp, junit, workers, selected,
                               verbose=budget_s is not None)
             print(f"$ ({label} {commit[:12]}, run {i + 1}/{repeats}) {' '.join(cmd)}",
@@ -750,10 +751,11 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
             if timed_out:
                 break
     finally:
+        changed_tests._drop_base_worktree(repo, where)
         try:
-            _git(repo, "worktree", "remove", "--force", str(where))
-        except LookupError:
-            changed_tests._drop_base_worktree(repo, where, admin)
+            reports.rmdir()  # empty: each report is unlinked after it is read
+        except OSError:
+            pass
     return {"commit": commit, "runs": runs, "failures": failures,
             "failure_details": details, "exit_codes": codes,
             "connect_failures": fallbacks, "timeout_skips": timeout_skips,

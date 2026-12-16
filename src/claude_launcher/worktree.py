@@ -1661,10 +1661,42 @@ def _make_cloned(root: Path, dest: Path, name: str, cfg: WorktreeConfig,
     )
 
 
+def temp_path(root, kind: str) -> Tuple[str, dict]:
+    """Where a temporary checkout of the repository at ``root`` goes, not yet
+    created, and what to report of it (claunch-t9ska.3, made shared by
+    claunch-t9ska.14): ``<worktrees_dir>/t/<kind>-<6 hex>``, the
+    repository's own volume (a block-cloning hook works only there,
+    claunch-f0rjn) and a short name (a deep path breaks MAX_PATH in a CMake
+    try-compile, claunch-5psuz); ``CLAUNCH_WORKTREE_DIR`` moves it as it
+    moves every checkout (I15). Temporary checkouts of ended processes are
+    reaped first (:func:`worktree_remove.reap_temp`, ``cleaned``).
+    ``path_len`` is for reference only: what is made below it is not known
+    here.
+
+    ``kind`` says who made it: ``c`` candidate, ``b`` base, ``l`` landing
+    (milestone), ``cb`` changed_tests' base comparison, ``br`` browser_job,
+    ``sr`` sync_local_master's replay."""
+    from . import worktree_remove
+
+    root = Path(repo_root(str(root)) or root)
+    cleaned = worktree_remove.reap_temp(root)
+    base, _ = worktree_root(root)
+    where = base / PURPOSE_DIRS[PURPOSE_TEMP]
+    hide_worktrees(root)
+    while True:
+        path = str(where / f"{kind}-{os.urandom(3).hex()}")
+        if not os.path.lexists(path):
+            break
+    info = {"root": str(where), "path": path, "path_len": len(path),
+            **({"cleaned": cleaned} if cleaned else {})}
+    return path, info
+
+
 def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = None,
            detach: bool = False, purpose: str = PURPOSE_SESSION,
            owner: Optional[str] = None, branch: Optional[str] = None,
-           scope: Optional[str] = None, plain: bool = False) -> Worktree:
+           scope: Optional[str] = None, plain: bool = False,
+           record: bool = True) -> Worktree:
     """Create -- or reuse -- the worktree ``name`` of the repository at ``root``.
 
     Reuse is deliberate: ``--worktree=review`` a second time should return to
@@ -1705,9 +1737,18 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
     run that never had the hook's files), where a block clone and its post
     steps would cost minutes and give nothing. The record and the snapshot
     are written as for any other.
+
+    ``record=False`` writes no creation record (the snapshot is still
+    written): for a checkout outside ``worktrees_dir`` whose removal is judged
+    by its git registration alone until it moves (claunch-t9ska.15:
+    preview_land's scratch trees, test_exec's lease checkout). A ``temp``
+    checkout always has one -- its reaper reads it.
     """
     if purpose not in PURPOSES:
         raise WorktreeError(f"purpose must be one of {', '.join(PURPOSES)}, not {purpose!r}")
+    if not record and purpose == PURPOSE_TEMP:
+        raise WorktreeError("a temp checkout keeps its creation record (the temp reaper reads it)")
+    keep_record = record
     if not name and purpose == PURPOSE_TEMP:
         name = secrets.token_hex(3)
     name = validate_name(name)
@@ -1830,7 +1871,7 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
     finally:
         if not record["warnings"]:
             del record["warnings"]  # the record without warnings reads as before
-        if _admin_dir(dest) is not None:
+        if keep_record and _admin_dir(dest) is not None:
             _write_record(dest, record)
     if not plain:  # no agent is launched in a checkout only git reads
         inherit_mcp_approval(root, dest)
