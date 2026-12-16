@@ -997,3 +997,4 @@ def test_a_worker_waiting_at_build_with_the_label_is_not_told_and_without_it_is(
     finally:
         ss.forget_labels()
         ss.clear_run_wait("w1")
+
