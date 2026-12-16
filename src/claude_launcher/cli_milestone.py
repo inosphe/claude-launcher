@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import sys
+from typing import Optional
 
 from . import milestone
 
@@ -498,6 +499,10 @@ def _cmd_gds6(args) -> int:
     except milestone.MilestoneError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return milestone_gds6.EXIT["usage"]
+    if args.op == "design" and args.frame:
+        held = _design_prereq_gate(board, args.spec, args.frame)
+        if held is not None:
+            return held
     opts = {"frame": args.frame, "branch": args.branch, "root": args.root,
             "remote": args.remote, "sha": args.sha,
             "stage": args.stage, "run": args.run, "timeout": args.timeout,
@@ -512,6 +517,36 @@ def _cmd_gds6(args) -> int:
             "session": args.session or os.environ.get("CLAUNCH_SESSION", "")}
     return milestone_gds6.run(args.op, planner, opts, print,
                               lambda line: print(line, file=sys.stderr))
+
+
+def _design_prereq_gate(board, spec: str, frame: str) -> Optional[int]:
+    """Before ``gds6 design``: the board's prerequisites of the scope against
+    gds6's (claunch-1spa0, :func:`milestone.prereq_mismatch`). A mismatch
+    prints what differs and what a person does, records it on the scope
+    (once per distinct text) and answers
+    :data:`milestone.EXIT_PREREQ_MISMATCH` with nothing sent to gds6. A
+    comparison that could not be made is a warning line and the design goes
+    on (None)."""
+    got = milestone.prereq_mismatch(board, spec, frame)
+    for note in got.get("notes") or []:
+        print(f"선행 대조: {note}", file=sys.stderr)
+    if got["state"] != "mismatch":
+        if got["state"] != "ok":
+            print(f"warning: 설계 전 선행 대조를 하지 못했다({got['state']}) — 설계는 "
+                  f"진행한다: {got.get('error') or '-'}", file=sys.stderr)
+        return None
+    text = milestone.mismatch_text(spec, got)
+    print(text)
+    sid = got["scope"]
+    try:
+        last = [c for c in milestone._comments(board, sid)
+                if c.startswith(milestone.PREREQ_MISMATCH)]
+        if not last or last[-1] != text:
+            board.comment(sid, text)
+    except milestone.MilestoneError as exc:
+        print(f"warning: {sid} 에 {milestone.PREREQ_MISMATCH} 코멘트를 남기지 못했다: {exc}",
+              file=sys.stderr)
+    return milestone.EXIT_PREREQ_MISMATCH
 
 
 #: Exit codes of ``gds6 pred-override`` (claunch-smu29). 4 is a predecessor
