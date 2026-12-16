@@ -1349,7 +1349,8 @@ def settings_snapshot_for(sdef: SessionDef) -> Dict[str, object]:
     elif prof is not None and entry is not None:
         try:
             env, sources = runner.harness_settings_env(
-                prof, entry, borrow=borrow_prof, effort=sdef.effort
+                prof, entry, borrow=borrow_prof, effort=sdef.effort,
+                tools=sdef.tools,
             )
         except runner.RunnerError as exc:
             raise HarnessError(str(exc)) from exc
@@ -1668,6 +1669,7 @@ def build_command(
                         prof, entry, env,
                         sdef.settings_snapshot.get("env") or {},
                         borrow=borrow_prof, effort=sdef.effort,
+                        tools=sdef.tools,
                     )
             except runner.RunnerError as exc:
                 raise HarnessError(str(exc)) from exc

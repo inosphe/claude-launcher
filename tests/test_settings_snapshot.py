@@ -64,7 +64,11 @@ def _sdef(tmp_path, name="s1", profile="work", **kwargs) -> SessionDef:
 # 1. one classification; snapshots and serialization exclude auth/runtime
 # --------------------------------------------------------------------------- #
 def test_env_axis_is_one_disjoint_classification():
-    for key in (TS, SE, "CLAUDE_CODE_EFFORT_LEVEL", "ANTHROPIC_MODEL", "FOO"):
+    for key in (
+        TS, SE, "CLAUDE_CODE_EFFORT_LEVEL", "ANTHROPIC_MODEL", "FOO",
+        "CLAUNCH_PI_MODELS", "CLAUNCH_PI_CONTEXT_WINDOW",
+        "CLAUNCH_PI_REASONING_EFFORT", "CLAUNCH_PI_API", "CLAUNCH_PI_TOOLS",
+    ):
         assert runner.env_axis(key) == runner.SETTINGS
     for key in (
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -90,6 +94,7 @@ def test_env_axis_is_one_disjoint_classification():
         "CLAUNCH_TEST_DIR",
         "CLAUNCH_PROJECT",
         "CLAUNCH_PI_BASE_URL",
+        "CLAUNCH_PI_STREAM_USAGE",
         "CODEX_HOME",
         "TERM",
     ):
@@ -646,6 +651,79 @@ def test_non_claude_snapshot_keeps_settings_after_template_and_profile_edits(
     _argv, env_override, _cwd = harness_mod.build_command(overridden, restoring=True)
     assert env_override["FOO"] == "override"
     assert env_override[TS] == "true"
+
+
+def test_pi_snapshot_captures_projection_and_keeps_runtime_live(
+    home, tmp_path
+):
+    """Pi projection settings freeze; base URL and shim/stream flags stay live."""
+    from claude_launcher import credentials, lineage, pi_provider, store
+
+    work = profile_mod.create("work")
+    lineage.set_harness(work, "pi")
+    credentials.save_token(work, "pi-secret")
+    store.update(
+        lambda doc: doc.setdefault("providers", {}).update(
+            {
+                "ds": {
+                    "endpoints": {"openai": "https://api.example.com"},
+                    "models": {"default": "model-one"},
+                    "context_window": 1_000_000,
+                    "reasoning_effort": "high",
+                    "openai_reasoning_format": "deepseek",
+                }
+            }
+        )
+    )
+    store.set_profile_field("work", "provider", "ds")
+    store.set_profile_field(
+        "work", "harness_options", {"pi": {"tools": {"full_read": False}}}
+    )
+    template.set_env({TS: "false", SE: "eco"})
+    sdef = SessionDef(name="pi", harness="pi", profile="work", cwd=str(tmp_path))
+
+    snapshot = harness_mod.settings_snapshot_for(sdef)
+    env = snapshot["env"]
+    assert json.loads(env[pi_provider.ENV_MODELS]) == ["model-one"]
+    assert env[pi_provider.ENV_API] == "openai-completions"
+    assert env[pi_provider.ENV_CONTEXT_WINDOW] == "1000000"
+    assert env[pi_provider.ENV_REASONING_EFFORT] == "high"
+    assert env[pi_provider.ENV_REASONING_FORMAT] == "deepseek"
+    assert env[pi_provider.ENV_TOOLS] == "flow_status,flow_select,flow_report"
+    assert snapshot["sources"][pi_provider.ENV_MODELS] == "profile"
+    assert pi_provider.ENV_BASE_URL not in env
+    assert pi_provider.ENV_STREAM_USAGE not in env
+    assert "pi-secret" not in json.dumps(snapshot)
+
+    sdef = replace(sdef, settings_snapshot=snapshot)
+    _argv, first_env, _cwd = harness_mod.build_command(sdef, restoring=True)
+    assert json.loads(first_env[pi_provider.ENV_MODELS]) == ["model-one"]
+    assert first_env[pi_provider.ENV_TOOLS] == "flow_status,flow_select,flow_report"
+    assert first_env[pi_provider.ENV_BASE_URL] == "https://api.example.com"
+
+    def edit_provider(doc):
+        doc["providers"]["ds"] = {
+            "endpoints": {"openai": "https://api-two.example.com"},
+            "models": {"default": "model-two", "small": "model-three"},
+            "context_window": 500_000,
+            "reasoning_effort": "low",
+            "openai_reasoning_format": "deepseek",
+        }
+
+    store.update(edit_provider)
+    store.set_profile_field(
+        "work", "harness_options", {"pi": {"tools": {"full_read": True}}}
+    )
+
+    _argv, resumed, _cwd = harness_mod.build_command(sdef, restoring=True)
+    assert json.loads(resumed[pi_provider.ENV_MODELS]) == ["model-one"]
+    assert resumed[pi_provider.ENV_API] == "openai-completions"
+    assert resumed[pi_provider.ENV_CONTEXT_WINDOW] == "1000000"
+    assert resumed[pi_provider.ENV_REASONING_EFFORT] == "high"
+    assert resumed[pi_provider.ENV_REASONING_FORMAT] == "deepseek"
+    assert resumed[pi_provider.ENV_TOOLS] == "flow_status,flow_select,flow_report"
+    # Runtime routing keys are resolved live, not frozen in the snapshot.
+    assert resumed[pi_provider.ENV_BASE_URL] == "https://api-two.example.com"
 
 
 def test_build_command_failure_after_capture_leaves_no_store_row(

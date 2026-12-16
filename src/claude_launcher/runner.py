@@ -105,6 +105,7 @@ RUNTIME_ENV_KEYS = frozenset(
         "CLAUNCH_TEST_DIR",
         "CLAUNCH_PROJECT",
         "CLAUNCH_PI_BASE_URL",
+        "CLAUNCH_PI_STREAM_USAGE",
         "TERM",
     }
 )
@@ -1004,15 +1005,17 @@ def harness_settings_env(
     *,
     borrow: Optional[Profile] = None,
     effort: Optional[str] = None,
+    tools: Optional[Sequence[str]] = None,
     doc: Optional[dict] = None,
 ) -> tuple:
     """``(env, sources)`` of the settings layer for a non-Claude harness.
 
     Mirrors the layer order of :func:`harness_child_env` and
     :func:`finalize_harness_env` (declared harness env, template, profile
-    chain, provider translation env), then keeps the settings-classified
-    keys. The token and harness home are auth/runtime and are left to the
-    live launch path.
+    chain, provider translation env, Pi provider/tools projection), then
+    keeps the settings-classified keys. The token and harness home are
+    auth/runtime and are left to the live launch path; Pi's projected base
+    URL and stream-usage flag are runtime and stay live as well.
     """
     if harness.builtin:
         return claude_settings_env(profile, borrow=borrow, doc=doc)
@@ -1062,6 +1065,26 @@ def harness_settings_env(
             continue
         settings[name] = str(value)
         sources[name] = "profile"
+    if harness.provider_adapter == pi_provider.ADAPTER:
+        try:
+            projected = pi_provider.settings_env(
+                profile, harness, borrow=borrow, effort=effort, tools=tools
+            )
+        except pi_provider.PiProviderError as exc:
+            raise RunnerError(str(exc)) from exc
+        # apply_env replaces the whole projection: a settings projection key
+        # from a lower raw layer does not survive unless the live projection
+        # sets it too.
+        for name in pi_provider.PROJECTION_ENV:
+            if env_axis(name, extra_auth=extra_auth) == SETTINGS:
+                settings.pop(name, None)
+                sources.pop(name, None)
+        for key, value in projected.items():
+            name = str(key)
+            if env_axis(name, extra_auth=extra_auth) != SETTINGS:
+                continue
+            settings[name] = str(value)
+            sources[name] = "profile"
     return settings, sources
 
 
@@ -1073,6 +1096,7 @@ def harness_env_with_snapshot(
     *,
     borrow: Optional[Profile] = None,
     effort: Optional[str] = None,
+    tools: Optional[Sequence[str]] = None,
 ) -> dict:
     """Overlay a session's settings snapshot on a non-Claude live env.
 
@@ -1088,7 +1112,7 @@ def harness_env_with_snapshot(
         )
     else:
         live_settings, _sources = harness_settings_env(
-            profile, harness, borrow=borrow, effort=effort
+            profile, harness, borrow=borrow, effort=effort, tools=tools
         )
     for key in live_settings:
         env.pop(key, None)
@@ -1251,9 +1275,36 @@ def finalize_harness_env(
         env[token_env] = managed_token
     _finalize_declared_auth(harness, env)
     try:
-        pi_provider.apply_env(profile, harness, env, borrow=borrow, effort=effort)
-        routing.apply_session(env, env.get("CLAUNCH_SESSION"))
-        pi_provider.apply_tools_env(profile, harness, env, tools=tools)
+        if (
+            frozen_settings is not None
+            and harness.provider_adapter == pi_provider.ADAPTER
+        ):
+            # Freeze the snapshot's projection settings while still resolving
+            # Pi's live runtime keys (base URL, shim/stream usage). Applying
+            # the projection on a copy keeps live settings out of ``env``,
+            # including keys the snapshot omits because it predates them.
+            projected = dict(env)
+            pi_provider.apply_env(
+                profile, harness, projected, borrow=borrow, effort=effort
+            )
+            routing.apply_session(projected, projected.get("CLAUNCH_SESSION"))
+            pi_provider.apply_tools_env(
+                profile, harness, projected, tools=tools
+            )
+            extra_auth = harness_auth_keys(harness)
+            for key in pi_provider.PROJECTION_ENV:
+                env.pop(key, None)
+            for key, value in projected.items():
+                if key in pi_provider.PROJECTION_ENV and (
+                    env_axis(str(key), extra_auth=extra_auth) != SETTINGS
+                ):
+                    env[str(key)] = str(value)
+        else:
+            pi_provider.apply_env(
+                profile, harness, env, borrow=borrow, effort=effort
+            )
+            routing.apply_session(env, env.get("CLAUNCH_SESSION"))
+            pi_provider.apply_tools_env(profile, harness, env, tools=tools)
     except pi_provider.PiProviderError as exc:
         raise RunnerError(str(exc)) from exc
     if frozen_settings is not None:
