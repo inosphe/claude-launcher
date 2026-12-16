@@ -678,6 +678,17 @@ TOOLS = [
                         "Leave it out to take the default"
                     ),
                 },
+                "notify_parent": {
+                    "type": ["boolean", "string"],
+                    "description": (
+                        "whether this child's parent is told of the child's "
+                        "stalled, error, gone, restarted and other declared "
+                        "signals: true/'on' (the default) or false/'off'. "
+                        "Off keeps the child's to_parent declaration but "
+                        "sends none of its notices. The daemon refuses any "
+                        "other value"
+                    ),
+                },
                 "fork": {
                     "type": "boolean",
                     "description": (
@@ -2137,7 +2148,7 @@ _SPAWN_KEYS = (
     # delegating to a cheaper model preset names one (claunch-yl0to)
     "model", "effort",
     "fork", "tools", "project", "prompt_packs", "workflow_version", "workflow_params",
-    "cflow_inputs", "root", "reason", "meshes",
+    "cflow_inputs", "root", "reason", "meshes", "notify_parent",
     # keep-warm and key switching (claunch-uz50d.3): spawn.py reads both;
     # False must reach it too, which the None/"" filter below lets through
     "window_keepwarm", "auto_key_switch",
@@ -2153,6 +2164,19 @@ _SPAWN_KEYS = (
 #: ``tests/test_mesh.py``'s forwarded-field test exists to catch. The tuple is
 #: how that test tells a deliberate switch from an undeclared drop.
 _SPAWN_SWITCHES = ("validate", "ignore_warnings")
+
+
+#: Forwarded spawn keys that are deliberately NOT offered in the tool schema
+#: (the group described above ``_SPAWN_KEYS``: honoured when a caller supplies
+#: them, never advertised). Named here so the test that checks the
+#: forwarding -> schema direction (every other ``_SPAWN_KEYS`` entry must be
+#: an offered property) pins the exact exception set instead of skipping the
+#: direction (s1433-bl review on e449b89e5: notify_parent was forwarded and
+#: not offered).
+_SPAWN_HONOURED_NOT_OFFERED = (
+    "cwd", "profile", "borrow", "null_token", "args", "env", "tools", "handle",
+    "harness", "workflow_version", "workflow_params",
+)
 
 
 #: Offered fields that reach the API under another name. The case they share:

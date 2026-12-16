@@ -692,6 +692,7 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
             ("connect", args.connect),
             ("workflow", args.workflow),
             ("context", args.context),
+            ("notify_parent", getattr(args, "notify_parent", None)),
             ("task", args.task),
             ("issue", getattr(args, "issue", None)),
             ("issue_text", getattr(args, "issue_text", None)),
@@ -3970,6 +3971,11 @@ def register(sub) -> None:
     )
     p_spawn.add_argument(
         "--parent", help="parent session (default: $CLAUNCH_SESSION)"
+    )
+    p_spawn.add_argument(
+        "--notify-parent", choices=("on", "off"), default=None,
+        help="off: no default parent-child signals (stalled/error/gone) "
+        "for this child (claunch-0d6c2)",
     )
     p_spawn.add_argument(
         "--fork", action="store_true",

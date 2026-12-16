@@ -163,13 +163,11 @@ DEFAULT_RENUDGE_INTERVAL = 600.0
 #: (claunch-3sen5) stays as it is. A module constant so a test can patch it.
 MCP_LIVENESS_AFTER = 900.0
 
-#: How long a run's driver may sit idle at the same wait before its PARENT
-#: session is told once (``child-stalled``, claunch-tb1ux), in seconds. The
-#: re-nudge tells the driver itself; a milestone scheduler waiting on a worker
-#: had no signal at all when the worker stalled, so it waited forever. Counted
-#: from when the driver went idle at that wait (a busy turn starts it over),
-#: once per wait. Configurable as ``cflow2_child_stall_after`` (read live);
-#: ``cflow2_child_stall: false`` or 0 turns it off.
+#: Kept for the clock's own bookkeeping only (claunch-0d6c2): the parent
+#: notice moved to :mod:`session_state`, whose one threshold is
+#: ``session_stall_after`` (900 s, or the child's ``to_parent.stalled.after``).
+#: The old ``cflow2_child_stall`` / ``cflow2_child_stall_after`` keys are no
+#: longer read (the daemon warns at boot).
 DEFAULT_CHILD_STALL_AFTER = 1200.0
 
 #: How long a landing request may stand unanswered before the person at the
@@ -555,9 +553,10 @@ class Cflow2Clock:
         #: re-nudge, for the backoff (claunch-2ybw3.7): the next wait of the
         #: same nodes in the same state waits one step longer.
         self._renudge_step: Dict[Tuple[str, str], Tuple[Tuple[str, ...], str, int]] = {}
-        #: Seconds a driver sits idle at one wait before its parent is told
-        #: (None: ``cflow2_child_stall`` / ``cflow2_child_stall_after`` from
-        #: the daemon config, claunch-tb1ux).
+        #: Seconds a driver sits idle at one wait before the run wait is
+        #: recorded as past the threshold (None: ``session_stall_after`` from
+        #: the daemon config, claunch-0d6c2; the parent notice is sent by
+        #: :mod:`session_state`).
         self.child_stall_after = child_stall_after
         #: ``(cwd, issue) -> the issue's board labels``, read once right
         #: before a child-stalled notice goes out (None: ``claunch beads
@@ -1938,6 +1937,10 @@ class Cflow2Clock:
                 return True
             if idle is None or float(idle) >= MCP_LIVENESS_AFTER:
                 return True
+        from . import session_state
+
+        if session_state.has_run_wait_reset(cstore.session_of(driver)):
+            return True
         stall = self._child_stalls.get(key)
         if stall is not None and not stall.get("told"):
             # a child-stalled notice owed by now, or an idle start not yet
@@ -2023,6 +2026,8 @@ class Cflow2Clock:
             self._mcp_since.pop((cwd, scope), None)
             self._mcp_told.pop((cwd, scope), None)
             self._child_stalls.pop((cwd, scope), None)
+            from . import session_state as _ss
+            _ss.clear_run_wait(cstore.session_of(scope), scope)
             # and off the file at once: the 7-day TTL is only for what this
             # never reaches (claunch-trh9f.5)
             self._save_renudge()
@@ -2801,16 +2806,16 @@ class Cflow2Clock:
     # -- child-stalled: tell the parent (claunch-tb1ux) ----------------------
 
     def _child_stall_seconds(self) -> float:
-        """The idle seconds before a parent is told; 0 when it is off."""
+        """The idle seconds the run-wait publishing keeps measuring for
+        (claunch-0d6c2): the one ``session_stall_after`` threshold (the child's
+        ``to_parent.stalled.after`` overrides it in ``session_state``). The old
+        ``cflow2_child_stall`` keys are not read here any more; 0 when the
+        clock was built with an explicit 0 (tests)."""
         if self.child_stall_after is not None:
             return float(self.child_stall_after)
-        try:
-            conf = store.daemon_config()
-            if not conf.get("cflow2_child_stall", True):
-                return 0.0
-            return float(conf.get("cflow2_child_stall_after", DEFAULT_CHILD_STALL_AFTER))
-        except Exception:  # noqa: BLE001 - a broken config must not stop the tick
-            return DEFAULT_CHILD_STALL_AFTER
+        from . import session_state
+
+        return float(session_state._stall_after())
 
     def _driver_quiet(self, scope: str) -> Optional[float]:
         """``Session.quiet_for`` of the slot's driver, None when unknown."""
@@ -2823,103 +2828,80 @@ class Cflow2Clock:
 
     def _child_stall(self, cwd: str, scope: str, payload: Dict[str, Any],
                      clock_now: float, notices: List[Notice]) -> None:
-        """Tell the driver's parent session once when the driver has sat idle
-        at the same wait for :meth:`_child_stall_seconds` (claunch-tb1ux).
+        """Publish the run wait a driver sits at for the session state
+        summary (``on: run:<wait>``, elapsed) -- claunch-0d6c2.
 
-        The re-nudge (:meth:`_renudge_once`) tells the driver; nobody told the
-        session that waits on it. A milestone scheduler parks on its
-        workers' runs, and a worker that stopped answering (a stuck harness,
-        an unread nudge) left the scheduler waiting with no event to wake
-        it. The time counts from when the driver went idle at this wait --
-        a busy pass starts it over -- so a driver working its task is never
-        reported, and the re-nudge having been spent does not stop it.
+        The clock used to tell the parent itself (``child-stalled``,
+        claunch-tb1ux). Now the parent is told by one default
+        implementation in :mod:`session_state`, which reads the wait and its
+        elapsed time from here and judges it with the one threshold
+        (``session_stall_after``, or the child's ``to_parent.stalled.after``).
+        The wait is :func:`_stall_identity` (a task that calls a procedure
+        waits on the callee's run, measured at the callee's slot); a busy
+        driver, a session holding a window grant or waiting on a declared
+        target starts the count over.
 
-        The wait is :func:`_stall_identity`: a task that calls a procedure
-        waits on the callee's run, not on its driver, so a worker's main run
-        is never the one reported; the callee's slot (``<scope>~c<n>``),
-        where the real task stands, is. A standby task is waiting for events
-        and never counts.
+        Nothing is appended to ``notices`` here any more (the notices list
+        stays in the signature for the tick's call sites)."""
+        from . import session_state
 
-        One notice per wait. Right before it goes out the board labels of
-        the run's issue (:func:`_run_issue`) are read once: an issue under
-        ``decision-wait`` or ``hold`` (milestone.LABEL_DECISION,
-        LABEL_HOLD) is stopped on purpose, so the wait is settled without a
-        notice. A driver with no parent settles it the same way.
-
-        After a daemon restart the stored idle start is taken, or the
-        driver's own ``Session.quiet_for`` when that reaches further back,
-        and the notice says ``restarted: true``."""
         key = (cwd, scope)
-        after = self._child_stall_seconds()
         identity = _stall_identity(payload)
-        if after <= 0 or not identity:
+        driver = str(payload.get("driver") or "") or _name(scope)
+        session_name = cstore.session_of(driver)
+        reset_at = session_state.take_run_wait_reset(session_name)
+        if not identity:
             self._child_stalls.pop(key, None)
+            session_state.clear_run_wait(session_name, scope)
             return
         rec = self._child_stalls.get(key)
         if rec is None or tuple(rec.get("wait") or ()) != identity:
             rec = {"wait": identity, "since": None, "told": False, "restored": False}
             self._child_stalls[key] = rec
-        if rec.get("told"):
-            return
+        if reset_at is not None and (rec.get("since") is None
+                                     or float(rec["since"]) < reset_at):
+            # a window-reclaimed signal was sent: the same wait's clock
+            # starts over (no second notice for the same event)
+            rec["since"] = None
+            rec["told"] = False
+            rec["restored"] = False
         if not self._driver_idle(scope):
             rec["since"] = None
             rec["restored"] = False
-            return
-        if rec.get("since") is None:
+        elif rec.get("since") is None:
             rec["since"] = clock_now
-            return
-        if rec.get("restored"):
+        elif rec.get("restored"):
             # first sight since the record came back from the store
             rec["restored"] = False
             rec["restarted"] = True
             quiet = self._driver_quiet(scope)
             if quiet is not None:
                 rec["since"] = min(float(rec["since"]), clock_now - quiet)
-        idle_for = clock_now - float(rec["since"])
-        if idle_for < after:
-            return
-        driver = str(payload.get("driver") or "") or _name(scope)
-        # A child that runs a job (holds a window grant) or waits on a
-        # declared target is not stalled: its quiet terminal is the wait
-        # (claunch-hco3e acceptance 3). The time starts over.
-        from . import session_state
-
-        if session_state.latest_state(cstore.session_of(driver)) in (
+        if session_state.latest_state(session_name) in (
                 session_state.JOB, session_state.WAITING):
+            # A child that runs a job (holds a window grant) or waits on a
+            # declared target is not stalled: its quiet terminal is the wait.
             rec["since"] = None
-            return
-        try:
-            session = self.manager.get(cstore.session_of(driver))
-        except Exception:  # noqa: BLE001 - no session, nobody to name
-            session = None
-        parent = str(getattr(getattr(session, "sdef", None), "parent", "") or "")
-        rec["told"] = True
-        if not parent:
-            return
+        since = rec.get("since")
+        idle_for = 0.0 if since is None else max(0.0, clock_now - float(since))
+        names = _wait_names(payload)
+        nodes = _wait_nodes(payload)
         issue = _run_issue(cwd, scope, payload)
-        if issue:
-            try:
-                labels = set(self.stall_labels(cwd, issue) or ())
-            except Exception as exc:  # noqa: BLE001 - unread labels: tell anyway
-                log.info("cflow2 child-stalled: labels of %s unread (%s)", issue, exc)
-                labels = set()
-            held = sorted(labels & {LABEL_DECISION_WAIT, LABEL_HOLD})
-            if held:
-                with contextlib.suppress(Exception):
-                    runtime.note("child_stall_skipped", cwd=cwd, scope=scope,
-                                 driver=driver, issue=issue, labels=held)
-                return
-        nudged_at = (self._driver_nudged.get(key)
-                     if self._driver_nudge_done.get(key) is not None else None)
-        with contextlib.suppress(Exception):
-            runtime.note("child_stalled", cwd=cwd, scope=scope, driver=driver,
-                         parent=parent, idle_seconds=int(idle_for),
-                         restarted=bool(rec.get("restarted")))
-        notices.append((cwd, parent, child_stalled_block(
-            driver, scope, payload, idle_for=idle_for, since=float(rec["since"]),
-            nudged_at=nudged_at, restarted=bool(rec.get("restarted")), issue=issue)))
-        log.info("cflow2 clock: %r idle %d s at one wait; parent %r told",
-                 driver, int(idle_for), parent)
+        session_state.set_run_wait(session_name, {
+            "cwd": cwd, "scope": scope, "driver": driver, "wait": list(identity),
+            "wait_names": names, "wait_nodes": nodes, "since": since,
+            "idle_for": idle_for, "restarted": bool(rec.get("restarted")),
+            "issue": issue,
+        })
+        after = self._child_stall_seconds()
+        if after > 0 and since is not None and idle_for >= after and not rec.get("told"):
+            rec["told"] = True
+            with contextlib.suppress(Exception):
+                runtime.note("child_stall_published", cwd=cwd, scope=scope, driver=driver,
+                             parent=str(getattr(getattr(self.manager.get(session_name), "sdef", None),
+                                                "parent", "") or ""),
+                             wait=list(identity), idle_seconds=int(idle_for),
+                             restarted=bool(rec.get("restarted")))
 
     # -- batch windows on an open choose (claunch-1brxe) ---------------------
 
@@ -3755,6 +3737,50 @@ def _run_issue(cwd: str, scope: str, payload: Dict[str, Any]) -> str:
     return str((payload.get("inputs") or {}).get("issue") or "")
 
 
+def _wait_entries(payload: Dict[str, Any]) -> List[Dict[str, str]]:
+    """The waits a driver sits at: active tasks (not standby, not the task
+    that called an open callee), its own choices and delegations; each with
+    its instance id, node id and label."""
+    calling = {str(c.get("instance") or "") for c in payload.get("calls") or []
+               if isinstance(c, dict) and c.get("status") == runtime.CALL_OPEN}
+    calling.discard("")
+    out: List[Dict[str, str]] = []
+    for task in payload.get("tasks") or []:
+        if task.get("standby"):
+            continue
+        iid = str(task.get("instance") or task.get("id") or task.get("label") or "")
+        if iid in calling:
+            continue
+        out.append({"instance": iid, "node": str(task.get("node") or ""),
+                    "label": str(task.get("label") or "")})
+    for choice in payload.get("choices") or []:
+        if _driver_choice(choice):
+            out.append({"instance": str(choice.get("instance") or choice.get("id") or ""),
+                        "node": str(choice.get("node") or ""),
+                        "label": str(choice.get("label") or "")})
+    for entry in payload.get("delegations") or []:
+        if _driver_runs(entry):
+            out.append({"instance": str(entry.get("id") or entry.get("node") or ""),
+                        "node": str(entry.get("node") or ""),
+                        "label": str(entry.get("label") or "")})
+    return out
+
+
+def _wait_names(payload: Dict[str, Any]) -> List[str]:
+    """The wait's labels (else the last segment of its node id)."""
+    out: List[str] = []
+    for e in _wait_entries(payload):
+        name = e["label"] or e["node"].rsplit(".", 1)[-1] or e["instance"]
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _wait_nodes(payload: Dict[str, Any]) -> List[str]:
+    """The wait's node ids."""
+    return list(dict.fromkeys(e["node"] for e in _wait_entries(payload) if e["node"]))
+
+
 def _stall_identity(payload: Dict[str, Any]) -> Tuple[str, ...]:
     """The wait a child-stalled notice is about: :func:`_wait_identity`
     without the tasks that wait on a call they opened (``calls`` whose status
@@ -3779,43 +3805,6 @@ def _stall_identity(payload: Dict[str, Any]) -> Tuple[str, ...]:
         if _driver_runs(entry):
             at.append(str(entry.get("id") or entry.get("node") or ""))
     return tuple(sorted(at))
-
-
-def _when(ts: Optional[float]) -> str:
-    if ts is None:
-        return "none"
-    from datetime import datetime, timezone
-
-    return datetime.fromtimestamp(float(ts), timezone.utc).isoformat(timespec="seconds")
-
-
-def child_stalled_block(driver: str, scope: str, payload: Dict[str, Any], *,
-                        idle_for: float, since: float, nudged_at: Optional[float],
-                        restarted: bool, issue: str = "") -> str:
-    """The notice a parent gets when its child sat idle at one wait
-    (claunch-tb1ux). One line per field, so a scheduler's ``woke`` reads it
-    without parsing prose."""
-    at = [t.get("label") or t.get("instance") for t in payload.get("tasks") or []
-          if not t.get("standby")]
-    at += [c.get("label") or c.get("instance") for c in payload.get("choices") or []
-           if _driver_choice(c)]
-    at += [d.get("label") or d.get("node") or d.get("id")
-           for d in payload.get("delegations") or [] if _driver_runs(d)]
-    return "\n".join([
-        "---",
-        "# claunch cflow2: child-stalled -- machine-generated, not typed by the user",
-        "event: child-stalled",
-        f"session: {driver}",
-        f"run: {scope} ({payload.get('workflow')}, {payload.get('run')})",
-        *([f"issue: {issue}"] if issue else []),
-        f"wait: {', '.join(str(a) for a in at)}",
-        f"idle_for: {int(idle_for)}s (idle since {_when(since)})",
-        f"nudged_at: {_when(nudged_at)}",
-        f"restarted: {'true' if restarted else 'false'}",
-        "protocol: your child session has sat idle at the same wait; the daemon "
-        "tells you once per wait. Check on it (a mesh message, "
-        f"`claunch cflow2 status -t {driver}`) or tell the user.",
-        "---"])
 
 
 def moved_block(scope: str, payload: Dict[str, Any], why: str = WHY_CLOCK) -> str:

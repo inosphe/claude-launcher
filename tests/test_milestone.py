@@ -909,7 +909,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
                      "decision", "hold", "adopt", "outside", "confirm", "worktree", "planner",
                      "build", "land", "freeze", "base", "gds6", "publish", "check",
                      "request", "unlock", "dep", "workers", "reconcile", "verify",
-                     "scope-checkout", "scope-prune"}
+                     "scope-checkout", "scope-prune", "awaiting-integrate"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 
@@ -3548,3 +3548,190 @@ def test_cli_board_reads_the_cut_mark(monkeypatch):
     assert [r["id"] for r in board.ready("E")] == ["s1"] and board.ready_cut("E") == "W"
     board.ready("E")
     assert board.ready_cut("E") == ""
+
+
+# --------------------------------------------------------------------------- #
+# awaiting-integrate (claunch-0d6c2, sched th-e8db67 m-42746270)
+# --------------------------------------------------------------------------- #
+def test_awaiting_integrate_is_removed_by_integrate_whatever_the_answer(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    L = milestone.LABEL_AWAITING_INTEGRATE
+    # a failing candidate: the label was there, integrate takes it off
+    b.rows["s1"]["labels"].append(L)
+    out = _integrate(b, repo, BOTH_FAIL)
+    assert out["result"] == "failed" and L not in b.rows["s1"]["labels"]
+    # a held scope (partial): taken off too
+    b.rows["s1"]["labels"].append(L)
+    out = _integrate(b, repo, BOTH_PASS, partial=True)
+    assert out["result"] == "held" and L not in b.rows["s1"]["labels"]
+    # merged: taken off and the scope closed
+    b.rows["s1"]["labels"].append(L)
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["result"] == "merged" and b.rows["s1"]["status"] == "closed"
+    assert L not in b.rows["s1"]["labels"]
+
+
+def test_awaiting_integrate_is_kept_on_a_stale_integrate(repo, monkeypatch):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    L = milestone.LABEL_AWAITING_INTEGRATE
+    b.rows["s1"]["labels"].append(L)
+
+    def fake_run(cmd, checkout, timeout):
+        # the integration branch moves while the candidate test runs
+        git(repo["wt"], "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "--allow-empty", "-m", "moved")
+        return None
+
+    monkeypatch.setattr(milestone, "_run_candidate_tests", fake_run)
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["result"] == "stale" and L in b.rows["s1"]["labels"]
+
+
+def test_mark_candidates_awaiting_labels_only_candidate_scopes():
+    b = milestone_board()
+    L = milestone.LABEL_AWAITING_INTEGRATE
+    milestone.assign(b, NAME, "s1", "w1")
+    # s1 reported after its assignment: candidate; s2 is assigned too, no report yet
+    b.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    out = milestone.mark_candidates_awaiting(b, NAME)
+    assert out == {"labeled": ["s1"], "already": [], "failed": []}
+    assert L in b.rows["s1"]["labels"] and L not in b.rows["s2"]["labels"]
+    again = milestone.mark_candidates_awaiting(b, NAME)
+    assert again == {"labeled": [], "already": ["s1"], "failed": []}
+
+
+def test_awaiting_integrate_prints_a_scope_before_the_next_one_is_handled():
+    """s1433-bl re-review: each scope's line is out before the next scope
+    is written (a buffered on_result that returns at the end fails here)."""
+    import argparse
+    import contextlib
+    import io
+    from claude_launcher import cli_milestone
+
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    b.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    b.rows["s2"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    real_update = b.update
+    snapshots = []
+
+    def update(iid, *args):
+        if "--add-label" in args and iid == "s2":
+            # when the second scope is written: the first scope's outcome is
+            # already labeled on the board and its line is already out
+            snapshots.append((milestone.LABEL_AWAITING_INTEGRATE in b.rows["s1"]["labels"],
+                              buf.getvalue().splitlines()))
+        return real_update(iid, *args)
+
+    b.update = update
+    parser = argparse.ArgumentParser()
+    cli_milestone.register(parser.add_subparsers())
+    args = parser.parse_args(["milestone", "awaiting-integrate", "--spec", NAME])
+    orig = cli_milestone._board
+    cli_milestone._board = lambda a: b
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = args.func(args)
+    finally:
+        cli_milestone._board = orig
+    assert code == 0
+    (state,) = snapshots
+    assert state[0] is True
+    assert state[1] == ["awaiting-integrate: s1 labeled"], state[1]
+
+
+def test_awaiting_integrate_reports_each_scope_at_once_and_keeps_going_after_a_failure():
+    """s1433-bl review (1): the one-off command prints each scope as it is
+    handled, keeps going when one write fails, and exits non-zero then."""
+    import argparse
+    from claude_launcher import cli_milestone
+
+    b = milestone_board()
+    L = milestone.LABEL_AWAITING_INTEGRATE
+    milestone.assign(b, NAME, "s1", "w1")
+    b.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    b.rows["s2"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b, NAME, "s3", "w3", concurrency=3)
+    b.rows["s3"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    real_update = b.update
+
+    def failing_update(iid, *args):
+        if iid == "s2" and "--add-label" in args:
+            raise milestone.MilestoneError("board refused")
+        return real_update(iid, *args)
+
+    b.update = failing_update
+    seen = []
+    out = milestone.mark_candidates_awaiting(
+        b, NAME, on_result=lambda i, st, why="": seen.append((i, st, bool(why))))
+    assert out["labeled"] == ["s1", "s3"] and out["already"] == []
+    assert [f["scope"] for f in out["failed"]] == ["s2"]
+    assert "board refused" in out["failed"][0]["why"]
+    assert seen == [("s1", "labeled", False), ("s2", "failed", True), ("s3", "labeled", False)]
+    assert L in b.rows["s1"]["labels"] and L not in b.rows["s2"]["labels"]
+    assert L in b.rows["s3"]["labels"]
+    # through the CLI: one line per scope, exit 1 when a scope failed
+    import io
+    import contextlib
+    b2 = milestone_board()
+    milestone.assign(b2, NAME, "s1", "w1")
+    b2.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b2, NAME, "s2", "w2", concurrency=2)
+    b2.rows["s2"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    real_update2 = b2.update
+
+    def failing_update2(iid, *args):
+        if iid == "s1" and "--add-label" in args:
+            raise milestone.MilestoneError("board refused")
+        return real_update2(iid, *args)
+
+    b2.update = failing_update2
+    parser = argparse.ArgumentParser()
+    cli_milestone.register(parser.add_subparsers())
+    args = parser.parse_args(["milestone", "awaiting-integrate", "--spec", NAME])
+    orig = cli_milestone._board
+    cli_milestone._board = lambda a: b2
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = args.func(args)
+    finally:
+        cli_milestone._board = orig
+    lines = buf.getvalue().splitlines()
+    assert code == 1
+    assert lines[0].startswith("awaiting-integrate: s1 failed — ") and "board refused" in lines[0]
+    assert lines[1] == "awaiting-integrate: s2 labeled"
+    assert lines[2].startswith("awaiting-integrate: labeled s2; already -; failed s1")
+    # running it again is safe: s2 is already labeled, s1 is retried
+    b2.update = real_update2
+    again = milestone.mark_candidates_awaiting(b2, NAME)
+    assert again == {"labeled": ["s1"], "already": ["s2"], "failed": []}
+
+
+def test_publish_marks_a_scope_branch_only(repo, tmp_path):
+    b = milestone_board()
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "master", str(remote)], check=True)
+    git(repo["main"], "remote", "add", "origin", str(remote))
+    git(repo["main"], "push", "-q", "origin", "master")
+    git(repo["main"], "checkout", "-q", "worker")
+    git(repo["main"], "push", "-q", "origin", "HEAD:refs/heads/scope/s1")
+    planner = {**PLANNER, "remote": "origin"}
+    out = milestone.publish(planner, str(repo["main"]), "scope/s1", board=b)
+    assert out["awaiting_integrate"] == "s1" and "warning" not in out
+    assert milestone.LABEL_AWAITING_INTEGRATE in b.rows["s1"]["labels"]
+    assert milestone.LABEL_AWAITING_INTEGRATE not in b.rows["s2"]["labels"]
+    # the integration publish never marks anything
+    b.rows["s1"]["labels"].remove(milestone.LABEL_AWAITING_INTEGRATE)
+    out2 = milestone.publish({**planner, "integration_branch": "milestone/shelter-M1"},
+                             str(repo["wt"]), "milestone/shelter-M1", integration=True,
+                             board=b)
+    assert "awaiting_integrate" not in out2
+    assert milestone.LABEL_AWAITING_INTEGRATE not in b.rows["s1"]["labels"]
+    assert milestone.LABEL_AWAITING_INTEGRATE not in b.rows["s2"]["labels"]

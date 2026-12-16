@@ -94,6 +94,67 @@ v1(`src/claude_launcher/cflow/`)과 병행한다.
 | `gates` | 런 수준 gate의 위임 선언 `{move\|report: {from, timeout, delegate}}`(2.11). IR의 `meta.gates` |
 | `recur` | `true` 또는 `{auto: true}`. 끝난 회차 뒤에 다음 회차를 요청한다(아래 「recur」). IR의 `meta.recur`(`{auto: bool}`) |
 | `requires` | `ro` 또는 `rw`. 이 정의가 드라이버 세션에 요구하는 권한을 작업의 `effects` 계산 대신 선언한다(아래 「필요 권한」). IR의 `meta.requires` |
+| `to_parent` | 자식 런이 부모 세션에 보내는 신호의 특수화(아래 「부모-자식 신호」, claunch-0d6c2). IR의 `Chart.to_parent` |
+| `from_children` | 부모 런이 자식 세션에게서 받는 신호와 전달 위치(아래 「부모-자식 신호」, claunch-0d6c2). IR의 `Chart.from_children` |
+
+#### 부모-자식 신호 (`to_parent` / `from_children`, claunch-0d6c2)
+
+부모-자식 세션의 신호는 데몬의 한 기본 구현(`daemon/session_state.py`)이 판정하고 알린다.
+cflow2 시계는 알림을 직접 보내지 않고 자식 런이 선 대기(`on: run:<대기>`)와 그 경과를
+상태 요약에 넘긴다. 워크플로는 이 최상위 키로 그 기본 동작을 특수화한다. 선언이 없으면
+기본값을 따른다.
+
+```yaml
+to_parent:                     # 자식 런 — 부모에게 보냄
+  signals: [stalled, error, gone, restarted, result-ready, window-reclaimed]
+  stalled:
+    after: 1200                # 초. 생략하면 설정 session_stall_after (900)
+    measure: run-wait          # run-wait | session-quiet
+    deepest-call: true         # call 중이면 가장 안쪽 callee 슬롯에서 잰다
+    ignore-screen-only: true   # 런 대기가 있으면 터미널만 조용한 것은 무시
+    suppress:
+      labels: [decision-wait, hold]   # 이 라벨이 붙은 이슈면 stalled 억제
+      nodes: [await-scope, report]    # 이 노드의 대기면 stalled 억제
+      on-waits: [assign]              # 이 이름의 대기면 stalled 억제
+from_children:                 # 부모 런 — 자식에게서 받음
+  signals: [stalled, error, gone, restarted, result-ready, window-reclaimed]
+  deliver: task                # terminal(기본) | task
+  task: woke                   # deliver: task 일 때 사건을 받는 작업
+  group-restarts: true         # 데몬 재시작의 자식 여럿을 부모당 한 건으로 묶는다
+```
+
+- 기본값: `to_parent.signals` = `[error, gone, stalled, restarted]`,
+  `from_children.signals` = `[stalled, error, gone, restarted]`, `deliver: terminal`.
+  job·window 대기는 기본 구현이 늘 제외한다.
+- 쌍 판정: 자식의 `to_parent` 와 부모의 `from_children` 양쪽이 그 신호를 이름해야
+  보낸다. 한쪽만 선언했으면 선언하지 않은 쪽은 기본값이다.
+- `deliver: task`: 데몬이 부모 런에 저널 `children_signal`(`child`, `signal`, `on`,
+  `issue`, `task`, `line`)을 남기고 `runtime.report` 로 지정 작업을 결과
+  `{event: "<한 줄>"}` 로 끝낸다(묶음이면 줄바꿈으로 이은 줄들). 한 줄은
+  `signal: <종류> · issue: <범위> · child: <세션> · on: run:<대기>` 이다. 지정 작업이
+  열려 있지 않거나 보고가 거절되면 터미널 블록(`# claunch: child-<종류>`)으로 폴백한다.
+- 계층: include 로 가져온 파일과 `kind: library` 는 선언할 수 없다(컴파일 오류). 레이어
+  (프로젝트 `.claunch/workflows/v2/` > 전역 > 패키지)는 같은 이름 파일을 통째로 고르고,
+  생성 파일(`.cflow2/generated/*.yaml`)의 선언이 그 런의 선언이다. `call` 로 연 런에
+  선언이 없으면 세션 main 런의 `to_parent` 를 상속한다. `procedure` 는 자기 선언을
+  가질 수 있다.
+- 끄기: 데몬 설정 `notify_parent`(기본 true)와 spawn 의 `notify_parent: off`
+  (`SessionDef.notify_parent`). 옛 `cflow2_child_stall`·`cflow2_child_stall_after`
+  키는 읽지 않으며 데몬 기동 때 경고를 남긴다.
+- 갱신: 실행 중인 런의 스냅샷은 `runtime.update_definition`(`flow_update`/API
+  `POST /api/cflow2/definition-update`)이 레이어에서 다시 컴파일한 차트로 바꾸고,
+  `to_parent`/`from_children` 도 그 차트에서 읽힌다(파일 mtime 캐시).
+- `window-reclaimed` 를 보낸 뒤에는 같은 대기의 stalled 시계를 처음부터 다시 잰다.
+- `milestone-worker-v2`·`milestone-scope-v2` 는 `to_parent` 를(1200초, decision-wait·hold·
+  awaiting-integrate 라벨, worker main 의 배정 대기·범위 런·완료 보고/병합 대기 노드 억제 —
+  scope(call 노드) 억제는 call 을 열기 전·닫은 뒤 main 슬롯이 서 있는 틈만 덮고 callee
+  대기는 callee 런의 판정; scope-v2 는 노드 억제 없음 — build 는 구현·시험 노드이며
+  publish 뒤 integrate 대기 중인 워커도 여기 서므로 `awaiting-integrate` 라벨로 억제한다.
+  그 라벨은 워커의 `claunch milestone publish`(scope/<id> 브랜치)가 붙이고 `integrate` 가
+  결과(merged/failed/held/deferred·반려)와 함께 떼며, 이미 떠 있는 후보 범위에는
+  `claunch milestone awaiting-integrate --spec <이름>` 이 붙인다),
+  `milestone-scheduler-v2` 는 `from_children`(`deliver: task`, `task: woke`,
+  `group-restarts: true`)을 선언한다.
 
 #### recur
 

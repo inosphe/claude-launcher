@@ -2731,6 +2731,54 @@ def test_keepwarm_and_key_switch_reach_the_api_both_ways(monkeypatch):
     assert "auto_key_switch" not in sent["body"]
 
 
+def test_every_forwarded_spawn_key_is_offered_by_the_schema():
+    """The other side of test_every_offered_spawn_field_is_forwarded
+    (s1433-bl review on e449b89e5): a field spawn.check reads and _SPAWN_KEYS
+    forwards must be visible to the MCP caller in the spawn tool's
+    inputSchema properties; notify_parent was forwarded but not offered."""
+    from claude_launcher import mesh_mcp
+
+    spawn_tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "spawn")
+    props = spawn_tool["inputSchema"]["properties"]
+    keys = set(mesh_mcp._SPAWN_KEYS)
+    hidden = set(mesh_mcp._SPAWN_HONOURED_NOT_OFFERED)
+    # the honoured-not-offered group is named, not open-ended: anything else
+    # _SPAWN_KEYS forwards must be an offered property
+    assert hidden <= keys
+    missing = sorted(keys - hidden - set(props))
+    assert missing == [], missing
+    # the hidden set is exactly the keys the schema leaves out
+    assert set(props) & hidden == set()
+    # notify_parent is one of the offered on/off switches
+    assert "notify_parent" in props
+    assert "notify_parent" in mesh_mcp._SPAWN_KEYS
+    assert "notify_parent" not in hidden
+
+
+def test_notify_parent_reaches_the_api_including_its_string_forms(monkeypatch):
+    """The MCP spawn carries notify_parent (claunch-0d6c2, s1433-bl review on
+    e449b89e5): true/false and the string on/off, and leaves it out when the
+    caller did not send it."""
+    from claude_launcher import mesh_mcp
+
+    sent = {}
+
+    class FakeClient:
+        def post(self, path, body):
+            sent.clear()
+            sent.update({"path": path, "body": body})
+            return {"session": {"name": "kid"}}
+
+    monkeypatch.setattr(mesh_mcp, "_client", lambda: FakeClient())
+    monkeypatch.setattr(mesh_mcp, "_session", lambda: "lead")
+    mesh_mcp._spawn({"task": "go", "notify_parent": "off"})
+    assert sent["body"]["notify_parent"] == "off"
+    mesh_mcp._spawn({"task": "go", "notify_parent": True})
+    assert sent["body"]["notify_parent"] is True
+    mesh_mcp._spawn({"task": "go"})
+    assert "notify_parent" not in sent["body"]
+
+
 def test_the_board_answer_reaches_the_api_in_its_own_spelling(monkeypatch):
     """`no_issue: true` is a falsey `beads: false` on the wire — the exact
     shape a truthiness filter drops, so it is pinned."""

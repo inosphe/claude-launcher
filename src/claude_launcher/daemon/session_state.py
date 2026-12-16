@@ -109,7 +109,11 @@ def judge(signals: Dict[str, Any]) -> Optional[str]:
         return JOB
     stall_after = float(signals.get("stall_after") or DEFAULT_STALL_AFTER)
     quiet = signals.get("quiet_for")
-    if signals.get("busy") or (quiet is not None and float(quiet) < stall_after):
+    # claunch-0d6c2: a child sitting at a run wait is measured by the wait's
+    # own elapsed time (``run_wait_for``, from the cflow2 clock); a session
+    # without a run wait by its quiet terminal.
+    basis = signals.get("run_wait_for") if signals.get("run_wait_for") is not None else quiet
+    if signals.get("busy") or (basis is not None and float(basis) < stall_after):
         if not signals.get("run_finished"):
             return WORKING
     if signals.get("run_finished"):
@@ -394,6 +398,214 @@ def _run_signals(name: str, cwd: str) -> Dict[str, Any]:
     return out
 
 
+# --------------------------------------------------------------------------- #
+# claunch-0d6c2: the run wait the cflow2 clock last saw, per session
+# --------------------------------------------------------------------------- #
+#: The cflow2 clock (``cflow2_clock._child_wait_status``) publishes here the
+#: run wait a child sits at -- its position and how long the driver has been
+#: idle there -- instead of telling the parent itself. This clock judges
+#: ``stalled`` from it and sends the one notice.
+_run_waits: Dict[str, dict] = {}
+_run_waits_lock = threading.Lock()
+#: A published wait older than this (the clock stopped) is not used.
+RUN_WAIT_TTL = 300.0
+
+
+def set_run_wait(name: str, info: dict) -> None:
+    if not name:
+        return
+    with _run_waits_lock:
+        _run_waits[name] = {**info, "at": time.time()}
+
+
+def clear_run_wait(name: str, scope: str = "") -> None:
+    with _run_waits_lock:
+        cur = _run_waits.get(name)
+        if cur is not None and (not scope or cur.get("scope") == scope):
+            _run_waits.pop(name, None)
+
+
+#: ``name -> when a window-reclaimed signal asked the stalled clock to start
+#: over`` (claunch-0d6c2): the cflow2 clock takes it on its next tick, restarts
+#: the idle count for the same wait, so the same event is not told twice.
+_run_wait_resets: Dict[str, float] = {}
+
+
+def request_run_wait_reset(name: str) -> None:
+    """Restart the stalled clock of ``name``'s run wait from now (a
+    ``window-reclaimed`` signal was sent; the next notice needs a full
+    threshold again)."""
+    if not name:
+        return
+    with _run_waits_lock:
+        _run_wait_resets[name] = time.time()
+
+
+def take_run_wait_reset(name: str) -> Optional[float]:
+    with _run_waits_lock:
+        return _run_wait_resets.pop(name, None)
+
+
+def has_run_wait_reset(name: str) -> bool:
+    with _run_waits_lock:
+        return name in _run_wait_resets
+
+
+def run_wait(name: str, *, now: Optional[float] = None,
+             ttl: float = RUN_WAIT_TTL) -> Optional[dict]:
+    with _run_waits_lock:
+        cur = _run_waits.get(name)
+    if not cur:
+        return None
+    now = time.time() if now is None else now
+    if (now - float(cur.get("at") or 0)) > ttl:
+        return None
+    return dict(cur)
+
+
+def notify_enabled(sdef=None) -> bool:
+    """Whether the default implementation tells a parent at all
+    (claunch-0d6c2): daemon config ``notify_parent`` (default true) and the
+    session's own ``notify_parent`` (``off`` at spawn)."""
+    try:
+        from .. import store
+
+        if not store.daemon_config().get("notify_parent", True):
+            return False
+    except Exception:  # noqa: BLE001 - an unreadable config keeps the default on
+        pass
+    if getattr(sdef, "notify_parent", True) in (False, "off", "false", "0", 0):
+        return False
+    return True
+
+
+#: The cflow2 child-stall settings before claunch-0d6c2. They are no longer
+#: read: the daemon warns once at boot and keeps the default on.
+LEGACY_STALL_KEYS = ("cflow2_child_stall", "cflow2_child_stall_after")
+
+
+def warn_legacy_stall_config() -> list:
+    """Log a warning for each old ``cflow2_child_stall*`` key still in the
+    config; returns the keys found. They do not turn ``notify_parent`` off
+    (claunch-0d6c2: a silent revival would surprise a person who set
+    ``cflow2_child_stall: false``; the warning says so and names the new
+    switch)."""
+    try:
+        from .. import store
+
+        conf = store.daemon_config()
+    except Exception:  # noqa: BLE001
+        return []
+    found = [k for k in LEGACY_STALL_KEYS if k in conf]
+    for key in found:
+        log.warning(
+            "config key %s is no longer read (claunch-0d6c2): parent notices are "
+            "one default implementation now; use 'notify_parent: false' to turn "
+            "them off (or spawn with notify_parent: off), and 'session_stall_after' "
+            "for the stalled threshold", key)
+    return found
+
+
+def _declared_stall_after(cwd: str, scope: str, base: float) -> float:
+    """The stalled threshold a child run declares (``to_parent.stalled.after``),
+    else ``base``."""
+    try:
+        from . import child_signals
+
+        decl = child_signals.to_parent_of(cwd, scope) if cwd else {}
+        return child_signals.stalled_after(decl, base)
+    except Exception:  # noqa: BLE001 - an unreadable snapshot keeps the default
+        return base
+
+
+def _wait_label(rw: dict) -> str:
+    names = [str(x) for x in (rw.get("wait_names") or []) if x]
+    if names:
+        return ", ".join(names)
+    wait = [str(x) for x in (rw.get("wait") or []) if x]
+    return ", ".join(wait) or str(rw.get("scope") or "")
+
+
+def _sender_policy(cwd: str, scope: str) -> dict:
+    """The child's ``to_parent`` policy (the default when it declares none)."""
+    try:
+        from . import child_signals
+
+        return child_signals.sender_policy(
+            child_signals.to_parent_of(cwd, scope) if cwd else {})
+    except Exception:  # noqa: BLE001
+        from . import child_signals
+
+        return child_signals.sender_policy({})
+
+
+#: (cwd, issue) -> (read_at, labels) for the suppression check: one board
+#: ``show`` per issue per TTL, shared by every tick (claunch-0d6c2).
+_LABEL_CACHE_TTL = 60.0
+_label_cache: Dict[tuple, tuple] = {}
+_label_cache_lock = threading.Lock()
+
+
+def _issue_labels(cwd: str, issue: str) -> Optional[set]:
+    """The issue's labels from the board ``cwd`` reads, cached for
+    :data:`_LABEL_CACHE_TTL` seconds; None when the board cannot be read
+    (the caller then does not suppress: a notice is sent)."""
+    key = (str(cwd), str(issue))
+    now = time.monotonic()
+    with _label_cache_lock:
+        hit = _label_cache.get(key)
+    if hit is not None and now - hit[0] < _LABEL_CACHE_TTL:
+        return hit[1]
+    try:
+        from .. import milestone
+
+        have = set(milestone._labels(milestone.CliBoard(cwd).show(issue)))
+    except Exception:  # noqa: BLE001 - unreadable: tell anyway
+        log.info("session_state: labels of %s unread", issue)
+        return None
+    with _label_cache_lock:
+        _label_cache[key] = (now, have)
+        while len(_label_cache) > 512:
+            _label_cache.pop(next(iter(_label_cache)))
+    return have
+
+
+def forget_labels(cwd: str = "", issue: str = "") -> None:
+    """Drop the label cache (tests, and after a label write in-process)."""
+    with _label_cache_lock:
+        if not cwd and not issue:
+            _label_cache.clear()
+        else:
+            _label_cache.pop((str(cwd), str(issue)), None)
+
+
+def _suppressed(cwd: str, name: str, rw: dict) -> bool:
+    """Whether the child's ``to_parent`` suppresses a stalled notice for the
+    wait it sits at: an issue label, the waiting node's name, or a named
+    wait."""
+    try:
+        from . import child_signals
+
+        decl = child_signals.to_parent_of(cwd, rw.get("scope") or name)
+        sup = child_signals.sender_policy(decl)["suppress"]
+    except Exception:  # noqa: BLE001
+        return False
+    labels = [str(x) for x in sup.get("labels") or []]
+    if labels:
+        issue = str(rw.get("issue") or "")
+        if issue:
+            have = _issue_labels(cwd, issue)
+            if have is not None and have & set(labels):
+                return True
+    names = set(sup.get("nodes") or []) | set(sup.get("on_waits") or [])
+    if names:
+        here = {str(x) for x in (rw.get("wait_names") or []) + (rw.get("wait") or [])
+                + (rw.get("wait_nodes") or []) if x}
+        if here & names:
+            return True
+    return False
+
+
 def _epoch(value) -> Optional[float]:
     """An ISO-8601 stamp (or a number) as epoch seconds; None if unreadable."""
     if isinstance(value, (int, float)):
@@ -428,6 +640,13 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
         "held": bool(getattr(sess, "exited", False) and getattr(sess, "held_at", None)),
         "stall_after": _stall_after(),
     }
+    rw = run_wait(name, now=now)
+    if rw is not None and rw.get("wait"):
+        scope = str(rw.get("scope") or name)
+        pol = _sender_policy(cwd, scope)
+        signals["stall_after"] = _declared_stall_after(cwd, scope, signals["stall_after"])
+        if pol.get("measure", "run-wait") == "run-wait":
+            signals["run_wait_for"] = float(rw.get("idle_for") or 0.0)
     why = []
     try:
         fault = sess.fault() if callable(getattr(sess, "fault", None)) else None
@@ -492,6 +711,13 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
         if on is None and (queued or held):
             first = (queued or held)[0]
             on = {"kind": "window", "id": first.get("grant_id")}
+    if on is None and rw is not None and rw.get("wait"):
+        on = {"kind": "run", "id": _wait_label(rw), "scope": str(rw.get("scope") or "")}
+        if "run_wait_for" in signals and not _sender_policy(
+                cwd, str(rw.get("scope") or name)).get("ignore_screen_only", True):
+            quiet = signals.get("quiet_for")
+            if quiet is not None:
+                signals["run_wait_for"] = min(float(signals["run_wait_for"]), float(quiet))
     decl = declared(name)
     if decl:
         on = {"kind": decl["kind"], "id": decl["id"]}
@@ -499,17 +725,27 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
             on["note"] = decl["note"]
         on["declared"] = True
     if on is not None:
-        on["target"] = resolve(app, on, cwd=cwd)
+        if on.get("kind") != "run":
+            on["target"] = resolve(app, on, cwd=cwd)
         if on.get("declared"):
             signals["on_target"] = on["target"]
     state = judge(signals)
     if state is None:
         return None
-    if state == STALLED and signals.get("quiet_for") is not None:
-        why.append(f"no output for {int(signals['quiet_for'])} s")
+    if state == STALLED:
+        if rw is not None and rw.get("wait"):
+            why.append(f"run wait {_wait_label(rw)} for {int(signals.get('run_wait_for') or 0)} s")
+        elif signals.get("quiet_for") is not None:
+            why.append(f"no output for {int(signals['quiet_for'])} s")
     row = {"state": state, "on": on, "why": "; ".join(why)}
     if run_on_driver:
         row["run_on_driver"] = True
+    if rw is not None:
+        row["run_wait"] = True
+        row["run_scope"] = str(rw.get("scope") or "")
+        row["run_issue"] = str(rw.get("issue") or "")
+    if state == STALLED and rw is not None and _suppressed(cwd, name, rw):
+        row["suppressed"] = True
     return row
 
 
@@ -611,25 +847,44 @@ def latest_state(name: str) -> Optional[str]:
     return row.get("state") if row else None
 
 
+def _wait_key(row: Optional[dict]) -> Optional[tuple]:
+    """The run wait a summary row sits at, when its ``on`` is one."""
+    on = (row or {}).get("on") or {}
+    return ("run", on.get("id")) if on.get("kind") == "run" else None
+
+
 def transition(old: Optional[dict], new: Optional[dict]) -> Optional[str]:
     """What a parent is told about this change, or None.
 
-    ``stalled``/``error`` when the child turned to one of them; ``gone``
-    when the target it waits on was there before and is not now -- or, on
-    first sight (a daemon restart), when a declared target is already gone.
+    ``stalled``/``error`` when the child turned to one of them, and
+    ``stalled`` again when it is already stalled and sits at a different
+    run wait (one notice per wait, claunch-0d6c2); ``gone`` when the target
+    it waits on was there before and is not now -- or, on first sight (a
+    daemon restart), when a declared target is already gone;
+    ``result-ready`` when a live run finished and holds its result.
     A child that waits or runs a job is never reported stalled: those
-    states are judged before stalled, so it cannot read stalled at all.
-    Nor is one whose cflow v2 run has a task waiting on it
-    (``run_on_driver``): cflow2_clock's child-stalled notice is the one
-    told about that wait, and two notices for one quiet child is noise.
+    states are judged before stalled. The notice is the one default
+    implementation here (:class:`StateClock`); the cflow2 clock no longer
+    tells the parent (claunch-tb1ux stood here). A stalled row the child's
+    ``to_parent`` suppresses carries ``suppressed``.
     """
     if new is None:
         return None
     state = new.get("state")
     old_state = (old or {}).get("state")
-    if state in ALERT_STATES and state != old_state:
-        if not (state == STALLED and new.get("run_on_driver")):
+    if state in ALERT_STATES:
+        if state == STALLED and new.get("suppressed"):
+            return None
+        if state != old_state:
             return state
+        if state == STALLED and (old or {}).get("suppressed") and not new.get("suppressed"):
+            # the suppression lifted (the label went away): the same wait is
+            # now a real stall and is told (claunch-0d6c2)
+            return state
+        if state == STALLED and _wait_key(new) and _wait_key(new) != _wait_key(old):
+            return state
+    if state == HOLDING_RESULT and old_state != HOLDING_RESULT:
+        return "result-ready"
     on = new.get("on") or {}
     if on.get("target") == GONE:
         prev = (old or {}).get("on") or {}
@@ -643,14 +898,23 @@ def transition(old: Optional[dict], new: Optional[dict]) -> Optional[str]:
 
 
 def alert_block(child: str, kind: str, row: dict, *, old: Optional[dict] = None) -> str:
-    """The child-stalled notice for a state turn (same header and event as
-    cflow2_clock.child_stalled_block, so a scheduler reads one format)."""
+    """The child signal block for a state turn (stalled/error/gone): the
+    one line ``signal · issue · child · on`` and the state lines."""
     on = row.get("on") or (old or {}).get("on") or {}
-    target = f"{on.get('kind')}:{on.get('id')} ({on.get('target', GONE)})" if on else "-"
+    if on.get("kind") == "run":
+        target = f"run:{on.get('id')}"
+    elif on:
+        target = f"{on.get('kind')}:{on.get('id')} ({on.get('target', GONE)})"
+    else:
+        target = "-"
+    issue = str(row.get("run_issue") or row.get("issue") or "")
+    line = " · ".join([f"signal: {kind}", f"issue: {issue or '-'}",
+                       f"child: {child}", f"on: {target}"])
     return "\n".join([
         "---",
-        "# claunch: child-stalled -- machine-generated, not typed by the user",
-        "event: child-stalled",
+        f"# claunch: child-{kind} -- machine-generated, not typed by the user",
+        f"event: child-{kind}",
+        line,
         f"session: {child}",
         f"state: {row.get('state')} (was {(old or {}).get('state') or 'unknown'})",
         f"reason: {kind}",
@@ -732,11 +996,27 @@ class StateClock:
             if not kind:
                 continue
             try:
-                parent = str(manager.get(name).sdef.parent or "")
+                child_sess = manager.get(name)
+                parent = str(child_sess.sdef.parent or "")
+                child_cwd = str(getattr(child_sess.sdef, "cwd", "") or "")
             except Exception:
-                parent = ""
-            if parent:
-                due.append((parent, name, kind, row, old))
+                parent, child_cwd, child_sess = "", "", None
+            if not parent or not notify_enabled(getattr(child_sess, "sdef", None)):
+                continue
+            from . import child_signals
+
+            child_decl = child_signals.to_parent_of(child_cwd, str(row.get("run_scope") or name))
+            try:
+                parent_sess = manager.get(parent)
+                parent_cwd = str(getattr(getattr(parent_sess, "sdef", None), "cwd", "") or "")
+                if not notify_enabled(getattr(parent_sess, "sdef", None)):
+                    continue
+            except Exception:
+                parent_cwd = ""
+            parent_decl = child_signals.from_children_of(parent_cwd, parent) if parent_cwd else {}
+            if not child_signals.allowed(kind, child_decl, parent_decl):
+                continue
+            due.append((parent, name, kind, row, old, parent_cwd, parent_decl))
         for name in self.cache.names():
             if name not in seen:
                 self.cache.put(name, None)
@@ -768,15 +1048,17 @@ class StateClock:
             try:
                 await asyncio.sleep(self.poll)
                 due = await pools.background(self.scan)
-                for parent, child, kind, row, old in due:
-                    await self._deliver(parent, child, kind, row, old)
+                for item in due:
+                    await self._deliver(*item)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("session state clock tick failed")
 
     async def _deliver(self, parent: str, child: str, kind: str, row: dict,
-                       old: Optional[dict]) -> None:
+                       old: Optional[dict], parent_cwd: str = "",
+                       parent_decl: Optional[dict] = None) -> None:
+        from . import child_signals
         from .session import delivery_wake
 
         try:
@@ -785,9 +1067,34 @@ class StateClock:
             return
         if getattr(session, "exited", False):
             return
+        policy = child_signals.receiver_policy(parent_decl or {})
+        on = child_signals.run_wait_line(
+            [str((row.get("on") or {}).get("id") or "")], str(row.get("run_scope") or ""))
+        if (row.get("on") or {}).get("kind") != "run":
+            on = ""
+        issue = str(row.get("run_issue") or "")
+        if policy["deliver"] == "task":
+            line = child_signals.signal_summary_line(kind, child, on, issue)
+            if child_signals.deliver_task(parent_cwd, parent, policy["task"], kind, child,
+                                          on=on, issue=issue, line=line):
+                log.info("session state: told %r that %r turned %s (task %s)",
+                         parent, child, kind, policy["task"])
+                return
+            text = child_signals.signal_block(kind, child, on=on, issue=issue,
+                                              extra=[f"why: {row.get('why') or '-'}"])
+        elif kind in ("stalled", "error", "gone"):
+            text = alert_block(child, kind, row, old=old)
+        else:
+            text = child_signals.signal_block(
+                kind, child, on=on, issue=issue,
+                extra=[f"why: {row.get('why') or '-'}"])
         try:
             with delivery_wake("notice"):
-                await session.deliver(alert_block(child, kind, row, old=old))
+                await session.deliver(text)
+            if kind == "window-reclaimed":
+                # the same event must not turn to stalled again at once:
+                # restart the same wait's clock (sched th-e8db67 m-33bc4b39)
+                request_run_wait_reset(child)
             log.info("session state: told %r that %r turned %s", parent, child, kind)
         except Exception:
             log.exception("session state: telling %r about %r failed", parent, child)

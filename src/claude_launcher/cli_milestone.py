@@ -152,9 +152,36 @@ def _cmd_publish(args) -> int:
     board = _board(args)
     planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
     out = milestone.publish(planner, args.workdir, args.branch, sha=args.sha,
-                            remote=args.remote, integration=args.integration)
+                            remote=args.remote, integration=args.integration,
+                            board=board)
+    if out.get("warning"):
+        print(f"warning: {out['warning']}", file=sys.stderr)
     _emit(args, {"ok": True, **out}, out["line"])
     return 0
+
+
+@_run
+def _cmd_awaiting_integrate(args) -> int:
+    board = _board(args)
+    failed_now = []
+
+    def report(scope: str, status: str, why: str = "") -> None:
+        if status == "failed":
+            failed_now.append(scope)
+        if not args.json:
+            # one line per scope as it is handled, so a run cut off midway
+            # still shows what was labeled (sched runs this on live runs)
+            print(f"awaiting-integrate: {scope} {status}"
+                  + (f" — {why}" if why else ""), flush=True)
+
+    out = milestone.mark_candidates_awaiting(board, args.spec, on_result=report)
+    if args.json:
+        _emit(args, {"ok": not out["failed"], **out}, "")
+    else:
+        print(f"awaiting-integrate: labeled {', '.join(out['labeled']) or '-'}; "
+              f"already {', '.join(out['already']) or '-'}; "
+              f"failed {', '.join(failed_now) or '-'}", flush=True)
+    return 1 if out["failed"] else 0
 
 
 def _scope_planner(args) -> dict:
@@ -1321,6 +1348,9 @@ def register(sub) -> None:
                         "MILESTONE MERGED (claunch milestone verify list)")
     s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
     s.add_argument("--timeout", type=int, default=3600)
+    verb("awaiting-integrate", _cmd_awaiting_integrate,
+         "one-off: put the awaiting-integrate label on every scope whose worker has "
+         "reported and waits for integrate (candidate scopes)")
     s = verb("publish", _cmd_publish,
              "push one commit to the remote's scope branch and confirm the remote "
              "holds it (the worker's side of a result crossing hosts); never the "

@@ -61,6 +61,25 @@ returns:
        subtasks: int, summary: str}
   blocked: {issue: str, predecessor: str, summary: str}
 
+# 부모에게 보내는 신호 (claunch-0d6c2). 이 프로시저 런은 milestone-worker-v2 의 scope
+# 작업이 부른다. 선언이 없으면 워커의 main 런 to_parent 를 상속하므로, 워커와 같은 기준
+# (같은 런 대기 1200초, 하위 런이 있으면 그 자리)을 여기 명시한다. decision-wait·hold
+# 라벨이 붙은 범위(decision-wait, hold, awaiting-integrate)와 사람의 답을 기다리는
+# 대기는 억제한다(person 상태는 기본 구현이 stalled 보다 먼저 판정한다). 노드 억제는
+# 없다 — `build`(구현·시험)는 빌드·GTest 를 도는 노드라 여기서 멈춘 것은 알려야 한다
+# (tb1ux 원래 사례). publish 뒤 integrate(병합)를 기다리는 워커도 이 `build` 노드에
+# 서 있으므로, publish 가 붙이고 integrate 가 떼는 `awaiting-integrate` 라벨로
+# 억제한다(sched th-e8db67 m-42746270).
+to_parent:
+  signals: [stalled, error, gone, restarted, result-ready, window-reclaimed]
+  stalled:
+    after: 1200
+    measure: run-wait
+    deepest-call: true
+    ignore-screen-only: true
+    suppress:
+      labels: [decision-wait, hold, awaiting-integrate]
+
 data:
   scope_report: {}
 

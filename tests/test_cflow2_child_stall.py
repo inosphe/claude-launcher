@@ -1,14 +1,14 @@
-"""claunch-tb1ux: the cflow2 clock tells a run driver's PARENT session once
-when the driver has sat idle at the same wait past
-``cflow2_child_stall_after`` (``child-stalled``).
+"""claunch-0d6c2 (was claunch-tb1ux): the cflow2 clock no longer tells a
+driver's parent itself. It publishes the run wait a driver sits at -- its
+position, issue and how long the driver has been idle there -- into
+``session_state`` (``on: run:<wait>``); the one default implementation in
+``session_state`` judges the stall and sends one notice per wait.
 
-The re-nudge (``_renudge_once``) tells the driver itself; a milestone
-scheduler waiting on that driver heard nothing. The time counts from when the
-driver went idle at the wait, so a busy driver is never reported; a wait gets
-one notice; a task that waits on a call it opened is not the wait (the
-callee's slot is); a standby task, a parentless driver and an issue labelled
-``decision-wait`` / ``hold`` are left alone. A restart is simulated by
-building a second clock on the same store file.
+The wait is :func:`cflow2_clock._stall_identity` (a task that waits on a call
+it opened is measured at the callee's slot, not the calling one); a busy
+driver starts the count over; a standby task is never a wait; a restart
+measures on from the stored start and keeps the driver's own quiet time when
+that reaches further back.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import pytest
 
 from claude_launcher import milestone
 from claude_launcher.cflow2 import executors, frontend, runtime
-from claude_launcher.daemon import cflow2_clock
+from claude_launcher.daemon import cflow2_clock, session_state
 
 T0 = float(int(time.time()))
 AFTER = 1200.0
@@ -99,8 +99,10 @@ class Manager:
 def _no_dispatcher(monkeypatch):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     executors.register(None)
+    session_state._run_waits.clear()
     yield
     executors.register(None)
+    session_state._run_waits.clear()
 
 
 def _start(cwd, src, scope="w1", now=T0, inputs=None):
@@ -116,34 +118,33 @@ def _clock(cwd, store=None, child=None, labels=None, **kw):
     kw.setdefault("threaded", False)
     kw.setdefault("renudge_interval", 0.0)        # the driver's own re-nudge off
     kw.setdefault("child_stall_after", AFTER)
-    seen = []
 
     def read_labels(cwd_, issue):
-        seen.append(issue)
         return list((labels or {}).get(issue, []))
 
     clock = cflow2_clock.Cflow2Clock(Manager(child, boss), poll=5,
                                      renudge_store=store, stall_labels=read_labels, **kw)
-    clock.label_reads = seen
     return clock
 
 
-def _to(notices, name):
-    return [text for _cwd, who, text in notices if who == name]
+def _published(name="w1"):
+    return session_state.run_wait(name, ttl=1e9)
 
 
-def test_an_idle_driver_past_the_threshold_tells_its_parent_once(tmp_path):
-    _start(tmp_path, TASK_RUN)
+def test_an_idle_driver_publishes_its_run_wait_and_elapsed(tmp_path):
+    _start(tmp_path, TASK_RUN, inputs={"issue": "m-1.2"})
     clock = _clock(tmp_path)
-    assert _to(clock.scan(now=T0), "boss") == []            # idle starts here
-    assert _to(clock.scan(now=T0 + AFTER - 1), "boss") == []
-    told = _to(clock.scan(now=T0 + AFTER), "boss")
-    assert len(told) == 1
-    text = told[0]
-    assert "event: child-stalled" in text
-    assert "session: w1" in text and "wait: a" in text
-    assert "restarted: false" in text and "nudged_at: none" in text
-    assert _to(clock.scan(now=T0 + 10 * AFTER), "boss") == []   # one per wait
+    assert clock.scan(now=T0) == []                          # idle starts here
+    rw = _published()
+    assert rw["scope"].startswith("w1") and rw["wait_names"] == ["a"]
+    assert rw["idle_for"] == 0.0
+    assert rw["issue"] == "m-1.2" and rw["restarted"] is False
+    clock.scan(now=T0 + AFTER - 1)
+    assert _published()["idle_for"] == pytest.approx(AFTER - 1)
+    clock.scan(now=T0 + AFTER)
+    assert _published()["idle_for"] == pytest.approx(AFTER)
+    # the clock sends no notice of its own (the one implementation does)
+    assert clock.manager.get("boss").delivered == []
 
 
 def test_a_busy_pass_starts_the_count_over(tmp_path):
@@ -152,25 +153,29 @@ def test_a_busy_pass_starts_the_count_over(tmp_path):
     clock = _clock(tmp_path, child=child)
     clock.scan(now=T0)
     child._status = "busy"
-    assert _to(clock.scan(now=T0 + 1000), "boss") == []
+    clock.scan(now=T0 + 1000)
+    assert _published()["idle_for"] == 0.0
     child._status = "idle"
     clock.scan(now=T0 + 1100)                                # idle again from here
-    assert _to(clock.scan(now=T0 + 1100 + AFTER - 1), "boss") == []
-    assert len(_to(clock.scan(now=T0 + 1100 + AFTER), "boss")) == 1
+    clock.scan(now=T0 + 1100 + AFTER - 1)
+    assert _published()["idle_for"] == pytest.approx(AFTER - 1)
+    clock.scan(now=T0 + 1100 + AFTER)
+    assert _published()["idle_for"] == pytest.approx(AFTER)
 
 
-def test_a_new_wait_earns_its_own_notice(tmp_path):
+def test_a_new_wait_publishes_the_new_wait(tmp_path):
     _start(tmp_path, TASK_RUN)
     clock = _clock(tmp_path)
     clock.scan(now=T0)
-    assert len(_to(clock.scan(now=T0 + AFTER), "boss")) == 1
+    clock.scan(now=T0 + AFTER)
+    assert _published()["wait_names"] == ["a"]
     runtime.report("a", "ok", {}, cwd=str(tmp_path), scope="w1", now=T0 + AFTER + 5)
-    assert _to(clock.scan(now=T0 + AFTER + 10), "boss") == []
-    told = _to(clock.scan(now=T0 + 2 * AFTER + 10), "boss")
-    assert len(told) == 1 and "wait: b" in told[0]
+    clock.scan(now=T0 + AFTER + 10)
+    assert _published()["wait_names"] == ["b"]
+    assert _published()["idle_for"] == 0.0
 
 
-def test_a_restart_measures_on_and_does_not_retell(tmp_path):
+def test_a_restart_measures_on(tmp_path):
     store = tmp_path / "home" / cflow2_clock.RENUDGE_STORE
     _start(tmp_path, TASK_RUN)
     first = _clock(tmp_path, store)
@@ -184,10 +189,9 @@ def test_a_restart_measures_on_and_does_not_retell(tmp_path):
     # stored idle start is the earlier one and is kept
     second = _clock(tmp_path, store,
                     child=Driver("w1", str(tmp_path), parent="boss", quiet=5.0))
-    told = _to(second.scan(now=T0 + AFTER), "boss")
-    assert len(told) == 1 and "restarted: true" in told[0]
-    third = _clock(tmp_path, store)
-    assert _to(third.scan(now=T0 + 5 * AFTER), "boss") == []    # told stays told
+    second.scan(now=T0 + AFTER)
+    rw = _published()
+    assert rw["restarted"] is True and rw["idle_for"] == pytest.approx(AFTER)
 
 
 def test_after_a_restart_quiet_for_reaching_further_back_wins(tmp_path):
@@ -198,39 +202,24 @@ def test_after_a_restart_quiet_for_reaching_further_back_wins(tmp_path):
     second = _clock(tmp_path, store,
                     child=Driver("w1", str(tmp_path), parent="boss", quiet=1500.0))
     # quiet since T0+700-1500 = T0-800: earlier than the stored T0+600
-    assert len(_to(second.scan(now=T0 + 700), "boss")) == 1
+    second.scan(now=T0 + 700)
+    assert _published()["idle_for"] == pytest.approx(1500.0)
 
 
-def test_a_standby_task_is_never_reported(tmp_path):
+def test_a_standby_task_is_never_published(tmp_path):
     _start(tmp_path, STANDBY_RUN)
     clock = _clock(tmp_path)
     clock.scan(now=T0)
-    assert _to(clock.scan(now=T0 + 10 * AFTER), "boss") == []
+    assert clock.scan(now=T0 + 10 * AFTER) == []
+    assert _published() is None
 
 
-def test_a_driver_without_a_parent_is_left_alone(tmp_path):
+def test_a_driver_without_a_parent_publishes_nothing_to_the_parent(tmp_path):
     _start(tmp_path, TASK_RUN)
     clock = _clock(tmp_path, child=Driver("w1", str(tmp_path)))
     clock.scan(now=T0)
     assert clock.scan(now=T0 + 10 * AFTER) == []
-
-
-@pytest.mark.parametrize("label", [milestone.LABEL_DECISION, milestone.LABEL_HOLD])
-def test_an_issue_under_decision_wait_or_hold_is_not_reported(tmp_path, label):
-    _start(tmp_path, TASK_RUN, inputs={"issue": "m-1.2"})
-    clock = _clock(tmp_path, labels={"m-1.2": [label, "scope"]})
-    clock.scan(now=T0)
-    assert _to(clock.scan(now=T0 + AFTER), "boss") == []
-    assert _to(clock.scan(now=T0 + 3 * AFTER), "boss") == []
-    assert clock.label_reads == ["m-1.2"]                     # read once, right before
-
-
-def test_an_issue_with_other_labels_is_reported_with_its_id(tmp_path):
-    _start(tmp_path, TASK_RUN, inputs={"issue": "m-1.2"})
-    clock = _clock(tmp_path, labels={"m-1.2": ["scope"]})
-    clock.scan(now=T0)
-    told = _to(clock.scan(now=T0 + AFTER), "boss")
-    assert len(told) == 1 and "issue: m-1.2" in told[0]
+    assert clock.manager.get("w1").delivered == []
 
 
 def test_the_label_names_are_milestones():
@@ -238,16 +227,10 @@ def test_the_label_names_are_milestones():
     assert cflow2_clock.LABEL_HOLD == milestone.LABEL_HOLD
 
 
-def test_off_by_config_or_zero(tmp_path):
-    _start(tmp_path, TASK_RUN)
-    clock = _clock(tmp_path, child_stall_after=0.0)
-    clock.scan(now=T0)
-    assert _to(clock.scan(now=T0 + 10 * AFTER), "boss") == []
-
-
-def test_the_callee_slot_is_reported_and_the_calling_slot_is_not(tmp_path):
+def test_the_callee_slot_is_published_and_the_calling_slot_is_not(tmp_path):
     """The worker's main run waits on the scope run it called: that slot
-    counts 0, the callee slot (``w1~c1``) where the task stands counts 1."""
+    publishes nothing; the callee slot (``w1~c1``) where the task stands
+    publishes the wait, its issue and the elapsed time."""
     v2 = tmp_path / ".claunch" / "workflows" / "v2"
     v2.mkdir(parents=True)
     (v2 / "probe.yaml").write_text(PROC, encoding="utf-8")
@@ -263,13 +246,11 @@ def test_the_callee_slot_is_reported_and_the_calling_slot_is_not(tmp_path):
     callee = called["called"]["scope"]
     clock = _clock(tmp_path)
     clock.scan(now=T0)
-    notices = clock.scan(now=T0 + AFTER)
-    told = _to(notices, "boss")
-    assert len(told) == 1
-    assert f"run: {callee} " in told[0] and "wait: look" in told[0]
-    assert "issue: m-1.3" in told[0]
-    assert [n for n in told if "run: w1 " in n] == []
-    assert clock.label_reads == ["m-1.3"]
+    clock.scan(now=T0 + AFTER)
+    rw = _published()
+    assert rw["scope"] == callee and rw["wait_names"] == ["look"]
+    assert rw["issue"] == "m-1.3" and rw["idle_for"] == pytest.approx(AFTER)
+    assert clock.manager.get("boss").delivered == []
 
 
 def test_stall_identity_leaves_out_a_task_that_calls():
@@ -279,33 +260,44 @@ def test_stall_identity_leaves_out_a_task_that_calls():
     assert cflow2_clock._stall_identity(payload) == ("x@4",)
 
 
-def test_the_notice_reaches_the_parent_terminal(tmp_path):
-    """The notice is delivered like any clock notice: ``queue_delivery`` on
-    the parent session (the same door ``/api/milestone/wake`` uses)."""
+def test_a_finished_run_clears_the_published_wait(tmp_path):
     _start(tmp_path, TASK_RUN)
     clock = _clock(tmp_path)
     clock.scan(now=T0)
-    for cwd, name, text in clock.scan(now=T0 + AFTER):
-        clock._deliver(cwd, name, text)
-    boss = clock.manager.get("boss")
-    assert len(boss.delivered) == 1 and "event: child-stalled" in boss.delivered[0]
-    assert clock.manager.get("w1").delivered == []
+    assert _published() is not None
+    runtime.report("a", "ok", {}, cwd=str(tmp_path), scope="w1", now=T0 + 1)
+    runtime.report("b", "ok", {}, cwd=str(tmp_path), scope="w1", now=T0 + 2)
+    clock.scan(now=T0 + 3)
+    assert _published() is None
 
 
 @pytest.mark.parametrize("state", ["job", "waiting"])
-def test_a_child_running_a_job_or_waiting_is_not_reported(tmp_path, monkeypatch, state):
+def test_a_child_running_a_job_or_waiting_starts_the_count_over(tmp_path, monkeypatch, state):
     """claunch-hco3e acceptance 3: the state summary says the child holds a
     window grant or waits on a declared target, so its quiet terminal is the
-    wait and the parent is not told."""
-    from claude_launcher.daemon import session_state
-
+    wait -- the elapsed time restarts at 0."""
     cache = session_state.Cache()
     cache.put("w1", {"state": state, "on": None})
     monkeypatch.setattr(session_state, "latest", cache)
     _start(tmp_path, TASK_RUN)
     clock = _clock(tmp_path)
     clock.scan(now=T0)
-    assert _to(clock.scan(now=T0 + 10 * AFTER), "boss") == []
-    cache.put("w1", {"state": "stalled", "on": None})
-    clock.scan(now=T0 + 10 * AFTER + 1)
-    assert len(_to(clock.scan(now=T0 + 12 * AFTER), "boss")) == 1
+    clock.scan(now=T0 + 10 * AFTER)
+    assert _published()["idle_for"] == 0.0
+
+
+def test_window_reclaimed_restarts_the_same_waits_clock(tmp_path):
+    # claunch-0d6c2 (sched th-e8db67 m-33bc4b39): a window-reclaimed signal
+    # restarts the stalled clock of the same wait -- the same event is not
+    # told twice at once.
+    _start(tmp_path, TASK_RUN)
+    clock = _clock(tmp_path)
+    clock.scan(now=T0)
+    clock.scan(now=T0 + AFTER)
+    assert _published()["idle_for"] == pytest.approx(AFTER)
+    session_state.request_run_wait_reset("w1")
+    clock.scan(now=T0 + AFTER + 10)
+    rw = _published()
+    assert rw["idle_for"] == 0.0 and rw["restarted"] is False
+    clock.scan(now=T0 + AFTER + 10 + AFTER - 1)
+    assert _published()["idle_for"] == pytest.approx(AFTER - 1)
