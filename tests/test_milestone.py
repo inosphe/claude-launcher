@@ -3518,10 +3518,79 @@ def test_mark_candidates_awaiting_labels_only_candidate_scopes():
     b.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
     milestone.assign(b, NAME, "s2", "w2", concurrency=2)
     out = milestone.mark_candidates_awaiting(b, NAME)
-    assert out == {"labeled": ["s1"], "already": []}
+    assert out == {"labeled": ["s1"], "already": [], "failed": []}
     assert L in b.rows["s1"]["labels"] and L not in b.rows["s2"]["labels"]
     again = milestone.mark_candidates_awaiting(b, NAME)
-    assert again == {"labeled": [], "already": ["s1"]}
+    assert again == {"labeled": [], "already": ["s1"], "failed": []}
+
+
+def test_awaiting_integrate_reports_each_scope_at_once_and_keeps_going_after_a_failure():
+    """s1433-bl review (1): the one-off command prints each scope as it is
+    handled, keeps going when one write fails, and exits non-zero then."""
+    import argparse
+    from claude_launcher import cli_milestone
+
+    b = milestone_board()
+    L = milestone.LABEL_AWAITING_INTEGRATE
+    milestone.assign(b, NAME, "s1", "w1")
+    b.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    b.rows["s2"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b, NAME, "s3", "w3", concurrency=3)
+    b.rows["s3"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    real_update = b.update
+
+    def failing_update(iid, *args):
+        if iid == "s2" and "--add-label" in args:
+            raise milestone.MilestoneError("board refused")
+        return real_update(iid, *args)
+
+    b.update = failing_update
+    seen = []
+    out = milestone.mark_candidates_awaiting(
+        b, NAME, on_result=lambda i, st, why="": seen.append((i, st, bool(why))))
+    assert out["labeled"] == ["s1", "s3"] and out["already"] == []
+    assert [f["scope"] for f in out["failed"]] == ["s2"]
+    assert "board refused" in out["failed"][0]["why"]
+    assert seen == [("s1", "labeled", False), ("s2", "failed", True), ("s3", "labeled", False)]
+    assert L in b.rows["s1"]["labels"] and L not in b.rows["s2"]["labels"]
+    assert L in b.rows["s3"]["labels"]
+    # through the CLI: one line per scope, exit 1 when a scope failed
+    import io
+    import contextlib
+    b2 = milestone_board()
+    milestone.assign(b2, NAME, "s1", "w1")
+    b2.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b2, NAME, "s2", "w2", concurrency=2)
+    b2.rows["s2"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    real_update2 = b2.update
+
+    def failing_update2(iid, *args):
+        if iid == "s1" and "--add-label" in args:
+            raise milestone.MilestoneError("board refused")
+        return real_update2(iid, *args)
+
+    b2.update = failing_update2
+    parser = argparse.ArgumentParser()
+    cli_milestone.register(parser.add_subparsers())
+    args = parser.parse_args(["milestone", "awaiting-integrate", "--spec", NAME])
+    orig = cli_milestone._board
+    cli_milestone._board = lambda a: b2
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = args.func(args)
+    finally:
+        cli_milestone._board = orig
+    lines = buf.getvalue().splitlines()
+    assert code == 1
+    assert lines[0].startswith("awaiting-integrate: s1 failed — ") and "board refused" in lines[0]
+    assert lines[1] == "awaiting-integrate: s2 labeled"
+    assert lines[2].startswith("awaiting-integrate: labeled s2; already -; failed s1")
+    # running it again is safe: s2 is already labeled, s1 is retried
+    b2.update = real_update2
+    again = milestone.mark_candidates_awaiting(b2, NAME)
+    assert again == {"labeled": ["s1"], "already": ["s2"], "failed": []}
 
 
 def test_publish_marks_a_scope_branch_only(repo, tmp_path):

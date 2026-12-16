@@ -163,11 +163,25 @@ def _cmd_publish(args) -> int:
 @_run
 def _cmd_awaiting_integrate(args) -> int:
     board = _board(args)
-    out = milestone.mark_candidates_awaiting(board, args.spec)
-    _emit(args, {"ok": True, **out},
-          f"awaiting-integrate: labeled {', '.join(out['labeled']) or '-'}; "
-          f"already {', '.join(out['already']) or '-'}")
-    return 0
+    failed_now = []
+
+    def report(scope: str, status: str, why: str = "") -> None:
+        if status == "failed":
+            failed_now.append(scope)
+        if not args.json:
+            # one line per scope as it is handled, so a run cut off midway
+            # still shows what was labeled (sched runs this on live runs)
+            print(f"awaiting-integrate: {scope} {status}"
+                  + (f" — {why}" if why else ""), flush=True)
+
+    out = milestone.mark_candidates_awaiting(board, args.spec, on_result=report)
+    if args.json:
+        _emit(args, {"ok": not out["failed"], **out}, "")
+    else:
+        print(f"awaiting-integrate: labeled {', '.join(out['labeled']) or '-'}; "
+              f"already {', '.join(out['already']) or '-'}; "
+              f"failed {', '.join(failed_now) or '-'}", flush=True)
+    return 1 if out["failed"] else 0
 
 
 def _scope_planner(args) -> dict:

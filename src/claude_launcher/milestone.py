@@ -2198,14 +2198,26 @@ def clear_awaiting_integrate(board, issue: str, *, known: Optional[bool] = None)
         return False
 
 
-def mark_candidates_awaiting(board, name: str) -> dict:
+def mark_candidates_awaiting(board, name: str, *, on_result=None) -> dict:
     """One-off catch-up for runs already in flight (sched th-e8db67
     m-42746270): scopes whose state is ``candidate`` (open, the worker's
     ``SCOPE REPORT`` newer than the last assignment and candidate failure)
-    get :data:`LABEL_AWAITING_INTEGRATE`. Answers ``{"labeled", "already"}``
-    lists of scope ids; other scopes are left alone."""
+    get :data:`LABEL_AWAITING_INTEGRATE`. Other scopes are left alone.
+
+    Returns ``{"labeled", "already", "failed"}`` lists of scope ids
+    (``failed`` holds ``{"scope", "why"}``). A failure does not stop the
+    remaining scopes: ``on_result(scope, status, why)`` is called as each
+    scope is handled (status ``labeled``/``already``/``failed``) so a caller
+    can report progress before the run ends. Safe to run again: a scope that
+    already has the label is a no-op (``already``)."""
     labeled: List[str] = []
     already: List[str] = []
+    failed: List[dict] = []
+
+    def say(iid: str, status: str, why: str = "") -> None:
+        if on_result is not None:
+            on_result(iid, status, why)
+
     for row in scope_rows(board, name):
         if row.get("state") != "candidate":
             continue
@@ -2213,10 +2225,17 @@ def mark_candidates_awaiting(board, name: str) -> dict:
         try:
             out = mark_awaiting_integrate(board, iid)
         except Exception as exc:  # noqa: BLE001 - report, keep going
-            raise MilestoneError(f"{iid}: could not add "
-                                 f"{LABEL_AWAITING_INTEGRATE}: {exc}") from None
-        (already if not out["changed"] else labeled).append(iid)
-    return {"labeled": labeled, "already": already}
+            why = f"could not add {LABEL_AWAITING_INTEGRATE}: {exc}"
+            failed.append({"scope": iid, "why": why})
+            say(iid, "failed", why)
+            continue
+        if out["changed"]:
+            labeled.append(iid)
+            say(iid, "labeled")
+        else:
+            already.append(iid)
+            say(iid, "already")
+    return {"labeled": labeled, "already": already, "failed": failed}
 
 
 def adopt(board, name: str, scope: str, commits: List[str], *, by: str) -> dict:
