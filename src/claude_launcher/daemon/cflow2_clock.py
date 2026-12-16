@@ -3807,43 +3807,6 @@ def _stall_identity(payload: Dict[str, Any]) -> Tuple[str, ...]:
     return tuple(sorted(at))
 
 
-def _when(ts: Optional[float]) -> str:
-    if ts is None:
-        return "none"
-    from datetime import datetime, timezone
-
-    return datetime.fromtimestamp(float(ts), timezone.utc).isoformat(timespec="seconds")
-
-
-def child_stalled_block(driver: str, scope: str, payload: Dict[str, Any], *,
-                        idle_for: float, since: float, nudged_at: Optional[float],
-                        restarted: bool, issue: str = "") -> str:
-    """The notice a parent gets when its child sat idle at one wait
-    (claunch-tb1ux). One line per field, so a scheduler's ``woke`` reads it
-    without parsing prose."""
-    at = [t.get("label") or t.get("instance") for t in payload.get("tasks") or []
-          if not t.get("standby")]
-    at += [c.get("label") or c.get("instance") for c in payload.get("choices") or []
-           if _driver_choice(c)]
-    at += [d.get("label") or d.get("node") or d.get("id")
-           for d in payload.get("delegations") or [] if _driver_runs(d)]
-    return "\n".join([
-        "---",
-        "# claunch cflow2: child-stalled -- machine-generated, not typed by the user",
-        "event: child-stalled",
-        f"session: {driver}",
-        f"run: {scope} ({payload.get('workflow')}, {payload.get('run')})",
-        *([f"issue: {issue}"] if issue else []),
-        f"wait: {', '.join(str(a) for a in at)}",
-        f"idle_for: {int(idle_for)}s (idle since {_when(since)})",
-        f"nudged_at: {_when(nudged_at)}",
-        f"restarted: {'true' if restarted else 'false'}",
-        "protocol: your child session has sat idle at the same wait; the daemon "
-        "tells you once per wait. Check on it (a mesh message, "
-        f"`claunch cflow2 status -t {driver}`) or tell the user.",
-        "---"])
-
-
 def moved_block(scope: str, payload: Dict[str, Any], why: str = WHY_CLOCK) -> str:
     """The wake-up after the run moved without its driver (a wait, a window,
     a delegation somebody else finished)."""

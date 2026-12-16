@@ -830,7 +830,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
                      "decision", "hold", "adopt", "outside", "confirm", "worktree", "planner",
                      "build", "land", "freeze", "base", "gds6", "publish", "check",
                      "request", "unlock", "dep", "workers", "reconcile", "verify",
-                     "scope-checkout", "scope-prune"}
+                     "scope-checkout", "scope-prune", "awaiting-integrate"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 
@@ -3469,3 +3469,79 @@ def test_cli_board_reads_the_cut_mark(monkeypatch):
     assert [r["id"] for r in board.ready("E")] == ["s1"] and board.ready_cut("E") == "W"
     board.ready("E")
     assert board.ready_cut("E") == ""
+
+
+# --------------------------------------------------------------------------- #
+# awaiting-integrate (claunch-0d6c2, sched th-e8db67 m-42746270)
+# --------------------------------------------------------------------------- #
+def test_awaiting_integrate_is_removed_by_integrate_whatever_the_answer(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    L = milestone.LABEL_AWAITING_INTEGRATE
+    # a failing candidate: the label was there, integrate takes it off
+    b.rows["s1"]["labels"].append(L)
+    out = _integrate(b, repo, BOTH_FAIL)
+    assert out["result"] == "failed" and L not in b.rows["s1"]["labels"]
+    # a held scope (partial): taken off too
+    b.rows["s1"]["labels"].append(L)
+    out = _integrate(b, repo, BOTH_PASS, partial=True)
+    assert out["result"] == "held" and L not in b.rows["s1"]["labels"]
+    # merged: taken off and the scope closed
+    b.rows["s1"]["labels"].append(L)
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["result"] == "merged" and b.rows["s1"]["status"] == "closed"
+    assert L not in b.rows["s1"]["labels"]
+
+
+def test_awaiting_integrate_is_kept_on_a_stale_integrate(repo, monkeypatch):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    L = milestone.LABEL_AWAITING_INTEGRATE
+    b.rows["s1"]["labels"].append(L)
+
+    def fake_run(cmd, checkout, timeout):
+        # the integration branch moves while the candidate test runs
+        git(repo["wt"], "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "--allow-empty", "-m", "moved")
+        return None
+
+    monkeypatch.setattr(milestone, "_run_candidate_tests", fake_run)
+    out = _integrate(b, repo, BOTH_PASS)
+    assert out["result"] == "stale" and L in b.rows["s1"]["labels"]
+
+
+def test_mark_candidates_awaiting_labels_only_candidate_scopes():
+    b = milestone_board()
+    L = milestone.LABEL_AWAITING_INTEGRATE
+    milestone.assign(b, NAME, "s1", "w1")
+    # s1 reported after its assignment: candidate; s2 is assigned too, no report yet
+    b.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    out = milestone.mark_candidates_awaiting(b, NAME)
+    assert out == {"labeled": ["s1"], "already": []}
+    assert L in b.rows["s1"]["labels"] and L not in b.rows["s2"]["labels"]
+    again = milestone.mark_candidates_awaiting(b, NAME)
+    assert again == {"labeled": [], "already": ["s1"]}
+
+
+def test_publish_marks_a_scope_branch_only(repo, tmp_path):
+    b = milestone_board()
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "master", str(remote)], check=True)
+    git(repo["main"], "remote", "add", "origin", str(remote))
+    git(repo["main"], "push", "-q", "origin", "master")
+    git(repo["main"], "checkout", "-q", "worker")
+    git(repo["main"], "push", "-q", "origin", "HEAD:refs/heads/scope/s1")
+    planner = {**PLANNER, "remote": "origin"}
+    out = milestone.publish(planner, str(repo["main"]), "scope/s1", board=b)
+    assert out["awaiting_integrate"] == "s1" and "warning" not in out
+    assert milestone.LABEL_AWAITING_INTEGRATE in b.rows["s1"]["labels"]
+    assert milestone.LABEL_AWAITING_INTEGRATE not in b.rows["s2"]["labels"]
+    # the integration publish never marks anything
+    b.rows["s1"]["labels"].remove(milestone.LABEL_AWAITING_INTEGRATE)
+    out2 = milestone.publish({**planner, "integration_branch": "milestone/shelter-M1"},
+                             str(repo["wt"]), "milestone/shelter-M1", integration=True,
+                             board=b)
+    assert "awaiting_integrate" not in out2
+    assert milestone.LABEL_AWAITING_INTEGRATE not in b.rows["s1"]["labels"]
+    assert milestone.LABEL_AWAITING_INTEGRATE not in b.rows["s2"]["labels"]

@@ -145,10 +145,14 @@ from_children:                 # 부모 런 — 자식에게서 받음
   `POST /api/cflow2/definition-update`)이 레이어에서 다시 컴파일한 차트로 바꾸고,
   `to_parent`/`from_children` 도 그 차트에서 읽힌다(파일 mtime 캐시).
 - `window-reclaimed` 를 보낸 뒤에는 같은 대기의 stalled 시계를 처음부터 다시 잰다.
-- `milestone-worker-v2`·`milestone-scope-v2` 는 `to_parent` 를(1200초, decision-wait·hold
-  라벨, worker main 의 배정 대기·범위 런·완료 보고/병합 대기 노드 억제 — scope(call
-  노드) 억제는 call 을 열기 전·닫은 뒤 main 슬롯이 서 있는 틈만 덮고 callee 대기는
-  callee 런의 판정; scope-v2 는 노드 억제 없음 — build 는 구현·시험 노드다),
+- `milestone-worker-v2`·`milestone-scope-v2` 는 `to_parent` 를(1200초, decision-wait·hold·
+  awaiting-integrate 라벨, worker main 의 배정 대기·범위 런·완료 보고/병합 대기 노드 억제 —
+  scope(call 노드) 억제는 call 을 열기 전·닫은 뒤 main 슬롯이 서 있는 틈만 덮고 callee
+  대기는 callee 런의 판정; scope-v2 는 노드 억제 없음 — build 는 구현·시험 노드이며
+  publish 뒤 integrate 대기 중인 워커도 여기 서므로 `awaiting-integrate` 라벨로 억제한다.
+  그 라벨은 워커의 `claunch milestone publish`(scope/<id> 브랜치)가 붙이고 `integrate` 가
+  결과(merged/failed/held/deferred·반려)와 함께 떼며, 이미 떠 있는 후보 범위에는
+  `claunch milestone awaiting-integrate --spec <이름>` 이 붙인다),
   `milestone-scheduler-v2` 는 `from_children`(`deliver: task`, `task: woke`,
   `group-restarts: true`)을 선언한다.
 

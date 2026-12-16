@@ -848,6 +848,10 @@ def test_the_scheduler_wakes_for_the_daemon_s_worker_events():
     scope = chart("milestone-scope-v2").to_parent
     assert scope["stalled"]["after"] == 1200 and "hold" in scope["stalled"]["suppress"]["labels"]
     assert not scope["stalled"]["suppress"]["nodes"]
+    assert "awaiting-integrate" in scope["stalled"]["suppress"]["labels"]
+    assert "awaiting-integrate" in worker["stalled"]["suppress"]["labels"]
+    from claude_launcher.cflow2 import frontend
+    assert "awaiting-integrate" not in frontend.DEFAULT_SUPPRESS_LABELS
 
 
 def test_the_scope_run_picks_up_where_it_stood_after_a_restart():

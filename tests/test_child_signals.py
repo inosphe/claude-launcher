@@ -56,9 +56,11 @@ def _clean(monkeypatch):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     executors.register(None)
     ss._run_waits.clear()
+    ss.forget_labels()
     yield
     executors.register(None)
     ss._run_waits.clear()
+    ss.forget_labels()
 
 
 def _compile(src: str) -> ir.Chart:
@@ -163,6 +165,7 @@ def test_the_bundled_milestone_declarations():
     worker = layers.load("milestone-worker-v2", ".")
     assert set(worker.to_parent["signals"]) >= {"stalled", "error", "gone", "restarted",
                                                 "result-ready", "window-reclaimed"}
+    assert "awaiting-integrate" in worker.to_parent["stalled"]["suppress"]["labels"]
     assert worker.to_parent["stalled"]["after"] == 1200.0
     assert set(worker.to_parent["stalled"]["suppress"]["nodes"]) == {
         "await-scope", "scope", "report"}
@@ -170,6 +173,8 @@ def test_the_bundled_milestone_declarations():
     assert scope.to_parent["stalled"]["after"] == 1200.0
     assert "hold" in scope.to_parent["stalled"]["suppress"]["labels"]
     assert scope.to_parent["stalled"]["suppress"]["nodes"] == []
+    assert set(scope.to_parent["stalled"]["suppress"]["labels"]) == {
+        "decision-wait", "hold", "awaiting-integrate"}
     sched = layers.load("milestone-scheduler-v2", ".")
     assert sched.from_children["deliver"] == "task"
     assert sched.from_children["task"] == "woke"
@@ -379,6 +384,7 @@ def test_a_default_label_suppresses_stalled(home, monkeypatch):
     assert row.get("suppressed") is True
     assert ss.transition({"state": "working"}, row) is None
     labels["m-1.2"] = ["scope"]
+    ss.forget_labels()
     row = _row(app, "w1", _rw("w1", ["build"], 5000.0, issue="m-1.2"))
     assert not row.get("suppressed")
     assert ss.transition({"state": "working"}, row) == "stalled"
@@ -811,4 +817,110 @@ def test_the_worker_main_at_scope_or_report_is_suppressed_on_real_charts(tmp_pat
                                    "issue": "m-1.3"})
             assert row["state"] == "stalled" and row.get("suppressed") is True, node
     finally:
+        ss.clear_run_wait("w1")
+
+
+# --------------------------------------------------------------------------- #
+# awaiting-integrate (sched th-e8db67 m-42746270): label read at the board
+# --------------------------------------------------------------------------- #
+def _board_labels(monkeypatch, table, *, fail=False):
+    from claude_launcher import milestone
+
+    seen = []
+
+    class Board:
+        def __init__(self, cwd=None):
+            self.cwd = cwd
+
+        def show(self, issue):
+            seen.append(issue)
+            if fail:
+                raise milestone.MilestoneError("board unreadable")
+            return {"id": issue, "labels": list(table.get(issue, []))}
+
+    monkeypatch.setattr(milestone, "CliBoard", Board)
+    return seen
+
+
+def test_a_label_on_the_issue_suppresses_only_when_declared_in_the_run(tmp_path, monkeypatch):
+    ss.forget_labels()
+    seen = _board_labels(monkeypatch, {"m-1.3": ["awaiting-integrate"]})
+    _milestone_worker_at_scope(tmp_path)
+    app = {"manager": _Manager(w1=_LiveSess("w1", cwd=str(tmp_path), parent="lead",
+                                            quiet=5000.0))}
+    try:
+        rw = {"cwd": str(tmp_path), "scope": "w1", "driver": "w1", "wait": ["x@1"],
+              "wait_names": ["build"], "wait_nodes": ["build"], "since": 0.0,
+              "idle_for": 5000.0, "restarted": False, "issue": "m-1.3"}
+        row = _row(app, "w1", rw)
+        assert row["state"] == "stalled" and row.get("suppressed") is True
+        assert seen == ["m-1.3"]
+        # the labels are cached: a second summary does not ask the board again
+        _row(app, "w1", rw)
+        assert seen == ["m-1.3"]
+        # the default (a run with no declaration) does not suppress this label
+        plain = tmp_path / "plain"
+        (plain / ".claunch" / "workflows" / "v2").mkdir(parents=True)
+        _start(plain, "cflow: 2\nname: p\nnodes: {a: {prompt: A}}\nbody: a\n")
+        app2 = {"manager": _Manager(w1=_LiveSess("w1", cwd=str(plain), parent="lead",
+                                                 quiet=5000.0))}
+        row2 = _row(app2, "w1", {**rw, "cwd": str(plain)})
+        assert row2["state"] == "stalled" and not row2.get("suppressed")
+    finally:
+        ss.forget_labels()
+
+
+def test_an_unreadable_board_does_not_suppress(tmp_path, monkeypatch):
+    ss.forget_labels()
+    _board_labels(monkeypatch, {}, fail=True)
+    _milestone_worker_at_scope(tmp_path)
+    app = {"manager": _Manager(w1=_LiveSess("w1", cwd=str(tmp_path), parent="lead",
+                                            quiet=5000.0))}
+    try:
+        row = _row(app, "w1", {"cwd": str(tmp_path), "scope": "w1", "driver": "w1",
+                               "wait": ["x@1"], "wait_names": ["build"],
+                               "wait_nodes": ["build"], "since": 0.0, "idle_for": 5000.0,
+                               "restarted": False, "issue": "m-1.3"})
+        assert row["state"] == "stalled" and not row.get("suppressed")
+    finally:
+        ss.forget_labels()
+
+
+def test_a_worker_waiting_at_build_with_the_label_is_not_told_and_without_it_is(
+        tmp_path, monkeypatch):
+    """The worker's main at scope (call open), the callee at build idle for
+    20 minutes: with `awaiting-integrate` on the scope nothing is told; an
+    integrate that fails removes the label and the next check with fresh
+    labels tells."""
+    from claude_launcher import milestone
+    from claude_launcher.daemon import cflow2_clock
+
+    ss.forget_labels()
+    table = {"m-1.3": ["scope", "awaiting-integrate"]}
+    _board_labels(monkeypatch, table)
+    callee = _milestone_worker_at_scope(tmp_path)
+    lead = _LiveSess("lead", cwd=str(tmp_path), busy=True)
+    w1 = _LiveSess("w1", cwd=str(tmp_path), parent="lead", quiet=0.0)
+    mgr = _LiveManager(lead=lead, w1=w1)
+    clock = cflow2_clock.Cflow2Clock(mgr, poll=5, probe_runner=None, threaded=False,
+                                     renudge_interval=0.0, child_stall_after=1200.0)
+    clock.scan(now=T0 + 10)
+    clock.scan(now=T0 + 10 + 1200)
+    rw = ss.run_wait("w1", ttl=1e9)
+    assert rw["scope"] == callee and rw["wait_nodes"] == ["build"]
+    sclock = ss.StateClock({"manager": mgr},
+                           summarize_fn=lambda a, n: ss.summarize(a, n,
+                                                                  run=lambda name, c: {}))
+    try:
+        ss.set_run_wait("w1", {**rw, "idle_for": 1300.0})
+        assert sclock.scan() == []               # labeled: no stalled notice
+        # integrate ran and failed: the label is gone; after the cache TTL the
+        # same wait tells
+        table["m-1.3"] = ["scope"]
+        ss.forget_labels()
+        due = sclock.scan()
+        assert [(d[0], d[1], d[2]) for d in due] == [("lead", "w1", "stalled")]
+        assert due[0][3]["on"]["id"] == "build" and due[0][3]["run_issue"] == "m-1.3"
+    finally:
+        ss.forget_labels()
         ss.clear_run_wait("w1")

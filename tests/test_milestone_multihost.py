@@ -178,11 +178,14 @@ def test_the_cli_publishes_and_integrates_by_worker_ref(hosts, monkeypatch, caps
                               str(hosts["worker"]), "--branch", "scope/s1", "--json"])
     assert args.func(args) == 0
     assert f'"ref": "{sha} @ origin/scope/s1"' in capsys.readouterr().out
+    # claunch-0d6c2: the worker's scope publish put awaiting-integrate on s1
+    assert milestone.LABEL_AWAITING_INTEGRATE in b.rows["s1"]["labels"]
     args = parser.parse_args(["milestone", "integrate", "s1", "--spec", NAME, "--worktree",
                               str(hosts["wt"]), "--worker-sha", sha, "--base-sha",
                               hosts["head"], "--worker-ref", "scope/s1"])
     assert args.func(args) == 0
     assert capsys.readouterr().out.startswith("s1: merged ")
+    assert milestone.LABEL_AWAITING_INTEGRATE not in b.rows["s1"]["labels"]
 
 
 def test_an_assignment_to_another_host_names_its_sub_lead_and_the_host():
