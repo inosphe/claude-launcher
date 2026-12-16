@@ -471,21 +471,42 @@ def leftover_line(left) -> str:
     return "자식 남음: pid " + ", ".join(str(p) for p in left)
 
 
+#: The most leftover processes one parent signal names (the rest only
+#: counted): the line is typed into the parent's terminal and thread.
+LEFTOVER_NAMES = 3
+#: Longest command line a leftover line carries; longer ones are cut with an
+#: ellipsis marker (the line can carry paths or tokens).
+LEFTOVER_CMDLINE = 160
+
+
+def _cut_cmdline(text: str) -> str:
+    text = " ".join(str(text or "").split())
+    if len(text) <= LEFTOVER_CMDLINE:
+        return text
+    return text[: LEFTOVER_CMDLINE - 1].rstrip() + "…"
+
+
 def leftover_processes_line(procs) -> str:
     """The line for the processes a memory reclaim left alive, as the
-    window's leftover record describes them (pid, image name, command head;
-    claunch-brdp5). ``procs`` are :func:`window.describe_process` answers or
-    bare pids."""
+    window's leftover record describes them (pid, image name, command line
+    cut to :data:`LEFTOVER_CMDLINE`; at most :data:`LEFTOVER_NAMES` named,
+    the rest counted; claunch-brdp5). ``procs`` are
+    :func:`window.describe_process` answers or bare pids."""
+    items = list(procs or [])
     parts = []
-    for p in procs or []:
+    for p in items[:LEFTOVER_NAMES]:
         if isinstance(p, dict):
             text = f"pid {p.get('pid')} {p.get('name') or '?'}"
             if p.get("cmdline"):
-                text += f" ({p['cmdline']})"
+                text += f" ({_cut_cmdline(p['cmdline'])})"
         else:
             text = f"pid {p}"
         parts.append(text)
-    return "leftover: " + "; ".join(parts)
+    line = "leftover: " + "; ".join(parts)
+    more = len(items) - len(parts)
+    if more > 0:
+        line += f"; +{more} more"
+    return line
 
 
 def holder_notice(holder: dict, pct: float, left=()) -> str:

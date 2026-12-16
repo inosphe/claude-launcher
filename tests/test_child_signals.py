@@ -710,6 +710,15 @@ def test_window_reclaimed_carries_the_leftover_processes_by_pid_and_name(tmp_pat
     (text,) = boss.delivered
     assert "leftover: pid 4321 gtest.exe (gtest.exe --gtest_filter=*)" in text
     assert "자식 남음" not in text
+    # command lines are cut and the number of named processes is bounded
+    from claude_launcher.daemon import memory_guard as mg
+
+    long_cmd = "gtest.exe " + "--gtest_filter=" + "x" * 400
+    many = [{"pid": i, "name": f"p{i}.exe", "cmdline": long_cmd} for i in range(1, 6)]
+    line = mg.leftover_processes_line(many)
+    assert "pid 1 p1.exe (gtest.exe --gtest_filter=" in line
+    assert "x" * 300 not in line and "…" in line
+    assert "pid 4" not in line and "+2 more" in line
     # without a leftover record the plain pid line stays
     child2 = _WSess("w1", str(tmp_path), parent="boss")
     boss2 = _WSess("boss", str(tmp_path))
