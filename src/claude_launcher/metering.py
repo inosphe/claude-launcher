@@ -627,6 +627,134 @@ def cache_hit_ratio(record: dict) -> Optional[float]:
     return round(int(cached) / total, 4)
 
 
+#: Upper bound on the first-token wait (ms) that is counted as waiting in a
+#: call's active time. A burst provider answers with ``stream=True`` but
+#: buffers the generated tokens and flushes them at once; the generation
+#: window alone is then a sliver of the call and the rate it gives is inflated.
+#: Only the part of the first-token wait beyond this cap is added back to the
+#: generation window (claunch-7tehu, user decision d-burst). A call whose first
+#: token came within the cap keeps its value unchanged.
+TTFT_CAP_MS = 3000
+
+#: The same cap in seconds.
+TTFT_CAP_S = TTFT_CAP_MS / 1000.0
+
+#: Cumulative window (s) over which the web UI's TPS is aggregated: tokens
+#: produced inside it divided by the time calls were active inside it, so the
+#: gaps where the harness runs local tools without an LLM request are left out
+#: of the denominator (claunch-7tehu). The old two-second window was too short
+#: for sessions that make many short LLM turns.
+TPS_WINDOW_S = 30.0
+
+
+def _generation_window_s(record: dict) -> Optional[float]:
+    """The generation window ``record`` measured, in seconds, or ``None``.
+
+    Decided from the record's own shape, not from ``tps`` being present, so a
+    record written before the window was measured on its own is read by the
+    same rule: ``generation_ms`` when written, otherwise the difference of
+    ``total_ms`` and ``ttft_ms`` when that difference establishes a window
+    (:func:`_timed_generation`). A whole-body answer and an answer whose
+    content arrived in one read have no generation window and return ``None``.
+    """
+    if not record.get("stream") or not _timed_generation(record):
+        return None
+    ms = record.get("generation_ms")
+    if ms is None:
+        total, ttft = record.get("total_ms"), record.get("ttft_ms")
+        if total is None or ttft is None:
+            return None
+        try:
+            ms = float(total) - float(ttft)
+        except (TypeError, ValueError):
+            return None
+    try:
+        ms = float(ms)
+    except (TypeError, ValueError):
+        return None
+    return ms / 1000.0 if ms > 0 else None
+
+
+def active_seconds(record: dict) -> Optional[float]:
+    """The seconds of ``record``'s call that a TPS denominator counts.
+
+    A call is active for its generation window plus the part of its first-token
+    wait beyond :data:`TTFT_CAP_MS` -- ``gen_s + max(0, ttft - 3000ms)``, the
+    same as ``total - min(ttft, 3000ms)``. A call whose first token came within
+    the cap therefore keeps its generation window (its old value); a burst
+    provider's over-cap wait is added back. A whole-body call has no first
+    token and no generation window to separate, so its whole duration is the
+    active time -- the same basis ``tps_total`` already used.
+
+    ``None`` when the record gives neither a window nor a duration. Read from
+    the fields the record always carried, so an old record is read by the same
+    rule with no migration.
+    """
+    gen = _generation_window_s(record)
+    if gen is None:
+        total = record.get("total_ms")
+        try:
+            total = float(total)
+        except (TypeError, ValueError):
+            return None
+        return total / 1000.0 if total > 0 else None
+    ttft = record.get("ttft_ms")
+    excess = 0.0
+    if ttft is not None:
+        try:
+            excess = max(0.0, (float(ttft) - TTFT_CAP_MS) / 1000.0)
+        except (TypeError, ValueError):
+            excess = 0.0
+    return gen + excess
+
+
+def corrected_generation_tps(record: dict) -> Optional[float]:
+    """``record``'s tokens per second with the burst TTFT cap applied.
+
+    ``output_tokens / active_seconds(record)``. For TTFT 5s, generation 0.1s
+    and 100 tokens the raw generation rate is 1000 tok/s and this is
+    100 / 2.1 = 47.62 tok/s; for TTFT at or below 3000ms it equals the raw
+    generation rate. A record with no output count or no measurable active
+    time gives ``None``.
+    """
+    out = record.get("output_tokens")
+    if not out:
+        return None
+    active = active_seconds(record)
+    if active is None or active <= 0:
+        return None
+    return round(int(out) / active, 2)
+
+
+def window_tps(records: Iterable[dict], *, now: Optional[datetime] = None) -> tuple:
+    """``(tps, calls)`` over the calls of ``records`` inside :data:`TPS_WINDOW_S`.
+
+    Tokens of the calls that ended in the window divided by their active
+    seconds: the gaps between calls (the harness running local tools without
+    an LLM request) never enter the denominator because only each call's own
+    active time is summed. Calls with no output count or no active time are
+    left out of both halves. ``(None, 0)`` when no call qualifies.
+    """
+    tokens = 0
+    active = 0.0
+    n = 0
+    for rec in records:
+        if not _in_window(rec, now, TPS_WINDOW_S):
+            continue
+        out = rec.get("output_tokens")
+        if not out or int(out) <= 0:
+            continue
+        secs = active_seconds(rec)
+        if secs is None or secs <= 0:
+            continue
+        tokens += int(out)
+        active += secs
+        n += 1
+    if not n or active <= 0:
+        return None, 0
+    return round(tokens / active, 2), n
+
+
 def _timed_generation(record: dict) -> bool:
     """Whether the window behind ``record``'s generation rate was worth dividing by.
 
@@ -1028,6 +1156,7 @@ def session_summary(
     that already knows both; left out, the clock and the config file answer.
     ``index`` is a :func:`snapshot` the caller already took.
     """
+    all_recs = (snapshot() if index is None else index).get(session) or []
     recs = recent(session, limit=SUMMARY_WINDOW, index=index)
     if not recs:
         return None
@@ -1037,6 +1166,10 @@ def session_summary(
     # Records arrive oldest first, so a newest one that is out of the window
     # puts every one of them out of it: one test answers both questions.
     window = [r for r in recs if _in_window(r, now, max_age)] if max_age else recs
+    # The cumulative 30s window reads the whole session tail, not the ten-call
+    # rolling window above: short turns can make many more than ten calls in
+    # 30 seconds, and the window is bounded in time, not in call count.
+    agg_tps, agg_calls = window_tps(all_recs, now=now) if window else (None, 0)
     out = {
         "ts": last.get("ts"),
         "model": last.get("model"),
@@ -1051,6 +1184,9 @@ def session_summary(
         "max_age_s": int(max_age) if max_age else None,
         "window": len(window),
         "upstream": last.get("upstream"),
+        "tps_window": agg_tps,
+        "tps_window_s": TPS_WINDOW_S,
+        "tps_window_calls": agg_calls,
     }
     if not window:
         # Every rate field is present and empty rather than missing, so a
@@ -1197,8 +1333,13 @@ LIVE_STALE_S = 3.0
 #: was 360s, and the longest whole-body (never-streaming) call was 459.7s.
 LIVE_SILENT_MAX_S = 1800.0
 
-#: The window the live rate is taken over, in seconds.
-LIVE_RATE_WINDOW_S = 2.0
+#: The window the live rate is taken over, in seconds: the cumulative window
+#: :data:`TPS_WINDOW_S`. The old two-second window measured only a single
+#: turn's tail; a session that makes many short LLM turns read nothing at all
+#: between them. The rate divides the tokens produced inside this window by
+#: the time calls were active inside it (see :meth:`LiveBoard.flush`), so a
+#: harness running local tools without a request adds neither.
+LIVE_RATE_WINDOW_S = TPS_WINDOW_S
 
 #: Tokens per character before a session has a finished call to calibrate on.
 LIVE_TOKENS_PER_CHAR = 0.25
@@ -1221,6 +1362,34 @@ def live_file(fingerprint: str, session: str) -> Path:
     return live_dir() / f"{_live_key(session)}@{fingerprint}.json"
 
 
+def _bins_from_intervals(intervals, floor: float, now: float) -> Dict[float, float]:
+    """Seconds of the union of ``intervals`` in each :data:`LIVE_BIN_S` bin.
+
+    Overlapping spans count once (the union is the time a call was active),
+    and each span is clipped to ``[floor, now]``. Keys match the bin stamps
+    the token bins use (multiples of ``LIVE_BIN_S``, rounded to milliseconds).
+    """
+    merged: List[list] = []
+    for pair in sorted((max(s, floor), min(e, now)) for s, e in intervals if e > s):
+        if pair[1] <= pair[0]:
+            continue
+        if merged and pair[0] <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], pair[1])
+        else:
+            merged.append([pair[0], pair[1]])
+    out: Dict[float, float] = {}
+    for start, end in merged:
+        t = round((start - start % LIVE_BIN_S), 3)
+        while t < end:
+            bs = max(start, t)
+            be = min(end, t + LIVE_BIN_S)
+            if be > bs:
+                key = round(t, 3)
+                out[key] = min(LIVE_BIN_S, out.get(key, 0.0) + (be - bs))
+            t = round(t + LIVE_BIN_S, 3)
+    return out
+
+
 class LiveBoard:
     """The calls one shim is forwarding now, per session, and their output bins.
 
@@ -1239,7 +1408,7 @@ class LiveBoard:
     def _state(self, session: str) -> dict:
         st = self._sessions.get(session)
         if st is None:
-            st = {"calls": {}, "bins": {}, "dirty": True}
+            st = {"calls": {}, "bins": {}, "intervals": [], "dirty": True}
             self._sessions[session] = st
         return st
 
@@ -1249,11 +1418,38 @@ class LiveBoard:
         st = self._state(meter.session)
         now = self._clock()
         st["calls"][id(meter)] = {"meter": meter, "seen": 0, "since": now,
-                                  "moved": now}
+                                  "moved": now, "ended": None, "first": None}
         st["dirty"] = True
 
+    def _active_interval(self, call: dict, now: float) -> Optional[tuple]:
+        """The call's active span so far, as ``(start, end)`` wall-clock seconds.
+
+        Active time is ``total - min(ttft, TTFT_CAP_S)``: from the first token
+        (or from ``since + cap`` while still waiting past the cap) to the end
+        of the call. A call waiting less than the cap has produced no active
+        span yet; a call that waited past the cap is active from the cap
+        onward, which is the burst-provider correction applied live.
+        """
+        since = call["since"]
+        end = call["ended"] if call.get("ended") is not None else now
+        first = call.get("first")
+        wait = (first - since) if first is not None else max(0.0, end - since)
+        start = since + min(max(0.0, wait), TTFT_CAP_S)
+        if end <= start:
+            return None
+        return (start, end)
+
     def _take(self, st: dict, call: dict, ratio: float, now: float) -> None:
-        delta = call["meter"].out_chars - call["seen"]
+        meter = call["meter"]
+        if call.get("first") is None and meter.first_token is not None:
+            # The meter's own clocks are monotonic: the wait it measured maps
+            # onto the board's wall clock from the call's start, so a chunk
+            # that arrived between two flushes still dates the first token.
+            wait = None
+            if meter.started is not None:
+                wait = max(0.0, meter.first_token - meter.started)
+            call["first"] = min(now, call["since"] + wait) if wait is not None else now
+        delta = meter.out_chars - call["seen"]
         if delta <= 0:
             return
         call["seen"] += delta
@@ -1269,11 +1465,17 @@ class LiveBoard:
         from a ``finally``).
         """
         st = self._sessions.get(meter.session or "")
-        call = st["calls"].pop(id(meter), None) if st else None
+        call = st["calls"].get(id(meter)) if st else None
         if call is None:
             return
+        now = self._clock()
         ratio = self._ratio.get(meter.session, LIVE_TOKENS_PER_CHAR)
-        self._take(st, call, ratio, self._clock())
+        self._take(st, call, ratio, now)
+        call["ended"] = now
+        interval = self._active_interval(call, now)
+        if interval:
+            st["intervals"].append(interval)
+        st["calls"].pop(id(meter), None)
         st["dirty"] = True
         out = (record or {}).get("output_tokens")
         if isinstance(out, int) and out > 0 and meter.out_chars >= LIVE_CALIBRATE_MIN_CHARS:
@@ -1316,16 +1518,23 @@ class LiveBoard:
                 st["dirty"] = True
             floor = now - LIVE_SPAN_S
             st["bins"] = {t: v for t, v in st["bins"].items() if t >= floor}
+            st["intervals"] = [iv for iv in st["intervals"] if iv[1] > floor]
             if not st["calls"] and not st["dirty"]:
                 # Nothing to write. The bins stay until they age out of the
                 # span: the next call's file is written from this state, and
                 # forgetting it here would drop the previous call from the
                 # chart the moment the next one began (an agent's calls are
                 # seconds apart, between its tool runs).
-                if not st["bins"]:
+                if not st["bins"] and not st["intervals"]:
                     del self._sessions[session]
                 continue
             calls = [c for c in st["calls"].values()]
+            intervals = list(st["intervals"])
+            for call in calls:
+                interval = self._active_interval(call, now)
+                if interval:
+                    intervals.append(interval)
+            active_bins = _bins_from_intervals(intervals, floor, now)
             doc = {
                 "session": session,
                 "fingerprint": self.fingerprint,
@@ -1343,6 +1552,12 @@ class LiveBoard:
                 "model": next((c["meter"].model for c in calls if c["meter"].model), None),
                 "bin_s": LIVE_BIN_S,
                 "bins": [[t, round(v, 2)] for t, v in sorted(st["bins"].items())],
+                # Active seconds per bin: the union of the in-flight and
+                # recent calls' active spans (claunch-7tehu). The live reader
+                # divides the tokens in the window by this, so a gap where the
+                # harness ran a local tool stays out of the denominator.
+                "active": [[t, round(v, 3)] for t, v in sorted(active_bins.items())
+                           if v > 0],
                 "tokens_per_char": ratio,
             }
             path = live_file(self.fingerprint, session)
@@ -1426,8 +1641,9 @@ def live_summary(
     since: Optional[float] = None
     model = None
     bins: Dict[float, float] = {}
+    active: Dict[float, float] = {}
     for doc in docs:
-        doc_tokens = _window_tokens(doc.get("bins") or [], now)
+        doc_tokens = _window_sum(doc.get("bins") or [], now)
         if _doc_inflight(doc, now, doc_tokens):
             inflight += int(doc.get("inflight") or 0)
             waiting += int(doc.get("waiting") or 0)
@@ -1440,6 +1656,11 @@ def live_summary(
             except (TypeError, ValueError, IndexError):
                 continue
             bins[t] = bins.get(t, 0.0) + v
+        for t, secs in _doc_active_bins(doc, now).items():
+            # Several shims serving one session may have calls active at the
+            # same moment; the active time of a bin is wall-clock time, so the
+            # union (at most one bin wide) is taken rather than a sum.
+            active[t] = max(active.get(t, 0.0), min(LIVE_BIN_S, secs))
     n = max(1, int(round(span / LIVE_BIN_S)))
     last = now - now % LIVE_BIN_S
     series = []
@@ -1448,12 +1669,15 @@ def live_summary(
         series.append(round(bins.get(t, 0.0) / LIVE_BIN_S, 1))
     # The bin holding ``now`` is still filling, so the window ends at ``now``
     # and starts LIVE_RATE_WINDOW_S before it; a bin that only partly overlaps
-    # the window contributes its overlapping share.
-    recent_tokens = _window_tokens(bins.items(), now)
-    rate = round(recent_tokens / LIVE_RATE_WINDOW_S, 1)
+    # the window contributes its overlapping share. The denominator is the
+    # calls' active seconds in that window, not the wall window itself: gaps
+    # where the harness runs local tools without a request add nothing.
+    recent_tokens = _window_sum(bins.items(), now)
+    active_s = _window_sum(active.items(), now)
+    rate = round(recent_tokens / active_s, 1) if active_s > 0 else 0.0
     if not inflight:
         state = "idle"
-    elif waiting >= inflight and not recent_tokens:
+    elif waiting >= inflight:
         state = "waiting"
     else:
         state = "streaming"
@@ -1466,6 +1690,7 @@ def live_summary(
         "rate": rate,
         "estimated": True,
         "window_s": LIVE_RATE_WINDOW_S,
+        "active_s": round(active_s, 2),
         "bin_s": LIVE_BIN_S,
         "series": series,
     }
@@ -1477,15 +1702,16 @@ def live_summary(
     return out
 
 
-def _window_tokens(bins, now: float, window: float = LIVE_RATE_WINDOW_S) -> float:
-    """Estimated tokens whose bin overlaps ``[now - window, now]``.
+def _window_sum(bins, now: float, window: float = LIVE_RATE_WINDOW_S) -> float:
+    """Bin values whose bin overlaps ``[now - window, now]``.
 
-    A bin holds the output seen from its start to the end of its slot (for the
-    bin still filling, to ``now``), so a bin that only partly overlaps the
+    A bin holds the quantity seen from its start to the end of its slot (for
+    the bin still filling, to ``now``), so a bin that only partly overlaps the
     window contributes the overlapping share of its count. Summing whole bins
     that merely touch the window reads up to one slot more than the window it
     names -- a steady 200 tok/s stream read at a mid-slot ``now`` came out at
-    250 (claunch-v4jgh).
+    250 (claunch-v4jgh). Used for both the token bins and the active-second
+    bins, so the numerator and denominator cover the same span.
     """
     floor = now - window
     total = 0.0
@@ -1505,6 +1731,48 @@ def _window_tokens(bins, now: float, window: float = LIVE_RATE_WINDOW_S) -> floa
         if overlap > 0:
             total += v * (overlap / covered)
     return total
+
+
+def _window_tokens(bins, now: float, window: float = LIVE_RATE_WINDOW_S) -> float:
+    """Estimated tokens whose bin overlaps ``[now - window, now]``."""
+    return _window_sum(bins, now, window)
+
+
+def _doc_active_bins(doc: dict, now: float) -> Dict[float, float]:
+    """Active seconds per bin of one live file.
+
+    New files carry ``active`` (the union of the active spans, written by
+    :meth:`LiveBoard.flush`). A file from an older shim has no active record;
+    its token bins are the only evidence, and each occupied slot up to ``now``
+    is read as its active time -- the fallback keeps an old live file readable
+    by the same cumulative rule with no rewrite.
+    """
+    out: Dict[float, float] = {}
+    raw = doc.get("active")
+    if isinstance(raw, list):
+        for pair in raw:
+            try:
+                t, v = float(pair[0]), float(pair[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if v > 0:
+                out[t] = out.get(t, 0.0) + min(LIVE_BIN_S, v)
+        if out:
+            return out
+        # A new file flushed at the very instant its first token arrived has
+        # no elapsed active span yet; its token bins are the evidence that a
+        # call is active, the same fallback an old file uses.
+    for pair in doc.get("bins") or []:
+        try:
+            t = float(pair[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if t > now:
+            continue
+        covered = min(LIVE_BIN_S, max(0.0, now - t))
+        if covered > 0:
+            out[t] = out.get(t, 0.0) + covered
+    return out
 
 
 def _doc_inflight(doc: dict, now: float, tokens: float) -> int:
@@ -1544,10 +1812,13 @@ def _doc_activity(doc: dict, now: float) -> tuple:
 
     The same two readings :func:`live_summary` takes, for one file alone: a
     file whose shim stopped writing has nothing in flight, and the rate is
-    the window's tokens over :data:`LIVE_RATE_WINDOW_S`.
+    the window's tokens over the window's active seconds.
     """
-    tokens = _window_tokens(doc.get("bins") or [], now)
-    return _doc_inflight(doc, now, tokens), tokens / LIVE_RATE_WINDOW_S
+    bins = doc.get("bins") or []
+    tokens = _window_sum(bins, now)
+    active_s = _window_sum(_doc_active_bins(doc, now).items(), now)
+    rate = tokens / active_s if active_s > 0 else 0.0
+    return _doc_inflight(doc, now, tokens), rate
 
 
 def live_groups(live: Dict[str, List[dict]], now: Optional[float] = None) -> Dict[str, dict]:
@@ -1594,13 +1865,15 @@ def _parallel_brief(group: dict, session: str) -> dict:
     rates = group["rates"]
     calls = group.get("calls") or {}
     n = len(rates)
-    total = group["total"]
     order = sorted(rates, key=lambda name: (name != session, -rates[name], name))
     counts = [int(calls.get(name, 0)) for name in order]
+    # The total is the sum of the per-session figures as the brief reports
+    # them, so the parts always add up to the total a reader is shown.
+    shown_total = sum(round(rates[name], 1) for name in order)
     return {
         "sessions": n,
-        "total": round(total, 1),
-        "mean": round(total / n, 1) if n else 0.0,
+        "total": round(shown_total, 1),
+        "mean": round(shown_total / n, 1) if n else 0.0,
         "calls": sum(counts),
         "counts": counts,
         "by_session": [

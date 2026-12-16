@@ -59,6 +59,7 @@ function node(tag, cls, text) {
 }
 const dom = {
   "term-tps": node("span", "badge tps hidden"),
+  "term-tps-state": node("span", "badge tps-state hidden"),
   "term-tps-overlay": node("div", "hidden"),
   "terminal": node("div", ""),
 };
@@ -71,7 +72,9 @@ const ctx = {};
 new Function(
   "exports", "el", "$", "api", "sessionsCache", "currentName", "railOpen", "tpsSparkline",
   consts + ["fmtAge", "modelShort", "terminalOnScreen", "tpsFmt", "tpsAgeSecs", "ttftFmt",
-   "tpsLatencyText", "tpsAvgLatencyText", "tpsSecs", "tpsLiveText", "tpsCacheText", "tpsText",
+   "tpsRateInfo", "tpsLatencyText", "tpsAvgLatencyText", "tpsSecs", "tpsLiveText",
+   "tpsCacheText", "tpsText", "tpsStateText", "tpsTtftBaseline", "tpsWaitBaselineText",
+   "tpsSpan", "tpsWorkingText", "tpsAwaiting",
    "tpsTooltip", "tpsStaleClass", "termUsageSelectors", "termUsageRead", "termUsageLine",
    "termUsageLabel", "termUsageParts",
    "renderTermTps"].map(slice).join("\n") + `
@@ -132,7 +135,7 @@ const anthropic = {
   s.tps = { tps: 41.3, counted: true, model: "claude-opus", age_s: 3 };
   ctx.render();
   check("with a throughput reading the usage is the last area",
-        overlay.kids.map((k) => k.className), ["term-tps-last", "term-usage"]);
+        overlay.kids.map((k) => k.className), ["term-tps-rate", "term-usage"]);
 
   // One read per selector per TTL; a second session of the profile shares it.
   ctx.line({ name: "s2", profile: "nc", harness: "claude" });

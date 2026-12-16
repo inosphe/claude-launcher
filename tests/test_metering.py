@@ -1542,11 +1542,11 @@ def test_the_rail_line_folds_and_the_overlay_is_two_stacked_areas():
     js = (static / "app.js").read_text(encoding="utf-8")
     rail = re.search(r"^#session-list \.rail-tps \{([^}]*)\}", css, re.M)
     assert rail and "flex: 1 1 auto" in rail.group(1) and "min-width: 0" in rail.group(1)
-    assert "#term-tps-overlay .term-tps-live + .term-tps-last" in css  # divider, both present
-    assert ("#term-tps-overlay .term-tps-live,\n#term-tps-overlay .term-tps-last {"
+    assert "#term-tps-overlay .term-tps-rate + .term-tps-state" in css  # divider, both present
+    assert ("#term-tps-overlay .term-tps-rate,\n#term-tps-overlay .term-tps-state {"
             in css)  # the shared column rule
-    assert 'el("div", "term-tps-live")' in js and 'el("div", "term-tps-last")' in js
-    assert "if (!parts.live) lastBox.appendChild" in js  # the big number moves with the mode
+    assert 'el("div", "term-tps-rate")' in js and 'el("div", "term-tps-state")' in js
+    assert "const rateBox = rateHas ?" in js  # the rate block stays while state changes
 
 
 def test_web_page_draws_an_idle_session_as_none_rather_than_its_last_number():
@@ -1816,7 +1816,10 @@ def test_two_shims_serving_one_session_add_up(home):
     a.flush()
     b.flush()
     live = metering.live_summary("s1", now=clock.t)
-    assert live["inflight"] == 2 and live["rate"] == 10.0
+    # Two parallel 40 tok/s calls: 20 tokens over the 0.25s active span the
+    # two shims share is 80 tok/s; the denominator is active time, not the
+    # 30s window (claunch-7tehu).
+    assert live["inflight"] == 2 and live["rate"] == 80.0
 
 
 def test_openai_chunks_count_content_reasoning_and_tool_arguments():
@@ -1968,8 +1971,11 @@ def test_the_hostile_wait_is_the_last_object_the_overlay_is_drawing():
     assert 'const ms = Date.parse((s && s.last_activity_at) || "");' in js
     assert 'if (secs < 10) return "working";' in js
     assert "return `working ${tpsSpan(secs)}`;" in js
-    # The overlay's two branches both draw it.
-    assert js.count("working ? workingText :") == 2
+    # The state reading is one function, with local work drawn from the
+    # session's stamp, and the overlay draws its state block from that.
+    assert "function tpsStateText(s, t, compact) {" in js
+    assert js.count("tpsWorkingText(s)") >= 1
+    assert 'el("div", "term-tps-state")' in js
 
 
 def test_a_keystroke_prompt_is_the_fault_record_and_not_a_screen_parse():
@@ -1988,14 +1994,19 @@ def test_a_keystroke_prompt_is_the_fault_record_and_not_a_screen_parse():
     js = (static / "app.js").read_text(encoding="utf-8")
     assert "function tpsAwaiting(s) {" in js
     assert 'if (!f || !f.active || f.resolved_by !== "input") return null;' in js
-    # Both overlay branches name it before either of the other readings.
-    assert js.count("awaitingText ? awaitingText.text :") == 2
+    # The state reading names the prompt before any other state, and the
+    # overlay draws its state block from that; the badge hover carries the
+    # same awaiting title.
+    assert "function tpsStateText(s, t, compact) {" in js
+    assert "if (awaiting) return awaiting.text;" in js
+    assert "const awaitingText = typeof tpsAwaiting === \"function\" ? tpsAwaiting(s) : null;" in js
+    assert 'stateBadge.title = awaiting ? awaiting.title : tpsTooltip(t);' in js
     # The live branch had no tooltip at all; the prompt's hover is what
     # needed one. It is assigned every pass with the empty string included:
     # a prompt that was answered must take its hover with it, and the earlier
     # `if (parts.title) ...` form left the last one standing (peer review,
     # claunch-xzaza.1).
-    assert 'overlay.title = parts.title || "";' in js
+    assert "overlay.title = parts.title" in js and "\n        : \"\";" in js
 
 
 def _two_sessions_streaming(clock, fp="fp", other_fp=None):
@@ -2294,3 +2305,161 @@ def test_build_app_registers_the_live_prune(home):
     # Shutdown hooks are wrapped to time them; the wrapper keeps the name.
     assert "_stop_live_prune" in [h.__name__ for h in app.on_shutdown]
     assert app["live_prune"] == {"task": None}
+
+
+# --------------------------------------------------------------------------- #
+# cumulative window and burst TTFT cap (claunch-7tehu)
+# --------------------------------------------------------------------------- #
+def test_burst_provider_ttft_cap_example():
+    """TTFT 5s, generation 0.1s, 100 tokens: the raw generation rate is 1000
+    tok/s; the 2s of first-token wait beyond the 3000ms cap is active time, so
+    100 / (0.1 + 2.0) = 47.62 tok/s."""
+    rec = _rec(stream=True, ttft_ms=5000, generation_ms=100, total_ms=5100,
+               output_tokens=100, tps=1000.0, tps_total=19.61)
+    assert metering.TTFT_CAP_MS == 3000
+    assert metering.active_seconds(rec) == 2.1
+    # The same span as total - min(ttft, cap): 5.1s - 3.0s.
+    assert metering.active_seconds(rec) == pytest.approx(
+        rec["total_ms"] / 1000 - min(rec["ttft_ms"], metering.TTFT_CAP_MS) / 1000)
+    assert metering.corrected_generation_tps(rec) == 47.62
+
+
+def test_burst_ttft_cap_leaves_ordinary_calls_unchanged():
+    """A first token within 3000ms keeps the generation window it measured."""
+    for ttft in (0, 500, 2999, 3000):
+        rec = _rec(stream=True, ttft_ms=ttft, generation_ms=100,
+                   total_ms=ttft + 100, output_tokens=100, tps=1000.0)
+        assert metering.active_seconds(rec) == 0.1
+        assert metering.corrected_generation_tps(rec) == 1000.0
+    # Just over the cap: only the excess is added.
+    over = _rec(stream=True, ttft_ms=3001, generation_ms=100,
+                total_ms=3101, output_tokens=100)
+    assert metering.active_seconds(over) == pytest.approx(0.101)
+    assert metering.corrected_generation_tps(over) == 990.1
+
+
+def test_old_records_are_read_by_the_same_rule_without_migration():
+    """A record written before ``generation_ms`` existed carries ``total_ms``
+    and ``ttft_ms``; their difference is the generation window."""
+    old = _rec(stream=True, ttft_ms=5000, total_ms=5100, output_tokens=100)
+    assert "generation_ms" not in old
+    assert metering.active_seconds(old) == 2.1
+    assert metering.corrected_generation_tps(old) == 47.62
+    old_ok = _rec(stream=True, ttft_ms=2000, total_ms=2100, output_tokens=100)
+    assert metering.active_seconds(old_ok) == 0.1
+    assert metering.corrected_generation_tps(old_ok) == 1000.0
+
+
+def test_whole_body_and_unmeasurable_calls():
+    """No first token to split off: the whole call is the active time, the
+    same basis ``tps_total`` used. A record with nothing to divide gives None."""
+    whole = _rec(stream=False, ttft_ms=None, ttfb_ms=1800, total_ms=2000,
+                 output_tokens=100, tps=None, tps_total=50.0)
+    assert metering.active_seconds(whole) == 2.0
+    assert metering.corrected_generation_tps(whole) == 50.0
+    assert metering.active_seconds({}) is None
+    assert metering.corrected_generation_tps({"output_tokens": 0}) is None
+    assert metering.corrected_generation_tps(
+        {"stream": True, "output_tokens": 5, "generation_ms": 0,
+         "ttft_ms": 1000}) is None
+
+
+def test_window_tps_aggregates_short_turns_and_excludes_local_tool_gaps():
+    """The 30-second window sums tokens and active seconds of the calls in it;
+    the 20-second gap between two calls (a local tool run) is in neither half."""
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    a = _rec(ts=_ago(25), stream=True, ttft_ms=3000, generation_ms=1000,
+             total_ms=4000, output_tokens=20)
+    b = _rec(ts=_ago(5), stream=True, ttft_ms=2000, generation_ms=1000,
+             total_ms=3000, output_tokens=40)
+    burst = _rec(ts=_ago(2), stream=True, ttft_ms=5000, generation_ms=100,
+                 total_ms=5100, output_tokens=100)
+    outside = _rec(ts=_ago(45), stream=True, ttft_ms=1000, generation_ms=1000,
+                   total_ms=2000, output_tokens=100)
+    empty = _rec(ts=_ago(1), stream=True, ttft_ms=1000, generation_ms=1000,
+                 total_ms=2000, output_tokens=0)
+    tps, calls = metering.window_tps([a, b, burst, outside, empty], now=now)
+    # 160 tokens over (1.0 + 1.0 + 2.1) = 4.1s of active time.
+    assert tps == 39.02 and calls == 3
+    assert metering.TPS_WINDOW_S == 30.0
+    assert metering.LIVE_RATE_WINDOW_S == metering.TPS_WINDOW_S
+    assert metering.window_tps([], now=now) == (None, 0)
+
+
+def test_session_summary_carries_the_cumulative_window_fields(home):
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    metering.append("fp1", _rec(session="s1", ts=_ago(12), stream=True,
+                                ttft_ms=2000, generation_ms=1000,
+                                total_ms=3000, output_tokens=30, tps=30.0,
+                                tps_total=10.0))
+    metering.append("fp1", _rec(session="s1", ts=_ago(2), stream=True,
+                                ttft_ms=5000, generation_ms=100,
+                                total_ms=5100, output_tokens=100, tps=1000.0,
+                                tps_total=19.61))
+    got = metering.session_summary("s1", now=now)
+    # The last call's own fields keep their old meanings: `tps` is the
+    # whole-call rate `reported_tps` always returned, and `ttft_ms` the wait.
+    assert got["tps"] == 19.61
+    assert got["ttft_ms"] == 5000
+    # The cumulative window adds its own fields: 130 tokens over 3.1s active.
+    assert got["tps_window"] == 41.94
+    assert got["tps_window_s"] == 30.0
+    assert got["tps_window_calls"] == 2
+
+
+def test_live_active_seconds_exclude_a_local_tool_gap(home):
+    """After a finished call, 20s of local tool work adds no active bin, so
+    the next short call's rate is not diluted by the gap."""
+    clock = _Clock(1000.0)
+    board = metering.LiveBoard("fp", clock=clock)
+    m = _streaming_meter("s1")
+    board.begin(m)
+    clock.t += 1.0
+    m.chunk(_delta("x" * 400))         # 100 tokens over ~1s of active time
+    m.finish()
+    board.end(m, {"output_tokens": 100})
+    board.flush()
+    clock.t += 20.0                     # local tool work: no call in flight
+    board.flush()
+    live = metering.live_summary("s1", now=clock.t)
+    # 100 tokens over the call's active second, not over the 21s since it began.
+    assert live["rate"] == 100.0
+    assert live["active_s"] == 1.0
+
+
+def test_live_reader_adds_only_the_burst_wait_beyond_the_cap(home):
+    clock = _Clock(1000.0)
+    board = metering.LiveBoard("fp", clock=clock)
+    m = _streaming_meter("s1")
+    # A burst provider: first token arrives 5s into the call.
+    m.first_token = m.started + 5.0
+    board.begin(m)
+    clock.t += 5.5
+    m.chunk(_delta("x" * 40))          # 10 tokens
+    board.flush()
+    doc = json.loads(metering.live_file("fp", "s1").read_text(encoding="utf-8"))
+    # Active span is [since + 3.0s cap, now 5.5s] = 2.5s; raw generation
+    # half a second would have read 20 tok/s instead of 4.
+    assert doc["active"] == [[1003.0, 0.5], [1003.5, 0.5], [1004.0, 0.5],
+                             [1004.5, 0.5], [1005.0, 0.5]]
+    live = metering.live_summary("s1", now=clock.t)
+    assert live["active_s"] == 2.5
+    assert live["rate"] == 4.0
+
+
+def test_old_live_file_without_active_uses_its_token_bins(home):
+    """A live file from a shim that predates ``active`` is read without a
+    rewrite: occupied token slots stand in for the active time."""
+    now = 1003.0
+    doc = {"session": "s1", "fingerprint": "fp", "updated": now, "inflight": 1,
+           "waiting": 0, "since": now - 3.0, "moved": now, "model": "m",
+           "bin_s": metering.LIVE_BIN_S,
+           "bins": [[1000.0, 50.0], [1000.5, 50.0]], "tokens_per_char": 0.25}
+    live = metering.live_summary("s1", now=now, docs=[doc])
+    # Two full slots (1.0s) are active; 100 tokens / 1.0s = 100 tok/s.
+    assert live["active_s"] == 1.0
+    assert live["rate"] == 100.0
