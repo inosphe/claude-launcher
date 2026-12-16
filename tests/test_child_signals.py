@@ -573,6 +573,34 @@ def test_a_daemon_restart_groups_each_parent_s_children_in_one_block(tmp_path, m
     assert "children:" not in single and "child: x1" in single
 
 
+def test_a_respawn_is_told_at_once_not_queued_in_the_settle_window(tmp_path, monkeypatch):
+    """s1433-bl review (2): only a daemon restart groups; a person's respawn
+    (or resume) goes to the parent now even while a settle window is open."""
+    _start(tmp_path, "cflow: 2\nname: t\nnodes: {a: {prompt: A}}\nbody: a\n", scope="w1")
+    _start(tmp_path, "cflow: 2\nname: t\nnodes: {a: {prompt: A}}\nbody: a\n", scope="w2")
+    boss = _RSess("boss", str(tmp_path))
+    w1 = _RSess("w1", str(tmp_path), parent="boss")
+    w1.relaunch_kind = "respawn"
+    w2 = _RSess("w2", str(tmp_path), parent="boss")
+    rmgr = _RManager(boss, w1, w2)
+    monkeypatch.setattr(child_restart, "_group_window", lambda: 30.0)
+    hook = child_restart.respawn_hook(rmgr)
+
+    async def scenario():
+        # a daemon-restart notice of another child opens the settle window
+        assert child_restart.tell(rmgr, "w2", child_restart.WHY_DAEMON_RESTART)
+        assert boss.delivered == [] and len(child_restart._PENDING) == 1
+        hook(w1)
+        # the respawn is delivered now while the restart sits in the window
+        assert len(boss.delivered) == 1
+        assert "event: child-restarted" in boss.delivered[0]
+        assert "child: w1" in boss.delivered[0] and "why: respawn" in boss.delivered[0]
+        assert len(child_restart._PENDING) == 1
+        assert all(it["name"] == "w2" for it in child_restart._PENDING)
+
+    asyncio.run(scenario())
+
+
 def test_the_settle_window_delays_no_other_signal(tmp_path, monkeypatch):
     for n in ("w1", "w2"):
         _start(tmp_path, "cflow: 2\nname: t\nnodes: {a: {prompt: A}}\nbody: a\n", scope=n)
