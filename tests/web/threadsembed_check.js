@@ -249,7 +249,7 @@ const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
   assert.strictEqual(posts.length, 1, 'a click posts once');
   assert.strictEqual(posts[0].u, `/api/threads/${hostTid}/messages/m-00000010/cards/5`);
   assert.deepStrictEqual(posts[0].body, {action: 'pick', option: 'a', round: 3});
-  assert.ok(g1.textContent.includes('기록했습니다: JSON') && g1.textContent.includes('이전 선택 b'),
+  assert.ok(g1.textContent.includes('기록했습니다: JSON') && g1.textContent.includes('이전 선택 SQLite'),
             `the card says what was recorded (got ${g1.textContent})`);
   assert.ok(g1.byClass('th-gds6-pick')[0].textContent.includes('선택됨'), 'the card is redrawn with the new pick');
 

@@ -20,7 +20,12 @@
      5. a confirmed decision draws the same rows with no button;
      6. while a pick is on its way every row button is disabled, the pressed
         one is aria-busy and a second press posts nothing; a failure gives
-        the buttons back and says why, and the next press posts again.
+        the buttons back and says why, and the next press posts again;
+     7. a 403 (an agent's press, no card) says so as an error and gives the
+        buttons back; a 409 whose round moved on redraws the card from the
+        card it carries and says so (claunch-lmw1x). A recorded pick names
+        the previous pick by its label, and a card gds6 could not answer
+        shows a question its read carried.
    Every check is an assert, so a wrong DOM or colour fails as an
    AssertionError and is not read as a harness timeout.
 */
@@ -56,10 +61,15 @@ const ANSWERED = {
   question: "캐시 위치", options: [{ id: "a", label: "세션별", consequence: "충돌이 없다" }, { id: "b", label: "전역" }],
   pick: { option: "a", by: "person:kim" }, chosen: { option: "a", source: "person" }, link: "",
 };
+/* A card gds6 could not answer. The daemon's failed_card carries no question
+   today; the client draws one when a read does (claunch-lmw1x). */
+const FAILED = {
+  gds6: { ws: "ws1", run: "run-1", key: "d3" }, status: "missing", why: "gone", question: "남은 질문", link: "",
+};
 const CONVO = {
   thread: THREAD,
   messages: [{ id: "m-00000001", seq: 1, author: "session", text: "결정 요청", at: "2026-12-16T00:00:00+00:00",
-               embed_cards: [OPEN, ANSWERED] }],
+               embed_cards: [OPEN, ANSWERED, FAILED] }],
 };
 
 /* The pick endpoint holds each request until the test releases it. */
@@ -159,10 +169,10 @@ function read(page) {
       document.body.append(host);
       globalThis.TalkPane.mount(host, "s1", { mode: "threads", api: (p, o) => fetch(p, o) });
     });
-    await until(() => page.evaluate(() => document.querySelectorAll("#probe-host .th-embed-gds6").length === 2),
-                "the two gds6 cards drew");
+    await until(() => page.evaluate(() => document.querySelectorAll("#probe-host .th-embed-gds6").length === 3),
+                "the three gds6 cards drew");
 
-    let [open, answered] = await read(page);
+    let [open, answered, failed] = await read(page);
 
     // 1. Head, then the question on its own line.
     assert.ok(open.headText.includes("gds6 설계 결정"), `the head names the kind: ${open.headText}`);
@@ -212,6 +222,11 @@ function read(page) {
     assert.notEqual(chosen.border, other.border, `the confirmed border is its own (${chosen.border})`);
     assert.notEqual(chosen.shadow, pick.shadow, "confirmed and picked edges differ");
 
+    // A failed card keeps run/key in its head and shows a question it was given.
+    assert.ok(failed.headText.includes("run-1 / d3"), `the failed card's head names run/key: ${failed.headText}`);
+    assert.equal(failed.qText, "남은 질문", "a failed card shows the question its read carried");
+    assert.equal(failed.buttons, 0, "a failed card has no buttons");
+
     // 6. A pick in flight: everything disabled, the pressed row busy, a second press posts nothing.
     await page.getByRole("button", { name: "CSV", exact: true }).click();
     await until(() => posts.length === 1, "the pick was posted");
@@ -241,6 +256,29 @@ function read(page) {
     [open] = await read(page);
     assert.ok(open.rows[0].cls.includes("th-gds6-picked"), "the redrawn card marks the new pick");
     assert.ok(!open.resultErr, "a recorded pick is not drawn as an error");
+    assert.ok(open.result.includes("이전 선택 SQLite을 바꿈"), `the previous pick is named by its label: ${open.result}`);
+
+    // 7. An agent's press (403, no card): the card says so and gives the buttons back.
+    await page.getByRole("button", { name: "CSV", exact: true }).click();
+    await until(() => posts.length === 3, "the third pick was posted");
+    pending(403, { error: "forbidden" });
+    await until(async () => (await read(page))[0].result.includes("에이전트 세션은 이 카드를 누를 수 없습니다."),
+                "the 403 was shown");
+    [open] = await read(page);
+    assert.ok(open.resultErr, "the 403 is drawn as an error");
+    assert.ok(open.rows.every((r) => !r.disabled && r.busy !== "true"), "the 403 gives the buttons back");
+
+    // 8. A round that moved on (409 with the fresh card): redrawn on the new round, asked again.
+    await page.getByRole("button", { name: "CSV", exact: true }).click();
+    await until(() => posts.length === 4, "the fourth pick was posted");
+    pending(409, { state: "open", round: 4, card: { ...OPEN, round: 4, pick: null } });
+    await until(async () => (await read(page))[0].round === "회차 4", "the card was redrawn on the new round");
+    [open] = await read(page);
+    assert.ok(open.result.includes("회차가 바뀌었습니다 (지금 회차 4)"), `the 409 says the round moved: ${open.result}`);
+    assert.ok(open.resultErr, "the 409 is drawn as an error");
+    assert.equal(open.buttons, 3, "the redrawn open decision can be pressed again");
+    assert.ok(open.rows.every((r) => !r.disabled && !r.cls.includes("th-gds6-picked")),
+              "the redrawn card has no pick and nothing disabled");
 
     assert.deepEqual(errors, [], `no page errors: ${errors.join("; ")}`);
     console.log("ok");
