@@ -533,3 +533,51 @@ def test_capture_failure_writes_no_partial_snapshot(home, tmp_path, monkeypatch)
             await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_quick_fork_inherits_parent_snapshot_and_keeps_tool_surface(
+    home, tmp_path
+):
+    """A fork copies the parent's conversation, so it must keep the settings
+    surface that conversation used even if template.env changed meanwhile."""
+    from claude_launcher import spawn, transcripts
+
+    profile = profile_mod.create("work")
+    credentials.save_token(profile, "token-1")
+    template.set_env({TS: "false", SE: "eco"})
+    parent = _sdef(tmp_path, name="origin")
+    snapshot = harness_mod.settings_snapshot_for(parent)
+    parent = replace(parent, settings_snapshot=snapshot)
+    _argv, parent_env, _cwd = harness_mod.build_command(parent, restoring=True)
+
+    conversation = "11111111-2222-3333-4444-555555555555"
+    parent_dict = {**parent.to_dict(), "conversation_id": conversation}
+    where = transcripts.project_dir(
+        profile_mod.require("work").config_dir, str(parent_dict["cwd"])
+    )
+    where.mkdir(parents=True, exist_ok=True)
+    (where / f"{conversation}.jsonl").write_text("{}", encoding="utf-8")
+
+    # The template changes after the parent's first launch, before the fork.
+    template.set_env({TS: "true", SE: "legacy"})
+    policy = spawn.SpawnPolicy.load()
+    child = spawn.check(policy, {"fork": True}, parent=parent_dict, depth=0)
+    assert child["settings_snapshot"]["env"][TS] == "false"
+    assert child["settings_snapshot"]["env"][SE] == "eco"
+    child_sdef = harness_mod.normalize(
+        SessionDef.from_dict({**child, "name": "origin-qf1", "parent": "origin"})
+    )
+    _argv, child_env, _cwd = harness_mod.build_command(child_sdef, restoring=True)
+    assert child_env[TS] == parent_env[TS] == "false"
+    assert child_env[SE] == parent_env[SE] == "eco"
+    # The copy owns its snapshot record; changing it cannot alter the parent's.
+    child["settings_snapshot"]["env"][TS] = "mutated"
+    assert snapshot["env"][TS] == "false"
+
+    # An ordinary spawn is a new session and does not inherit the snapshot;
+    # a fork of a parent with no snapshot has nothing to inherit yet.
+    plain = spawn.check(policy, {}, parent=parent_dict, depth=0)
+    assert "settings_snapshot" not in plain
+    unsnapped = {k: v for k, v in parent_dict.items() if k != "settings_snapshot"}
+    legacy_fork = spawn.check(policy, {"fork": True}, parent=unsnapped, depth=0)
+    assert "settings_snapshot" not in legacy_fork

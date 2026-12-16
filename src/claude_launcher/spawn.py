@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -543,6 +544,7 @@ def check(
 
     if request.get("fork"):
         _fork_parents_conversation(child, parent, request)
+        _inherit_fork_settings_snapshot(child, parent)
 
     return child
 
@@ -821,6 +823,21 @@ def _on_disk(parent: dict) -> bool:
     return transcripts.exists(
         prof.config_dir, conversation, str(parent.get("cwd") or "")
     )
+
+
+def _inherit_fork_settings_snapshot(child: dict, parent: dict) -> None:
+    """A forked conversation keeps the parent's frozen settings surface.
+
+    A quick-fork copies the parent's conversation (and the tool calls that
+    depend on its MCP surface), so it must launch with the settings env the
+    parent froze on its first launch even when template or profile env changed
+    since. A parent without a snapshot (pre-upgrade, or not yet captured)
+    leaves the child to capture the live settings on its own first launch;
+    auth and runtime keys are not part of the snapshot.
+    """
+    snapshot = parent.get("settings_snapshot")
+    if isinstance(snapshot, dict):
+        child["settings_snapshot"] = deepcopy(snapshot)
 
 
 def _fork_parents_conversation(child: dict, parent: dict, request: dict) -> None:
