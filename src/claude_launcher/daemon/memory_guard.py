@@ -172,21 +172,129 @@ def admission_refusal(action: str, *, fresh: bool = False,
 # --------------------------------------------------------------------- #
 
 
-def _children_map() -> Dict[int, List[int]]:
-    """``{ppid: [pid, ...]}`` of every process this platform lists."""
+def _tree_children(entries) -> Dict[int, List[int]]:
+    """``{ppid: [pid, ...]}`` from ``[(pid, ppid, born), ...]``.
+
+    A child born before its listed parent is a pid the parent's entry was
+    reused for, not a descendant, and is left out (claunch-iw67w). ``born``
+    is None when unreadable -- the child is kept rather than guessed away."""
+    born = {pid: b for pid, _, b in entries if b is not None}
+    kids: Dict[int, List[int]] = {}
+    for pid, ppid, b in entries:
+        pb = born.get(ppid)
+        if b is not None and pb is not None and b < pb:
+            continue
+        kids.setdefault(ppid, []).append(pid)
+    return kids
+
+
+def _win_process_snapshot() -> list:
+    """``[(pid, ppid, born), ...]`` for every process on Windows, read from a
+    Toolhelp32 snapshot and ``GetProcessTimes`` (no psutil: the daemon's tool
+    environment has none, claunch-iw67w). ``born`` is the creation time in
+    100 ns FILETIME ticks, None when it cannot be read. Empty when the
+    snapshot cannot be taken."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+        ]
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+    except Exception:  # noqa: BLE001 -- no kernel32: no tree
+        return []
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    invalid = ctypes.c_void_p(-1).value
+    if not snap or snap == invalid:
+        return []
+    out: list = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            pid = int(entry.th32ProcessID)
+            born = None
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if h:
+                created, exited, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+                if k32.GetProcessTimes(h, ctypes.byref(created), ctypes.byref(exited),
+                                       ctypes.byref(kernel), ctypes.byref(user)):
+                    born = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+                k32.CloseHandle(h)
+            out.append((pid, int(entry.th32ParentProcessID), born))
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def _win_children_map() -> Dict[int, List[int]]:
+    return _tree_children(_win_process_snapshot())
+
+
+def _table() -> Tuple[Dict[int, List[int]], Dict[int, Optional[int]]]:
+    """``(children map, birth time by pid)`` for every process this platform
+    lists. A birth time is whatever the platform counts in (psutil's
+    ``create_time`` seconds, the Toolhelp32 FILETIME ticks, the ``/proc``
+    starttime ticks): equal values mean the same process; None is unreadable."""
     from . import sysperf
 
-    kids: Dict[int, List[int]] = {}
     psutil = sysperf._psutil()
     if psutil is not None:
+        entries: list = []
         for proc in psutil.process_iter(["pid", "ppid"]):
             with contextlib.suppress(Exception):
-                kids.setdefault(int(proc.info["ppid"] or 0), []).append(int(proc.info["pid"]))
-        return kids
+                born = None
+                with contextlib.suppress(Exception):
+                    born = proc.create_time()
+                entries.append((int(proc.info["pid"]), int(proc.info["ppid"] or 0), born))
+        return _tree_children(entries), {pid: b for pid, _, b in entries}
+    if sys.platform == "win32":
+        # No psutil and no /proc: Toolhelp32 (claunch-iw67w). Without it the
+        # map was empty and every "tree" was its root alone.
+        entries = _win_process_snapshot()
+        return _tree_children(entries), {pid: b for pid, _, b in entries}
     try:
         names = os.listdir("/proc")
     except OSError:
-        return kids
+        return {}, {}
+    entries = []
     for name in names:
         if not name.isdigit():
             continue
@@ -195,19 +303,35 @@ def _children_map() -> Dict[int, List[int]]:
                 stat = fh.read()
         except OSError:
             continue
-        # The command name may hold spaces and parentheses; the ppid is the
-        # second field after the last ')'.
+        # The command name may hold spaces and parentheses; after the last
+        # ')' come state, ppid, ... and starttime (field 22, rest[19]).
         rest = stat[stat.rfind(")") + 2:].split()
         if len(rest) > 1 and rest[1].isdigit():
-            kids.setdefault(int(rest[1]), []).append(int(name))
-    return kids
+            born = int(rest[19]) if len(rest) > 19 and rest[19].isdigit() else None
+            entries.append((int(name), int(rest[1]), born))
+    return _tree_children(entries), {pid: b for pid, _, b in entries}
+
+
+def _children_map() -> Dict[int, List[int]]:
+    """``{ppid: [pid, ...]}`` of every process this platform lists."""
+    return _table()[0]
+
+
+def _same(born: Dict[int, Optional[int]], first: Dict[int, Optional[int]], p: int) -> bool:
+    """Is pid ``p`` in ``born`` still the process ``first`` recorded for it?
+    A pid missing from the snapshot, with another birth time, or with a birth
+    time unreadable in either reading (None) is not: identity that cannot be
+    confirmed is never acted on (claunch-iw67w review (a))."""
+    if p not in born or p not in first:
+        return False
+    return born[p] is not None and first[p] is not None and born[p] == first[p]
 
 
 def process_tree(pid: int) -> List[int]:
     """``pid`` and every descendant, parents first."""
     if pid <= 0:
         return []
-    kids = _children_map()
+    kids = _table()[0]
     out: List[int] = []
     todo = [pid]
     seen = set()
@@ -238,27 +362,103 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def end_tree(pid: int, *, grace: float = KILL_GRACE) -> int:
+def end_tree_report(pid: int, *, grace: float = KILL_GRACE) -> Tuple[int, List[int]]:
     """SIGTERM ``pid`` and its descendants, then SIGKILL what is left after
-    ``grace`` seconds. Returns how many processes were signalled. Blocking:
-    run it off the event loop."""
+    ``grace`` seconds. Reads the tree once more after the kill: a descendant
+    spawned meanwhile is killed too, and what is still alive is answered as
+    ``left`` -- ``(signalled, left)``. Only ``pid`` and its descendants are
+    ever included; this process is never one of them.
+
+    Each pid is remembered with its birth time from the first snapshot, and
+    the SIGKILL and the re-read act on a pid only while it is still that
+    process: Windows reuses pids quickly, and a reused root pid's new
+    children are no descendants of this tree (claunch-iw67w review). A root
+    that is gone or now another process ends the re-read: nothing new is
+    added, and only the first tree's survivors are reported. Blocking: run
+    it off the event loop."""
     if pid <= 0 or pid == os.getpid():
-        return 0
-    tree = [p for p in process_tree(pid) if p != os.getpid()]
+        return 0, []
+    me = os.getpid()
+    kids, born = _table()
+    tree: List[int] = []
+    todo = [pid]
+    seen: set = set()
+    while todo:
+        cur = todo.pop(0)
+        if cur in seen or cur == me:
+            continue
+        seen.add(cur)
+        tree.append(cur)
+        todo.extend(kids.get(cur, []))
+    if not tree:
+        return 0, []
+    first: Dict[int, Optional[int]] = {p: born.get(p) for p in tree}
     sent = 0
     for p in tree:
         with contextlib.suppress(OSError):
             os.kill(p, signal.SIGTERM)
             sent += 1
     deadline = time.monotonic() + grace
-    while time.monotonic() < deadline and any(_alive(p) for p in tree):
+    while time.monotonic() < deadline:
+        _k, now = _table()
+        if not any(_same(now, first, p) and _alive(p) for p in tree):
+            break
         time.sleep(0.2)
     kill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    _k, now = _table()
     for p in tree:
-        if _alive(p):
+        if _same(now, first, p) and _alive(p):
             with contextlib.suppress(OSError):
                 os.kill(p, kill)
-    return sent
+    # Read the tree again: descendants whose parent went down mid-kill (or
+    # that were started after the snapshot) are in this one -- only under a
+    # parent that is still the process first seen, and only while the root is.
+    kids2, now = _table()
+    extra: List[int] = []
+    if _same(now, first, pid):
+        root_born = first[pid]
+        todo = [pid]
+        walked: set = set()
+        while todo:
+            cur = todo.pop(0)
+            if cur in walked or not _same(now, first, cur):
+                continue
+            walked.add(cur)
+            for c in kids2.get(cur, []):
+                if c == me or c in seen:
+                    continue
+                cb = now.get(c)
+                if root_born is not None and cb is not None and cb < root_born:
+                    continue
+                seen.add(c)
+                first[c] = cb
+                extra.append(c)
+                with contextlib.suppress(OSError):
+                    os.kill(c, kill)
+                todo.append(c)
+    deadline = time.monotonic() + 1.0
+    while True:
+        _k, now = _table()
+        left = [p for p in seen if _same(now, first, p) and _alive(p)]
+        if not left or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    return sent, left
+
+
+def end_tree(pid: int, *, grace: float = KILL_GRACE) -> int:
+    """SIGTERM ``pid`` and its descendants, then SIGKILL what is left after
+    ``grace`` seconds. Returns how many processes were signalled. Blocking:
+    run it off the event loop."""
+    return end_tree_report(pid, grace=grace)[0]
+
+
+def _ender_report(result) -> Tuple[int, List[int]]:
+    """``(signalled, left)`` from an ender's answer: :func:`end_tree_report`'s
+    pair, or a plain count from an injected ender."""
+    if isinstance(result, tuple):
+        return int(result[0]), list(result[1])
+    return int(result or 0), []
 
 
 # --------------------------------------------------------------------- #
@@ -266,8 +466,14 @@ def end_tree(pid: int, *, grace: float = KILL_GRACE) -> int:
 # --------------------------------------------------------------------- #
 
 
-def holder_notice(holder: dict, pct: float) -> str:
-    """What the holder's session is told when its run was ended."""
+def leftover_line(left) -> str:
+    """The line a reclaim notice carries when descendants stayed alive."""
+    return "자식 남음: pid " + ", ".join(str(p) for p in left)
+
+
+def holder_notice(holder: dict, pct: float, left=()) -> str:
+    """What the holder's session is told when its run was ended. ``left`` are
+    descendants still alive after the kill (claunch-iw67w)."""
     return "\n".join([
         "---",
         "# claunch window: test run ended under memory pressure -- "
@@ -279,6 +485,7 @@ def holder_notice(holder: dict, pct: float) -> str:
         "Its result is not a verdict. Do not rerun it until memory is free "
         "again; new sweeps are refused above "
         f"{min(admit_pct(), KILL_PCT):.0f}%.",
+        *([leftover_line(left)] if left else []),
         "---",
     ])
 
@@ -301,7 +508,7 @@ class MemoryGuardClock:
         self.window = window
         self.manager = manager
         self.poll = poll
-        self._ender = ender or end_tree
+        self._ender = ender or end_tree_report
         self._task: Optional[asyncio.Task] = None
         self._free_hooks: List[Callable[[float], object]] = []
 
@@ -352,23 +559,24 @@ class MemoryGuardClock:
         for holder in self.window.memory_victims():
             pid = int(holder.get("pid") or 0)
             try:
-                count = await asyncio.to_thread(self._ender, pid)
+                count, left = _ender_report(await asyncio.to_thread(self._ender, pid))
             except Exception:  # noqa: BLE001 - the next holder still goes
                 log.exception("memory guard: could not end pid %s", pid)
                 continue
             self.window.evict(holder["grant_id"], end="memory")
             log.warning(
                 "memory guard: %.0f%% memory in use; ended window holder %s "
-                "(%s, session %s, pid %s, %d process(es)): %s",
+                "(%s, session %s, pid %s, %d process(es))%s: %s",
                 pct, holder.get("grant_id"), holder.get("cls"),
                 holder.get("session") or holder.get("requested_by") or "-",
-                pid, count, holder.get("label") or "",
+                pid, count, f", {leftover_line(left)}" if left else "",
+                holder.get("label") or "",
             )
             ended.append(holder)
-            await self._tell(holder, pct)
+            await self._tell(holder, pct, left)
         return ended
 
-    async def _tell(self, holder: dict, pct: float) -> None:
+    async def _tell(self, holder: dict, pct: float, left=()) -> None:
         name = str(holder.get("session") or "")
         if not name or self.manager is None:
             return
@@ -379,4 +587,4 @@ class MemoryGuardClock:
         if getattr(session, "exited", False):
             return
         with contextlib.suppress(Exception):
-            await session.deliver(holder_notice(holder, pct))
+            await session.deliver(holder_notice(holder, pct, left))

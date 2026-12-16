@@ -392,7 +392,10 @@ class SessionMemoryWatch:
         from . import memory_guard
 
         try:
-            memory_guard.end_tree(pid, grace=KILL_GRACE)
+            _sent, left = memory_guard.end_tree_report(pid, grace=KILL_GRACE)
+            if left:
+                log.warning("session memory watch: pid %s ended; %s",
+                            pid, memory_guard.leftover_line(left))
         except Exception:  # noqa: BLE001
             log.exception("session memory watch: could not end pid %s", pid)
 

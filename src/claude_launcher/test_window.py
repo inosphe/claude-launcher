@@ -440,12 +440,12 @@ def _end_own_tree(code: int = 143) -> None:
     tree. On Windows there is no group signal for it; its descendants are
     found by ``psutil`` when it is there."""
     if os.name == "nt":
+        # Descendants by Toolhelp32 (claunch-iw67w): psutil is not in the
+        # daemon's tool environment, so this used to end nothing on Windows.
         with contextlib.suppress(Exception):
-            import psutil  # type: ignore
+            from .daemon import memory_guard
 
-            for child in psutil.Process().children(recursive=True):
-                with contextlib.suppress(Exception):
-                    child.kill()
+            memory_guard.end_tree(os.getpid(), grace=0)
         os._exit(code)
     import signal
 
@@ -518,6 +518,37 @@ def _watch_root(fd: int) -> None:
         _end_own_tree()
 
     threading.Thread(target=watch, name="defer-root-watch", daemon=True).start()
+
+
+def run_command(argv: Sequence[str], env: Optional[Mapping[str, str]] = None) -> int:
+    """Run ``argv`` to its end for ``window run`` and answer its exit code.
+
+    On Windows the command is put in a kill-on-close Job Object (claunch-iw67w).
+    The daemon ends a run at memory pressure by ending the wrapper process;
+    as that process dies the kernel closes the job handle and ends every
+    member -- the command, its children and grandchildren, including those
+    whose parent had already exited and so are not on a ppid chain. Putting
+    the command in the job is best effort: when the OS refuses (an ancestor's
+    job forbids it), the command runs as before and the daemon's tree walk
+    (``memory_guard.end_tree``, Toolhelp32) ends its descendants. When the
+    command exits, the job is closed too, so nothing it started outlives it.
+    On POSIX ``subprocess.run`` as before (the wrapper's own process group
+    is what the daemon ends)."""
+    env = dict(os.environ) if env is None else env
+    if os.name != "nt":
+        return subprocess.run(list(argv), env=env).returncode
+    from .daemon import win_job
+
+    job = win_job.ProcessJob.create()
+    proc = subprocess.Popen(list(argv), env=env)
+    if job is not None and not job.assign(proc.pid):
+        job.close()      # the OS refused: the tree walk ends it instead
+        job = None
+    try:
+        return proc.wait()
+    finally:
+        if job is not None:
+            job.close()
 
 
 def is_runner() -> bool:

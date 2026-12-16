@@ -602,7 +602,7 @@ def _cmd_run(args) -> int:
     started = time.monotonic()
     try:
         try:
-            code = subprocess.run(command, env=grant.child_env()).returncode
+            code = test_window.run_command(command, grant.child_env())
         except FileNotFoundError:
             print(f"window run: command not found: {command[0]}", file=sys.stderr)
             code = 127
