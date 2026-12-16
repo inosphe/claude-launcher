@@ -804,7 +804,10 @@ def _cmd_unlock(args) -> int:
 
 def _cmd_dep(args) -> int:
     """``milestone dep add`` (claunch-1spa0 C2): exit 0 recorded, 1 refused,
-    2 unreachable, 3 gds6 waits on an open run, 64 usage."""
+    2 unreachable, 3 gds6 waits on an open run, 64 usage. ``dep sync``:
+    :func:`_cmd_dep_sync`."""
+    if args.op == "sync":
+        return _cmd_dep_sync(args)
     from . import milestone_gds6, milestone_unlock as mu, planner_scheduler as ps
     from .planner_http import Refused, Unreachable
     err = lambda line: print(line, file=sys.stderr)  # noqa: E731
@@ -815,6 +818,10 @@ def _cmd_dep(args) -> int:
                              ensure_ascii=False, indent=2))
         err(f"{result}: {msg}")
         return mu.DEP_EXIT[result]
+    if not args.scope or not args.blockers:
+        return fail("usage", "dep add: name the scope and the issues it waits on")
+    if args.only or args.apply or args.expect:
+        return fail("usage", "dep add: --scope, --apply and --expect are dep sync's")
     if not args.reason:
         return fail("usage", "dep add: --reason is required (who reads the audit asks why)")
     try:
@@ -861,6 +868,90 @@ def _cmd_dep(args) -> int:
                  f"{', '.join(out['open_runs']) or '-'} — run this again once they are closed")
     _emit(args, {"ok": True, **out}, line)
     return mu.DEP_EXIT["pending"] if out["gds6"] == "pending" else 0
+
+
+def _cmd_dep_sync(args) -> int:
+    """``milestone dep sync`` (claunch-6dyse): the judgement, or with
+    ``--apply`` the records, one line (``--json``: one JSON object) per
+    scope as soon as it is done and a summary last. Exit codes are
+    :mod:`milestone_dep_sync`'s ``EXIT_*``."""
+    from . import milestone_dep_sync as ds, milestone_gds6, planner_scheduler as ps
+    from .planner_http import Unreachable
+    err = lambda line: print(line, file=sys.stderr)  # noqa: E731
+
+    def out(value: dict) -> None:
+        print(json.dumps(value, ensure_ascii=False), flush=True)
+
+    def fail(result: str, msg: str, code: int) -> int:
+        if args.json:
+            out({"kind": "summary", "ok": False, "result": result, "error": msg, "exit": code})
+        err(f"{result}: {msg}")
+        return code
+    if args.scope or args.blockers:
+        return fail("usage", "dep sync takes no scope or blockers (use --scope)", ds.EXIT_USAGE)
+    if args.apply and (not args.reason or not args.expect):
+        return fail("usage", "dep sync --apply: --reason and --expect <digest> are required",
+                    ds.EXIT_USAGE)
+    if args.expect and not args.apply:
+        return fail("usage", "dep sync: --expect goes with --apply", ds.EXIT_USAGE)
+    try:
+        board = _board(args)
+        planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+        sess = _caller_session()
+        conn = milestone_gds6.connection(planner, sess)
+        caller = ps.caller_name(sess)
+    except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
+        return fail("usage", str(exc), ds.EXIT_USAGE)
+
+    def emit(row: dict) -> None:
+        if args.json:
+            out({"kind": "scope", **row})
+        else:
+            print(ds.apply_row_text(row), flush=True)
+    try:
+        if not args.apply:
+            j = ds.judge(board, args.spec, conn=conn, caller=caller, scopes=args.only or None,
+                         reason=args.reason)
+            code = ds.judge_exit(j)
+            if args.json:
+                for r in j["rows"]:
+                    out({"kind": "scope", **r})
+                out({"kind": "summary", "ok": True, "applied": False, "state": j["state"],
+                     "error": j["error"], "digest": j["digest"], **j["summary"], "exit": code})
+            else:
+                print(ds.judge_text(j))
+            return code
+        got = ds.apply(board, args.spec, conn=conn, reason=args.reason, expect=args.expect,
+                       caller=caller, scopes=args.only or None, emit=emit)
+    except ds.Usage as exc:
+        return fail("usage", str(exc), ds.EXIT_USAGE)
+    except ValueError as exc:
+        return fail("usage", str(exc), ds.EXIT_USAGE)
+    except Unreachable as exc:
+        return fail("unreachable", str(exc) or "no answer", ds.EXIT_UNREACHABLE)
+    j = got["judgement"]
+    if got["result"] == "digest_mismatch":
+        msg = (f"the judgement now is {j['digest']}, not {args.expect} — nothing written; "
+               "judge again, show it, and apply the new digest")
+        if not args.json:
+            print(ds.judge_text(j))
+        return fail("digest_mismatch", msg, got["exit"])
+    if got["result"] == "unreachable":
+        return fail("unreachable", f"gds6 prerequisites not read ({j['state']}): "
+                                   f"{j['error'] or '-'} — nothing written", got["exit"])
+    if args.json:
+        out({"kind": "summary", "ok": not got["skipped"], "applied": True, "digest": j["digest"],
+             "recorded": got["recorded"], "skipped": got["skipped"], **j["summary"],
+             "exit": got["exit"]})
+    else:
+        print(f"기록 {len(got['recorded'])}범위, 건너뜀 {len(got['skipped'])}범위 "
+              f"(digest {j['digest']})")
+        if got["skipped"]:
+            print("건너뛴 범위:")
+            for s in got["skipped"]:
+                print(f"  {s['scope']}: {s['result']}" + (f" {s['code']}" if s["code"] else "")
+                      + (f" — {s['error']}" if s["error"] else ""))
+    return got["exit"]
 
 
 def _unlock_stop(args, board, conn: dict, caller: str, session: str, fail) -> int:
@@ -1505,10 +1596,25 @@ def register(sub) -> None:
              "(dry run first) so the design's planned_scope has them. exit 0 recorded, "
              "1 refused (gds6's 400 unknown_prereq/order/cycle: nothing written anywhere), "
              "2 unreachable (nothing written), 3 the board took them and gds6 waits on an "
-             "open run (PREREQ GDS6 PENDING; run it again once the run is closed), 64 usage")
-    s.add_argument("op", choices=("add",))
-    s.add_argument("scope", help="the scope that waits")
-    s.add_argument("blockers", nargs="+", help="the issues it waits on")
+             "open run (PREREQ GDS6 PENDING; run it again once the run is closed), 64 usage. "
+             "`dep sync` (claunch-6dyse): every framed open scope's board prerequisites "
+             "against gds6's; judges only (gds6 dry runs, nothing written) unless --apply. "
+             "Only board->gds6 is recorded; gds6-only prerequisites are reported. exit 0 no "
+             "difference / all recorded, 2 gds6 unreachable, 13 differences found (nothing "
+             "written), 14 some scope could not be compared, 15 --expect digest differs "
+             "(nothing written), 16 some recorded and some skipped, 17 none recorded, 64 usage")
+    s.add_argument("op", choices=("add", "sync"))
+    s.add_argument("scope", nargs="?", default="", help="add: the scope that waits")
+    s.add_argument("blockers", nargs="*", help="add: the issues it waits on")
+    s.add_argument("--scope", dest="only", action="append", default=[],
+                   help="sync: judge only this scope (repeat for more)")
+    s.add_argument("--apply", action="store_true",
+                   help="sync: record the judgement's list (needs --reason and --expect). "
+                        "Run it only once gds6-0qw1.73 (move-after moves back only) has "
+                        "landed; until then a scope gds6 would pull forward is skipped")
+    s.add_argument("--expect", default="",
+                   help="sync --apply: the digest the judgement printed; another judgement "
+                        "now writes nothing")
     s.add_argument("--reason", default="",
                    help="why the scope waits on them (required, 1..500 characters; the "
                         "audit comment and gds6's action record carry it)")
