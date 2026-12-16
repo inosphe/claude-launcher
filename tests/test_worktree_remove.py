@@ -487,8 +487,11 @@ def test_the_admin_entry_taken_is_the_one_whose_gitdir_names_the_checkout(repo, 
     """Two checkouts with one directory name: git names their admin entries
     ``same`` and ``same1``. Removing the second takes the entry whose
     ``gitdir`` file names it, whatever the entry is called, and only it."""
-    first = worktree.create(repo, "same", path=tmp_path / "a" / "same").path
-    second = worktree.create(repo, "same-b", path=tmp_path / "b" / "same").path
+    # under the worktrees root: a recorded checkout goes from there only
+    # (claunch-t9ska.12)
+    base = worktree.worktrees_dir(repo)
+    first = worktree.create(repo, "same", path=base / "a" / "same").path
+    second = worktree.create(repo, "same-b", path=base / "b" / "same").path
     common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir",
                       cwd=repo).strip())
 

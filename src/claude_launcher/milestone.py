@@ -3068,7 +3068,8 @@ class SetupFailed(MilestoneError):
 
 def _checkout(cwd: str, path: str, branch: str, *, purpose: str, start: str = "",
               detach: bool = False, name: str = "", scope: Optional[str] = None,
-              owner: Optional[str] = None, plain: bool = False) -> str:
+              owner: Optional[str] = None, plain: bool = False,
+              named: bool = False) -> str:
     """Make a checkout of the repository of ``cwd`` through
     :func:`worktree.create` (claunch-t9ska.3), the one way claunch makes a
     checkout: the repository's create hook or clone block when it has one,
@@ -3080,7 +3081,11 @@ def _checkout(cwd: str, path: str, branch: str, *, purpose: str, start: str = ""
     makes it with ``git worktree add`` only (a checkout only git reads). A failure of
     a hook or clone block raises :class:`SetupFailed` (the environment, never
     a scope's failure, claunch-7rmck); any other failure
-    :class:`MilestoneError`. Answers the checkout's path."""
+    :class:`MilestoneError`. ``named``: ``path`` is the one a person or the
+    planner gave (``worktree.create``'s ``named_path``, claunch-t9ska.12) --
+    :func:`ensure_worktree` (the integration checkout) and
+    :func:`verify_checkout` only. Answers
+    the checkout's path."""
     from pathlib import Path
 
     from . import worktree as worktree_mod
@@ -3093,7 +3098,8 @@ def _checkout(cwd: str, path: str, branch: str, *, purpose: str, start: str = ""
         made = worktree_mod.create(
             Path(root), name, start=start, path=Path(path) if path else None,
             detach=detach, purpose=purpose, owner=owner, scope=scope, plain=plain,
-            branch=None if detach or branch == name else branch)
+            branch=None if detach or branch == name else branch,
+            named_path=named and bool(path))
     except worktree_mod.WorktreeError as exc:
         cfg = worktree_mod.load_config(Path(root))
         if not plain and (cfg.kind or cfg.error):
@@ -3203,8 +3209,10 @@ def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
                       f"refs/heads/{branch}", check=False).returncode == 0
         # The repository's create hook makes it, as for any claunch worktree:
         # the engine build runs here (claunch-7rmck).
+        # The planner's path as given (I6); one moved beside the repository's
+        # worktrees for a block clone is claunch's choice, not a named one.
         path = _checkout(repo, path, branch, purpose="integration",
-                         start="" if exists else (start or base))
+                         start="" if exists else (start or base), named=not moved_from)
         created = True
     head = _git(path, "rev-parse", "HEAD").stdout.strip()
     return {"worktree": path, "branch": branch, "head": head, "created": created,
@@ -4562,6 +4570,7 @@ def verify_checkout(board, name: str, *, head: str, path: str = "") -> dict:
     if not _git(repo, "cat-file", "-e", f"{head}^{{commit}}", check=False).returncode == 0:
         raise MilestoneError(f"{repo}: no commit {head}")
     branch = verify_branch(name)
+    named = bool(path)  # --path: the person's choice (claunch-t9ska.12)
     if not path:
         root = worktree_mod.repo_root(repo) or Path(repo)
         wdir = worktree_mod.worktrees_dir(Path(root))
@@ -4588,7 +4597,7 @@ def verify_checkout(board, name: str, *, head: str, path: str = "") -> dict:
         if exists:
             _git(repo, "branch", "--force", branch, head)
         path = _checkout(repo, path, branch, purpose="integration",
-                         start="" if exists else head)
+                         start="" if exists else head, named=named)
         before, created = "", True
     now = _git(path, "rev-parse", "HEAD").stdout.strip()
     return {"worktree": path, "branch": branch, "head": now, "moved": before != now,

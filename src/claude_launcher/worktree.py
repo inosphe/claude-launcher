@@ -1675,7 +1675,8 @@ def temp_path(root, kind: str) -> Tuple[str, dict]:
 
     ``kind`` says who made it: ``c`` candidate, ``b`` base, ``l`` landing
     (milestone), ``cb`` changed_tests' base comparison, ``br`` browser_job,
-    ``sr`` sync_local_master's replay."""
+    ``sr`` sync_local_master's replay, ``rs`` reposync's rebase, ``ds``
+    delayed_sweep's checkout (claunch-t9ska.12)."""
     from . import worktree_remove
 
     root = Path(repo_root(str(root)) or root)
@@ -1696,7 +1697,7 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
            detach: bool = False, purpose: str = PURPOSE_SESSION,
            owner: Optional[str] = None, branch: Optional[str] = None,
            scope: Optional[str] = None, plain: bool = False,
-           record: bool = True) -> Worktree:
+           record: bool = True, named_path: bool = False) -> Worktree:
     """Create -- or reuse -- the worktree ``name`` of the repository at ``root``.
 
     Reuse is deliberate: ``--worktree=review`` a second time should return to
@@ -1743,12 +1744,24 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
     by its git registration alone until it moves (claunch-t9ska.15:
     preview_land's scratch trees, test_exec's lease checkout). A ``temp``
     checkout always has one -- its reaper reads it.
+
+    ``named_path`` says ``path`` is where a person or the milestone planner
+    chose to put the checkout (I6), not a place claunch picked: the record
+    keeps ``named_path`` and ``path_named`` -- the path as given, made
+    absolute and normalised, no link resolved -- and
+    :func:`worktree_remove.remove` takes a checkout outside
+    :func:`worktrees_dir` only when it is that path (claunch-t9ska.12,
+    decision m-c6758b1b). Passed by ``milestone.ensure_worktree`` (the integration
+    checkout) and ``milestone.verify_checkout`` alone (a test pins the
+    callers).
     """
     if purpose not in PURPOSES:
         raise WorktreeError(f"purpose must be one of {', '.join(PURPOSES)}, not {purpose!r}")
     if not record and purpose == PURPOSE_TEMP:
         raise WorktreeError("a temp checkout keeps its creation record (the temp reaper reads it)")
     keep_record = record
+    if named_path and path is None:
+        raise WorktreeError("named_path needs the path the caller named")
     if not name and purpose == PURPOSE_TEMP:
         name = secrets.token_hex(3)
     name = validate_name(name)
@@ -1812,6 +1825,9 @@ def create(root: Path, name: str, *, start: str = "", path: Optional[Path] = Non
         "path_explicit": explicit,
         "warnings": warnings,
     }
+    if named_path:
+        record["named_path"] = True
+        record["path_named"] = os.path.abspath(str(path))
     if purpose == PURPOSE_SCOPE:
         record["scope"] = scope or name
     if purpose == PURPOSE_TEMP:

@@ -35,7 +35,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -716,14 +715,16 @@ def _conflicts(worktree: str) -> List[str]:
 def _rebased_tip(p: Plan, scratch: str) -> str:
     """Rebase the local tip onto the upstream in a throwaway detached worktree,
     so neither the checked-out tree nor any other session's tree is touched
-    until the result is known to be whole."""
+    until the result is known to be whole.
+
+    The worktree is a temporary checkout under the worktrees root
+    (:func:`worktree.temp_path`, kind ``rs``), where its removal is allowed
+    (claunch-t9ska.12); ``scratch`` is no longer where it goes."""
     from . import worktree as worktree_mod
     from . import worktree_remove
 
-    os.makedirs(scratch, exist_ok=True)
-    where = tempfile.mkdtemp(prefix="reposync-", dir=scratch)
-    os.rmdir(where)  # worktree.create wants to create it
     root = worktree_mod.repo_root(p.repo) or Path(p.repo)
+    where, _ = worktree_mod.temp_path(root, "rs")
     # through worktree.create (claunch-t9ska.3), git worktree add only: a
     # rebase reads nothing the create hook brings
     try:

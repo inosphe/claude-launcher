@@ -29,6 +29,7 @@ when the stamp the last setup left no longer holds.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import subprocess
@@ -90,6 +91,9 @@ class Slot:
 
 # ---- the slot's checkout ---------------------------------------------------- #
 
+log = logging.getLogger(__name__)
+
+
 def _common_dir(path: Path) -> Optional[Path]:
     try:
         out = reposync.git(str(path), "rev-parse", "--git-common-dir")
@@ -111,18 +115,52 @@ def _remove_tree(path: Path) -> bool:
     a process still maps). Retries briefly where that is common. The walk is
     :func:`worktree_remove.delete_directory` (claunch-t9ska.3): a link inside
     goes as itself, never followed; a directory that is itself a checkout
-    (its own ``.git``) is refused and stays."""
+    (its own ``.git``) is refused and stays. The walk never enters a linked
+    worktree (claunch-t9ska.12): the slot's own ``checkout`` goes first as
+    a worktree (:func:`_remove_slot_checkout`); any other stays."""
     from . import worktree_remove
     from .worktree_clone import links
 
     for _ in range(25 if os.name == "nt" else 1):
-        worktree_remove.delete_directory(path)
+        done = worktree_remove.delete_directory(path)
+        if done.get("nested"):
+            if not _remove_slot_checkout(path, done["nested"]):
+                return False  # a worktree stays inside: refused, not held
+            done = worktree_remove.delete_directory(path)
+            if done.get("nested"):
+                return False
         if not os.path.lexists(path):
             return True
         if links.classify(path) != links.DIR or links.classify(path / ".git") != links.MISSING:
             return False  # refused, not held: waiting changes nothing
         time.sleep(0.2)
     return not os.path.lexists(path)
+
+
+def _remove_slot_checkout(slot_dir: Path, nested: List[str]) -> bool:
+    """Take ``<slot_dir>/checkout`` as the worktree it is when the walk left
+    it (``nested``): :func:`worktree_remove.remove` in its own repository,
+    changes discarded (a slot's checkout is reset with ``clean -fdx`` too).
+    True when it went. Only the slot's own checkout; nothing else nested."""
+    from . import worktree_remove
+
+    checkout = slot_dir / CHECKOUT
+    want = os.path.normcase(os.path.abspath(str(checkout)))
+    others = [p for p in nested if os.path.normcase(os.path.abspath(p)) != want]
+    if others:
+        log.warning("%s stays: it holds a worktree that is not the slot's checkout: %s",
+                    slot_dir, ", ".join(others))
+        return False
+    common = _common_dir(checkout)
+    if common is None or common.name != ".git":
+        log.warning("%s stays: its checkout names no repository to remove it from", slot_dir)
+        return False
+    done = worktree_remove.remove(str(common.parent), checkout, explicit=True, force=True)
+    if done["state"] != worktree_remove.REMOVED:
+        log.warning("%s stays: its checkout was %s (%s): %s", slot_dir, done["state"],
+                    done["code"], done["reason"])
+        return False
+    return True
 
 
 def _remove_foreign(checkout: Path) -> bool:

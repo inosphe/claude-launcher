@@ -347,13 +347,19 @@ def _repo_with_remote(tmp_path: Path) -> Path:
 def _scope_worktree(repo: Path, at: Path, *, owner: str = "", unpushed: bool = False,
                     dirty: bool = False) -> Path:
     """A registered worktree at ``at`` on ``scope/<name>``, as milestone made
-    them under scratch: an owner record when ``owner``, a commit only it holds
-    when ``unpushed``, an untracked file when ``dirty``."""
-    from claude_launcher import worktree as worktree_mod
+    them under scratch before the creation record existed: the legacy owner
+    file in its git admin directory when ``owner`` (a creation record outside
+    the worktrees root is refused since claunch-t9ska.12), a commit only it
+    holds when ``unpushed``, an untracked file when ``dirty``."""
+    import json
+
+    from claude_launcher import worktree_remove
 
     _git(repo, "worktree", "add", "-q", "-b", f"scope/{at.name}", str(at), "master")
     if owner:
-        worktree_mod._write_record(at, {"owner": owner, "purpose": "scope"})
+        admin = worktree_remove._admin(at)
+        (admin / worktree_remove.SCOPE_OWNER).write_text(
+            json.dumps({"session": owner}), encoding="utf-8")
     if unpushed:
         (at / "work.txt").write_text("w\n", encoding="utf-8")
         _git(at, "add", "work.txt")
