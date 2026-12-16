@@ -617,3 +617,60 @@ def test_the_notice_names_the_kept_paths_and_goes_to_the_user_once(home, tmp_pat
 
     assert session == "sz" and text.startswith(f"@{thread_store.USER} ")
     assert "C:/x/scratch/scope-a" in text and "changes" in text
+
+
+def test_a_submodule_in_a_plain_clone_is_no_worktree_and_goes_with_the_tree(home, tmp_path):
+    """Review (f), s1433-bl: a clone under scratch with a submodule. The
+    submodule's ``.git`` file names ``.git/modules/sub``, whose admin holds
+    no ``commondir``: it is an ordinary part of the tree, and the session
+    directory goes."""
+    from claude_launcher.daemon import paths, tree_delete
+
+    sub_src = tmp_path / "subsrc"
+    sub_src.mkdir()
+    _git(sub_src, "init", "-q", "-b", "master")
+    (sub_src / "s.txt").write_text("s\n", encoding="utf-8")
+    _git(sub_src, "add", "s.txt")
+    _git(sub_src, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+         "commit", "-q", "-m", "s")
+    mgr = _manager()
+    _dead(mgr, "sz")
+    clone = _scratch("sz") / "clone"
+    clone.mkdir()
+    _git(clone, "init", "-q", "-b", "master")
+    _git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+         str(sub_src), "sub")
+    assert (clone / "sub" / ".git").is_file()
+    assert tree_delete.find_worktrees(paths.session_dir("sz")) == []
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert not paths.session_dir("sz").exists()
+    assert seen == []
+    assert (sub_src / "s.txt").exists()
+
+
+def test_a_gitdir_file_naming_no_repository_goes_with_the_tree(home, tmp_path):
+    """Review (g): a ``.git`` file whose admin does not exist (a test
+    artefact) names no worktree; the tree goes, in archive and in the trash
+    sweep alike."""
+    from claude_launcher.daemon import paths
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    mgr = _manager()
+    _dead(mgr, "sz")
+    fake = _scratch("sz") / "fake"
+    fake.mkdir()
+    (fake / ".git").write_text(f"gitdir: {tmp_path / 'nowhere' / 'wt'}\n", encoding="utf-8")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert not paths.session_dir("sz").exists() and seen == []
+
+    trash = paths.sessions_trash_root()
+    left = trash / "old.1.2" / "scratch" / "fake"
+    left.mkdir(parents=True)
+    (left / ".git").write_text("gitdir: ../../nowhere\n", encoding="utf-8")
+    assert [p.name for p in sweep_sessions_trash(pid=999999)] == ["old.1.2"]

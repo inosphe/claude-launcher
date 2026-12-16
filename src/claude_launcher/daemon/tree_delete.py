@@ -78,30 +78,42 @@ SHALLOW_ENTRIES = 1000
 UNPUSHED, NO_REPO = "unpushed", "no_repo"
 
 
-def _gitfile(directory: str) -> bool:
-    """``directory/.git`` is a file naming a ``gitdir:`` -- a linked worktree
-    (or a submodule checkout); read without following a link."""
+def _linked_worktree(directory: str) -> bool:
+    """``directory`` is a linked worktree ``git worktree add`` made: its
+    ``.git`` is a file (not a link) naming ``gitdir: <admin>``, and that
+    admin directory holds a ``commondir`` file. A submodule checkout's admin
+    (``<repo>/.git/modules/<name>``) has none, and a ``gitdir:`` file whose
+    admin is gone names no repository: both are ordinary files of the tree
+    (claunch-t9ska.17 review, s1433-bl (f)(g))."""
     dotgit = os.path.join(directory, ".git")
     if links.classify(dotgit) != links.FILE:
         return False
     try:
         with open(dotgit, "r", encoding="utf-8", errors="replace") as fh:
-            return fh.read(16).startswith("gitdir:")
+            text = fh.read(4096).strip()
     except OSError:
         return False
+    if not text.startswith("gitdir:"):
+        return False
+    admin = text[len("gitdir:"):].strip()
+    if not admin:
+        return False
+    if not os.path.isabs(admin):
+        admin = os.path.join(directory, admin)
+    return links.classify(os.path.join(admin, "commondir")) == links.FILE
 
 
 def may_hold_worktree(top) -> bool:
     """Whether ``top`` may hold a linked worktree: a bounded look (at most
-    :data:`SHALLOW_DEPTH` levels, :data:`SHALLOW_ENTRIES` entries) for a
-    ``.git`` file, links not followed. ``True`` also when the bound is hit
+    :data:`SHALLOW_DEPTH` levels, :data:`SHALLOW_ENTRIES` entries) for one
+    (:func:`_linked_worktree`), links not followed. ``True`` also when the bound is hit
     before the look finished -- the caller then takes the careful path."""
     seen = 0
     level = [os.fspath(top)]
     for _depth in range(SHALLOW_DEPTH + 1):
         nxt = []
         for directory in level:
-            if _gitfile(directory):
+            if _linked_worktree(directory):
                 return True
             try:
                 names = os.listdir(directory)
@@ -121,14 +133,14 @@ def may_hold_worktree(top) -> bool:
 
 
 def find_worktrees(top) -> list:
-    """Every directory under ``top`` (``top`` included) holding a ``.git``
-    file -- a linked worktree -- found without following a link and without
+    """Every linked worktree under ``top`` (``top`` included; see
+    :func:`_linked_worktree`), found without following a link and without
     descending into one it found."""
     found = []
     stack = [os.fspath(top)]
     while stack:
         directory = stack.pop()
-        if _gitfile(directory):
+        if _linked_worktree(directory):
             found.append(directory)
             continue
         try:
