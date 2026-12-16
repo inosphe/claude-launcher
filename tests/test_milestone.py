@@ -3524,6 +3524,48 @@ def test_mark_candidates_awaiting_labels_only_candidate_scopes():
     assert again == {"labeled": [], "already": ["s1"], "failed": []}
 
 
+def test_awaiting_integrate_prints_a_scope_before_the_next_one_is_handled():
+    """s1433-bl re-review: each scope's line is out before the next scope
+    is written (a buffered on_result that returns at the end fails here)."""
+    import argparse
+    import contextlib
+    import io
+    from claude_launcher import cli_milestone
+
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    b.rows["s1"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    b.rows["s2"]["comments"].append(f"{milestone.SCOPE_REPORT}: <result>")
+    real_update = b.update
+    snapshots = []
+
+    def update(iid, *args):
+        if "--add-label" in args and iid == "s2":
+            # when the second scope is written: the first scope's outcome is
+            # already labeled on the board and its line is already out
+            snapshots.append((milestone.LABEL_AWAITING_INTEGRATE in b.rows["s1"]["labels"],
+                              buf.getvalue().splitlines()))
+        return real_update(iid, *args)
+
+    b.update = update
+    parser = argparse.ArgumentParser()
+    cli_milestone.register(parser.add_subparsers())
+    args = parser.parse_args(["milestone", "awaiting-integrate", "--spec", NAME])
+    orig = cli_milestone._board
+    cli_milestone._board = lambda a: b
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = args.func(args)
+    finally:
+        cli_milestone._board = orig
+    assert code == 0
+    (state,) = snapshots
+    assert state[0] is True
+    assert state[1] == ["awaiting-integrate: s1 labeled"], state[1]
+
+
 def test_awaiting_integrate_reports_each_scope_at_once_and_keeps_going_after_a_failure():
     """s1433-bl review (1): the one-off command prints each scope as it is
     handled, keeps going when one write fails, and exits non-zero then."""
