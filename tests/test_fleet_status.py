@@ -1940,3 +1940,72 @@ def test_a_worker_holding_a_candidate_and_a_running_scope_stays_active(home):
     assert w2["class"] == "active"
     assert "s6(진행 중)" in w2["why"] and "s2(진행 중)" in w2["why"]
 
+
+# --------------------------------------------------------------------------- #
+# claunch-qy01e: each cell names what it counts; the landing cell is split
+# --------------------------------------------------------------------------- #
+
+def _qy_rows(spec):
+    """``spec``: (id, frame, closed) per scope row."""
+    return [{"id": i, "frame": f, "status": "closed" if c else "open"} for i, f, c in spec]
+
+
+def _qy_progress(state, rows, read=None):
+    planner = {"kind": "gds6", "server": "http://x", "workspace": "w", "milestone": "M1"}
+    return fleet_status.progress(
+        planner, epic="E", state=state, rows=rows, steps=[], public="",
+        read=read or (lambda _p: {"state": "unreachable", "error": "down"}))
+
+
+QY_ROWS = _qy_rows([("g1", "frame.a", True), ("g2", "frame.b", False), ("g3", "frame.c", True),
+                    ("d1", "", True), ("d2", "", False), ("o1", "", True)])
+QY_STATE = {"scopes": 6, "closed": ["g1", "g3", "d1", "o1"], "direct": ["d1", "d2"],
+            "active": ["g2"], "moved": ["m1", "m2"]}
+
+
+def test_the_landing_cell_splits_its_scopes_and_the_closed_counts_add_up():
+    c = _cells({"progress": _qy_progress(QY_STATE, QY_ROWS)})["landing"]
+    assert (c["done"], c["total"], c["unit"]) == (4, 6, "보드 범위")
+    assert c["sub"] == ("gds6 범위 2/3 · 직접 작업 1/2 · 그 밖 1/1 · 진행 1"
+                        " · 다른 milestone으로 이동 2(제외) · 에픽 E")
+    assert "그 밖" in c["title"] and "scope:direct" in c["title"]
+
+
+def test_no_rest_and_no_moved_leave_their_words_out():
+    rows = [r for r in QY_ROWS if r["id"] != "o1"]
+    st = {**QY_STATE, "scopes": 5, "closed": ["g1", "g3", "d1"], "moved": [], "active": []}
+    c = _cells({"progress": _qy_progress(st, rows)})["landing"]
+    assert c["sub"] == "gds6 범위 2/3 · 직접 작업 1/2 · 에픽 E"
+
+
+@pytest.mark.parametrize("st", [
+    {k: v for k, v in QY_STATE.items() if k != "direct"},
+    {**QY_STATE, "scopes": 7},
+], ids=["no-direct-list", "rows-not-the-scopes"])
+def test_a_split_it_cannot_make_keeps_the_old_line(st):
+    c = _cells({"progress": _qy_progress(st, QY_ROWS)})["landing"]
+    assert c["sub"] == "에픽 E · 진행 1"
+    assert c["unit"] == "보드 범위", "the unit stays: the count is still the board's scopes"
+
+
+def test_every_cell_says_what_it_counts_also_while_gds6_is_down():
+    cells = _qy_progress(QY_STATE, QY_ROWS)["cells"]
+    assert [c["state"] for c in cells[:2]] == ["down", "down"]
+    assert {c["key"]: c["unit"] for c in cells} == {
+        "design": "", "implementation": "전달 실행", "landing": "보드 범위", "confirm": ""}
+    for c in cells:
+        assert c["title"].startswith(c["label"] + ":"), c
+    assert "전달 실행" in cells[1]["title"] and "frame" in cells[1]["title"]
+
+
+def test_sz_m1_counts_as_measured():
+    """The shelter-zero-2 sz-m1 board on 2026-12-16 (claunch-qy01e PLAN)."""
+    rows = (_qy_rows([(f"g{i}", f"frame.{i}", i < 83) for i in range(230)])
+            + _qy_rows([(f"d{i}", "", i < 38) for i in range(47)])
+            + _qy_rows([(f"o{i}", "", i < 2) for i in range(3)]))
+    st = {"scopes": 280, "closed": [r["id"] for r in rows if r["status"] == "closed"],
+          "direct": [f"d{i}" for i in range(47)], "moved": ["m1", "m2", "m3", "m4"]}
+    c = _cells({"progress": _qy_progress(st, rows)})["landing"]
+    assert (c["done"], c["total"]) == (123, 280)
+    assert c["sub"].startswith("gds6 범위 83/230 · 직접 작업 38/47 · 그 밖 2/3 · "
+                               "다른 milestone으로 이동 4(제외)")
