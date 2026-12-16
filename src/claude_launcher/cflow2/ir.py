@@ -627,6 +627,11 @@ class Chart:
     source: str = ""
     warnings: List[str] = field(default_factory=list)
     ir_version: int = IR_VERSION
+    #: claunch-0d6c2: what this run tells its parent session (normalized by
+    #: the frontend); ``{}`` when the definition declares none.
+    to_parent: Dict[str, Any] = field(default_factory=dict)
+    #: claunch-0d6c2: what this run receives from its child sessions.
+    from_children: Dict[str, Any] = field(default_factory=dict)
 
     # -- access ----------------------------------------------------------
     def node(self, node_id: str) -> Node:
@@ -701,6 +706,8 @@ class Chart:
             "warnings": list(self.warnings),
             "root": self.root,
             "nodes": {nid: n.to_dict() for nid, n in self.nodes.items()},
+            **({"to_parent": self.to_parent} if self.to_parent else {}),
+            **({"from_children": self.from_children} if self.from_children else {}),
         }
 
     def to_json(self) -> str:
@@ -728,6 +735,8 @@ class Chart:
             warnings=list(raw.get("warnings") or []),
             root=str(raw["root"]),
             nodes=LazyNodes(raw.get("nodes") or {}),
+            to_parent=dict(raw.get("to_parent") or {}),
+            from_children=dict(raw.get("from_children") or {}),
         )
 
     @classmethod

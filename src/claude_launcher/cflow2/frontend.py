@@ -229,7 +229,116 @@ TOP_KEYS = (
     # the run's required session permission, overriding the one computed
     # from the nodes' effects (claunch-fnu6g C): ro | rw
     "requires",
+    # parent-child signals (claunch-0d6c2): what this run tells its parent,
+    # and what it receives from its child sessions
+    "to_parent", "from_children",
 )
+
+#: The signals a child run may send its parent (claunch-0d6c2).
+CHILD_SIGNALS = ("stalled", "error", "gone", "restarted", "result-ready",
+                 "window-reclaimed")
+#: What a run sends its parent when it declares no ``to_parent``.
+DEFAULT_TO_PARENT_SIGNALS = ("error", "gone", "stalled", "restarted")
+#: What a run receives from its children when it declares no ``from_children``.
+DEFAULT_FROM_CHILDREN_SIGNALS = ("stalled", "error", "gone", "restarted")
+#: Labels whose scope issue is stopped on purpose: no stalled by default.
+DEFAULT_SUPPRESS_LABELS = ("decision-wait", "hold")
+TO_PARENT_KEYS = ("signals", "stalled")
+STALLED_KEYS = ("after", "measure", "deepest-call", "ignore-screen-only", "suppress")
+STALLED_MEASURES = ("run-wait", "session-quiet")
+SUPPRESS_KEYS = ("labels", "nodes", "on-waits")
+FROM_CHILDREN_KEYS = ("signals", "deliver", "task", "group-restarts")
+FROM_CHILDREN_DELIVER = ("terminal", "task")
+
+
+def _child_signal_list(ctx: "_Ctx", file: str, value, what: str, line: int,
+                       default) -> List[str]:
+    if value is None:
+        return list(default)
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ctx.err(file, line, f"{what} must be a list of signal names")
+    unknown = [v for v in value if v not in CHILD_SIGNALS]
+    if unknown:
+        raise ctx.err(file, line, f"{what}: unknown signal(s) {', '.join(unknown)} "
+                                   f"(known: {', '.join(CHILD_SIGNALS)})")
+    return list(dict.fromkeys(value))
+
+
+def _parse_to_parent(ctx: "_Ctx", file: str, raw, line: int) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ctx.err(file, line, "to_parent must be a mapping")
+    _check_keys(ctx, file, raw, TO_PARENT_KEYS, "to_parent")
+    out: Dict[str, Any] = {"signals": _child_signal_list(
+        ctx, file, raw.get("signals"), "to_parent.signals", line,
+        DEFAULT_TO_PARENT_SIGNALS)}
+    stalled = raw.get("stalled")
+    st: Dict[str, Any] = {"after": None, "measure": "run-wait", "deepest_call": True,
+                          "ignore_screen_only": True,
+                          "suppress": {"labels": list(DEFAULT_SUPPRESS_LABELS),
+                                       "nodes": [], "on_waits": []}}
+    if stalled is not None:
+        if not isinstance(stalled, dict):
+            raise ctx.err(file, line, "to_parent.stalled must be a mapping")
+        _check_keys(ctx, file, stalled, STALLED_KEYS, "to_parent.stalled")
+        sline = _line(stalled)
+        if stalled.get("after") is not None:
+            after = stalled.get("after")
+            if isinstance(after, bool) or not isinstance(after, (int, float)) or after < 0:
+                raise ctx.err(file, sline, "stalled.after must be a number of seconds")
+            st["after"] = float(after)
+        if stalled.get("measure") is not None:
+            if stalled["measure"] not in STALLED_MEASURES:
+                raise ctx.err(file, sline, "stalled.measure must be one of "
+                                           + ", ".join(STALLED_MEASURES))
+            st["measure"] = stalled["measure"]
+        for key, field in (("deepest-call", "deepest_call"),
+                           ("ignore-screen-only", "ignore_screen_only")):
+            if stalled.get(key) is not None:
+                if not isinstance(stalled[key], bool):
+                    raise ctx.err(file, sline, f"stalled.{key} must be true or false")
+                st[field] = stalled[key]
+        sup = stalled.get("suppress")
+        if sup is not None:
+            if not isinstance(sup, dict):
+                raise ctx.err(file, sline, "stalled.suppress must be a mapping")
+            _check_keys(ctx, file, sup, ("labels", "nodes", "on-waits"),
+                        "to_parent.stalled.suppress")
+            for key, field in (("labels", "labels"), ("nodes", "nodes"),
+                               ("on-waits", "on_waits")):
+                if sup.get(key) is not None:
+                    st["suppress"][field] = _str_list(ctx, file, sup[key],
+                                                      f"stalled.suppress.{key}", _line(sup))
+    out["stalled"] = st
+    return out
+
+
+def _parse_from_children(ctx: "_Ctx", file: str, raw, line: int) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ctx.err(file, line, "from_children must be a mapping")
+    _check_keys(ctx, file, raw, FROM_CHILDREN_KEYS, "from_children")
+    out: Dict[str, Any] = {
+        "signals": _child_signal_list(ctx, file, raw.get("signals"),
+                                      "from_children.signals", line,
+                                      DEFAULT_FROM_CHILDREN_SIGNALS),
+        "deliver": raw.get("deliver") or "terminal",
+        "task": raw.get("task") or "",
+        "group_restarts": True,
+    }
+    if out["deliver"] not in FROM_CHILDREN_DELIVER:
+        raise ctx.err(file, line, "from_children.deliver must be one of "
+                                   + ", ".join(FROM_CHILDREN_DELIVER))
+    if out["deliver"] == "task":
+        if not isinstance(out["task"], str) or not out["task"].strip():
+            raise ctx.err(file, line, "from_children.task names the task that receives the "
+                                       "event when deliver is task")
+        out["task"] = out["task"].strip()
+    elif out["task"]:
+        raise ctx.err(file, line, "from_children.task is used with deliver: task only")
+    if raw.get("group-restarts") is not None:
+        if not isinstance(raw["group-restarts"], bool):
+            raise ctx.err(file, line, "from_children.group-restarts must be true or false")
+        out["group_restarts"] = raw["group-restarts"]
+    return out
 #: Top-level keys a ``kind: library`` file may carry (docs/cflow-v2.md 2.10).
 LIBRARY_KEYS = ("cflow", "name", "description", "kind", "include", "fragments", "rules",
                 "procedures", "collection_types", "question_types")
@@ -935,6 +1044,11 @@ def _include(ctx: _Ctx, name: str, file: str, line: int) -> Optional[Dict[str, A
     ctx.including.append(key)
     try:
         doc = _read_doc(ctx, path)
+        for key in ("to_parent", "from_children"):
+            if doc.get(key) is not None:
+                raise ctx.err(path.name, _key_line(doc, key),
+                              f"{key} is declared by the entry definition only, not by "
+                              f"an included file ({name!r}, included from {file})")
         _absorb(ctx, doc, path.name)
         cols = doc.get("collections")
         if cols is not None:
@@ -3869,6 +3983,11 @@ def compile_text(text: str, *, source: str = "",
         _str_list(ctx, file, fr.get("roles"), "filter_roles.roles", _line(fr))
         filter_roles = _plain(fr)
     requires = _requires(ctx, file, doc, "requires", 0)
+    to_parent = (_parse_to_parent(ctx, file, doc["to_parent"], _key_line(doc, "to_parent"))
+                 if doc.get("to_parent") is not None else {})
+    from_children = (_parse_from_children(ctx, file, doc["from_children"],
+                                          _key_line(doc, "from_children"))
+                     if doc.get("from_children") is not None else {})
     forkable = doc.get("forkable")
     if forkable is not None:
         if not isinstance(forkable, bool):
@@ -4003,6 +4122,8 @@ def compile_text(text: str, *, source: str = "",
         spec=_spec(ctx, file, doc.get("spec"), _key_line(doc, "spec")),
         source=str(source or ""),
         warnings=list(ctx.warnings),
+        to_parent=to_parent,
+        from_children=from_children,
     )
     _narrow_task_marks(ctx, chart)
     for n in ctx.nodes.values():

@@ -64,8 +64,14 @@ class Manager:
 def _no_dispatcher(monkeypatch):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     executors.register(None)
+    child_restart._PENDING.clear()
+    child_restart._GROUP_TIMER = None
+    child_restart._GROUP_LOOP = None
     yield
     executors.register(None)
+    child_restart._PENDING.clear()
+    child_restart._GROUP_TIMER = None
+    child_restart._GROUP_LOOP = None
 
 
 def _start(cwd, src, scope="w1"):
@@ -85,7 +91,7 @@ def test_a_respawned_child_with_a_run_tells_its_parent(tmp_path):
     assert child_restart.tell(mgr, "w1", child_restart.WHY_RESPAWN)
     (text,) = boss.delivered
     assert "event: child-restarted" in text
-    assert "session: w1" in text and "why: respawn" in text and "wait: a" in text
+    assert "child: w1" in text and "why: respawn" in text and "wait: a" in text
     assert child.delivered == []
 
 
@@ -143,7 +149,8 @@ def test_announce_tells_each_restored_child_once(tmp_path):
     mgr, _child, boss = _fleet(tmp_path)
     sent = asyncio.run(child_restart.announce(
         mgr, ["w1", "w1", "boss", "gone"], child_restart.WHY_DAEMON_RESTART))
-    assert sent == 1 and len(boss.delivered) == 1
+    assert sent == 1
+    assert child_restart._flush(mgr) == 1 and len(boss.delivered) == 1
 
 
 @pytest.mark.parametrize("old, kind", [
@@ -168,8 +175,12 @@ def test_respawned_marks_the_kind_before_its_hooks(old, kind):
 
 
 def _announce(mgr, *names):
-    return asyncio.run(child_restart.announce(
+    """A boot's announce, then the settle window's flush (what the daemon's
+    timer does after ``child_restart_group_window`` seconds)."""
+    sent = asyncio.run(child_restart.announce(
         mgr, list(names), child_restart.WHY_DAEMON_RESTART))
+    flushed = child_restart._flush(mgr)
+    return sent or flushed
 
 
 def _started(mgr, name, pid):

@@ -2137,7 +2137,7 @@ _SPAWN_KEYS = (
     # delegating to a cheaper model preset names one (claunch-yl0to)
     "model", "effort",
     "fork", "tools", "project", "prompt_packs", "workflow_version", "workflow_params",
-    "cflow_inputs", "root", "reason", "meshes",
+    "cflow_inputs", "root", "reason", "meshes", "notify_parent",
     # keep-warm and key switching (claunch-uz50d.3): spawn.py reads both;
     # False must reach it too, which the None/"" filter below lets through
     "window_keepwarm", "auto_key_switch",

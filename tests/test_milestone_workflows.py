@@ -824,18 +824,30 @@ def _prompt(name, node):
 
 
 def test_the_scheduler_wakes_for_the_daemon_s_worker_events():
-    """claunch-tb1ux: the daemon types child-stalled / child-restarted into
-    the scheduler's terminal (the cflow2 clock, daemon/child_restart); the
-    standby ``woke`` names both as events to report, and ``dispatch`` says
-    what each one asks of the scheduler."""
+    """claunch-0d6c2: worker signals reach the scheduler as the ``woke``
+    task's event (``from_children: deliver: task``) or, when that task is not
+    open, as a terminal block; the one line names child, signal, on and
+    issue, and ``dispatch`` acts on it without asking again."""
     woke = _prompt("milestone-scheduler-v2", "woke")
     assert "event: child-stalled" in woke and "event: child-restarted" in woke
+    assert "signal: <종류> · issue: <범위> · child: <세션> · on: run:<대기>" in woke
+    assert "result.woke.value.event" in woke and "children_signal" in woke
     assert chart("milestone-scheduler-v2").nodes["woke"].props.get("standby") is True
+    fc = chart("milestone-scheduler-v2").from_children
+    assert fc["deliver"] == "task" and fc["task"] == "woke" and fc["group_restarts"] is True
     dispatch = _prompt("milestone-scheduler-v2", "dispatch")
     assert "사건은 넷이다" in dispatch
-    assert "`event: child-stalled`" in dispatch and "진행 확인" in dispatch
+    assert "`signal: stalled`" in dispatch and "진행 확인" in dispatch
     assert "사용자 스레드에 워커·범위·대기 task 를 한 줄로 올린다" in dispatch
-    assert "`event: child-restarted`" in dispatch and "summary 에 한 줄만" in dispatch
+    assert "`signal: restarted`" in dispatch and "summary 에 한 줄만" in dispatch
+    assert "`signal: error`" in dispatch and "`signal: window-reclaimed`" in dispatch
+    assert "다시 묻지 않고" in dispatch and "results: ['woke']" in dispatch
+    worker = chart("milestone-worker-v2").to_parent
+    assert worker["stalled"]["after"] == 1200 and set(worker["stalled"]["suppress"]["nodes"]) == {
+        "await-scope", "scope", "report"}
+    scope = chart("milestone-scope-v2").to_parent
+    assert scope["stalled"]["after"] == 1200 and "hold" in scope["stalled"]["suppress"]["labels"]
+    assert scope["stalled"]["suppress"]["nodes"] == ["build"]
 
 
 def test_the_scope_run_picks_up_where_it_stood_after_a_restart():

@@ -268,6 +268,19 @@ BOTH_DIRS = (
 )
 
 
+def _notify_parent(request) -> bool:
+    """Spawn's ``notify_parent``: ``off``/false/0 -> False, ``on``/true/1 ->
+    True; anything else is refused (claunch-0d6c2)."""
+    value = request.get("notify_parent")
+    if isinstance(value, str):
+        value = value.strip().lower()
+    if value in ("off", "false", "0", 0, False):
+        return False
+    if value in ("on", "true", "1", 1, True):
+        return True
+    raise ValueError("notify_parent must be on or off")
+
+
 def check(
     policy: SpawnPolicy,
     request: dict,
@@ -550,6 +563,11 @@ def check(
                 f"{request.get('window_keepwarm')!r}"
             )
         child["window_keepwarm"] = flag
+
+    if request.get("notify_parent") is not None:
+        # claunch-0d6c2: 'off' (or false) turns the default parent notices
+        # for this child off. Ungated like auto_key_switch: it grants nothing.
+        child["notify_parent"] = _notify_parent(request)
 
     if "model" in request:
         # After the profile re-resolution: a preset names a slot in the

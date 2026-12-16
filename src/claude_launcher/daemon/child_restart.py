@@ -95,30 +95,71 @@ def live_runs(cwd: str, name: str) -> List[Tuple[str, Dict[str, Any]]]:
     return out
 
 
-def compose(name: str, cwd: str, why: str) -> Optional[str]:
-    """The notice for ``name``, or None when it drives no live v2 run."""
+def _compose_parts(name: str, cwd: str, why: str) -> Optional[Dict[str, Any]]:
+    """The structured notice for ``name``, or None when it drives no live v2
+    run: the one signal line (child, signal, on the run wait, issue), the
+    detail lines (why, run, called, wait) and where the wait is."""
     runs = live_runs(cwd, name)
     if not runs:
         return None
     main_scope, main = runs[0]
     inner_scope, inner = runs[-1]
-    lines = [
-        "---",
-        "# claunch cflow2: child-restarted -- machine-generated, not typed by the user",
-        "event: child-restarted",
-        f"session: {name}",
-        f"why: {why}",
-        f"run: {main_scope} ({main.get('workflow')}, {main.get('run')})",
-    ]
+    from . import child_signals
+
+    wait_names = _wait_of(inner)
+    on = child_signals.run_wait_line(wait_names, inner_scope)
+    issue = (child_signals.issue_of(cwd, inner_scope)
+             or child_signals.issue_of(cwd, main_scope))
+    line = child_signals.signal_summary_line("restarted", name, on, issue)
+    detail = [f"session: {name}", f"why: {why}",
+              f"run: {main_scope} ({main.get('workflow')}, {main.get('run')})"]
     if inner_scope != main_scope:
-        lines.append(f"called: {inner_scope} ({inner.get('workflow')})")
+        detail.append(f"called: {inner_scope} ({inner.get('workflow')})")
+    detail.append(f"wait: {', '.join(wait_names) or '-'}")
+    if issue:
+        detail.append(f"issue: {issue}")
+    return {"name": name, "why": why, "on": on, "issue": issue, "line": line,
+            "detail": detail, "wait": wait_names, "main_scope": main_scope}
+
+
+def compose(name: str, cwd: str, why: str) -> Optional[str]:
+    """The notice for ``name`` (terminal text), or None when it drives no
+    live v2 run."""
+    parts = _compose_parts(name, cwd, why)
+    if parts is None:
+        return None
+    from . import child_signals
+
+    return child_signals.signal_block(
+        "restarted", name, on=parts["on"], issue=parts["issue"],
+        extra=[x for x in parts["detail"] if not x.startswith("session: ")],
+        protocol=(
+            "your child session restarted and picks its run up from flow_status; "
+            "nothing is lost. Note it; if it stays silent, the child-stalled "
+            "notice follows."))
+
+
+def compose_group(items: List[Dict[str, Any]]) -> str:
+    """One block for several children of one parent restarted by the same
+    daemon boot (claunch-0d6c2): one ``child: ...`` line per child, then
+    each child's detail lines."""
+    from . import child_signals
+
+    lines = ["---",
+             "# claunch: child-restarted -- machine-generated, not typed by the user",
+             "event: child-restarted",
+             f"children: {len(items)}"]
+    lines += [it["line"] for it in items]
+    lines.append(f"why: {items[0].get('why') or WHY_DAEMON_RESTART}")
+    for it in items:
+        for d in it.get("detail") or []:
+            if not d.startswith("session: "):
+                lines.append(f"{it['name']}: {d}")
     lines += [
-        f"wait: {', '.join(_wait_of(inner)) or '-'}",
-        "protocol: your child session restarted and picks its run up from "
-        "flow_status; nothing is lost. Note it; if it stays silent, the "
-        "child-stalled notice follows.",
-        "---",
-    ]
+        "protocol: your child sessions restarted together with the daemon and pick "
+        "their runs up from flow_status; nothing is lost. Note them; if one stays "
+        "silent, the child-stalled notice follows.",
+        "---"]
     return "\n".join(lines)
 
 
@@ -181,10 +222,13 @@ def _unclaim(manager: Any, name: str, session: Any) -> None:
             told.pop(name, None)
 
 
-def _found(manager: Any, name: str, why: str) -> Optional[Tuple[str, str, Any]]:
-    """``(parent, text, session)`` for session ``name``, or None when
-    nobody is owed one: no such session, not running now, no parent, no
-    live v2 run."""
+def _found(manager: Any, name: str, why: str) -> Optional[Dict[str, Any]]:
+    """The notice record for session ``name``, or None when nobody is owed
+    one: no such session, not running now, no parent, no live v2 run, the
+    parent's or child's declarations exclude ``restarted``, or parent
+    notices are switched off."""
+    from . import child_signals, session_state
+
     try:
         session = manager.get(name)
     except Exception:  # noqa: BLE001
@@ -194,41 +238,183 @@ def _found(manager: Any, name: str, why: str) -> Optional[Tuple[str, str, Any]]:
     sdef = getattr(session, "sdef", None)
     parent = str(getattr(sdef, "parent", "") or "")
     cwd = str(getattr(sdef, "cwd", "") or "")
-    if not parent or not cwd:
+    if not parent or not cwd or not session_state.notify_enabled(sdef):
         return None
-    text = compose(name, cwd, why)
-    if text is None:
+    try:
+        parent_sess = manager.get(parent)
+    except Exception:  # noqa: BLE001
         return None
-    return parent, text, session
+    parent_sdef = getattr(parent_sess, "sdef", None)
+    parent_cwd = str(getattr(parent_sdef, "cwd", "") or "")
+    if not session_state.notify_enabled(parent_sdef):
+        return None
+    child_decl = child_signals.to_parent_of(cwd, name)
+    parent_decl = child_signals.from_children_of(parent_cwd, parent) if parent_cwd else {}
+    if not child_signals.allowed("restarted", child_decl, parent_decl):
+        return None
+    parts = _compose_parts(name, cwd, why)
+    if parts is None:
+        return None
+    policy = child_signals.receiver_policy(parent_decl)
+    text = child_signals.signal_block(
+        "restarted", name, on=parts["on"], issue=parts["issue"],
+        extra=[x for x in parts["detail"] if not x.startswith("session: ")],
+        task=policy["task"] if policy["deliver"] == "task" else "",
+        protocol=("your child session restarted and picks its run up from flow_status; "
+                  "nothing is lost. Note it; if it stays silent, the child-stalled "
+                  "notice follows."))
+    return {**parts, "parent": parent, "session": session, "text": text,
+            "parent_cwd": parent_cwd, "policy": policy}
 
 
 def notice_for(manager: Any, name: str, why: str) -> Optional[Tuple[str, str]]:
     """``(parent, text)`` for session ``name``, or None when nobody is owed
     one (no such session, not running now, no parent, no live v2 run)."""
     found = _found(manager, name, why)
-    return None if found is None else found[:2]
+    return None if found is None else (found["parent"], found["text"])
 
 
-def _send(manager: Any, name: str, why: str, parent: str, text: str, session: Any) -> bool:
+def _deliver_item(manager: Any, item: Dict[str, Any]) -> bool:
+    """Deliver one notice: with ``deliver: task`` it records the event on the
+    parent's run and ends the named task (no terminal text); when the task
+    is not active or the report is refused, the terminal text is typed."""
+    policy = item.get("policy") or {}
+    log.info("child-restarted: %r (%s) -> parent %r", item["name"],
+             item.get("why"), item["parent"])
+    if policy.get("deliver") == "task":
+        from . import child_signals
+
+        if child_signals.deliver_task(
+                item.get("parent_cwd") or "", item["parent"], policy.get("task") or "",
+                "restarted", item["name"], on=item.get("on") or "",
+                issue=item.get("issue") or "", line=item["line"]):
+            return True
+    return _deliver(manager, item["parent"], item["text"])
+
+
+def _send(manager: Any, item: Dict[str, Any]) -> bool:
     """Deliver one composed notice unless this incarnation was told already."""
-    if not _claim(manager, name, session):
+    name, why = item["name"], item["why"]
+    if not _claim(manager, name, item["session"]):
         log.info("child-restarted: %r (%s) already told for this incarnation; skipped",
                  name, why)
         return False
-    log.info("child-restarted: %r (%s) -> parent %r", name, why, parent)
-    if _deliver(manager, parent, text):
+    if _deliver_item(manager, item):
         return True
-    _unclaim(manager, name, session)
+    _unclaim(manager, name, item["session"])
     return False
 
 
+#: Daemon-restart items waiting for the settle window (per parent): a boot
+#: restores children in batches (the restore list, then the delayed queue),
+#: and one parent hears of all of them in one block (claunch-0d6c2).
+_PENDING: List[Dict[str, Any]] = []
+_GROUP_TIMER: Any = None
+_GROUP_LOOP: Any = None
+_GROUP_LOCK = threading.Lock()
+
+
+def _group_window() -> float:
+    """Seconds a daemon-restart notice waits so the boot's restores gather
+    into one block per parent (``child_restart_group_window``, default 10)."""
+    try:
+        from .. import store
+
+        return max(0.0, float(store.daemon_config().get("child_restart_group_window", 10.0)))
+    except Exception:  # noqa: BLE001
+        return 10.0
+
+
+def _flush(manager: Any) -> int:
+    """Send what the settle window gathered: one block per parent for its
+    restarted children (or each item alone when its policy does not group).
+    Other signals (error/gone/stalled) never pass through here -- the
+    session_state clock sends them at once, so the window delays nothing
+    but the restart notices themselves."""
+    global _GROUP_TIMER, _GROUP_LOOP
+    with _GROUP_LOCK:
+        items, _PENDING[:] = list(_PENDING), []
+        _GROUP_TIMER = None
+        _GROUP_LOOP = None
+    by_parent: Dict[Any, List[Dict[str, Any]]] = {}
+    for it in items:
+        key = it["parent"] if (it.get("policy") or {}).get("group_restarts", True) else (it["parent"], id(it))
+        by_parent.setdefault(key, []).append(it)
+    sent = 0
+    for group in by_parent.values():
+        policy = group[0].get("policy") or {}
+        if policy.get("deliver") == "task" and len(group) > 1 \
+                and group[0].get("parent_cwd"):
+            from . import child_signals
+
+            items = [{"signal": "restarted", "child": it["name"],
+                      "on": it.get("on") or "", "issue": it.get("issue") or "",
+                      "line": it["line"]} for it in group]
+            if child_signals.deliver_tasks(group[0]["parent_cwd"], group[0]["parent"],
+                                           policy.get("task") or "", items):
+                sent += len(group)
+                continue
+            for it in group:
+                if _deliver(manager, it["parent"], it["text"]):
+                    sent += 1
+                else:
+                    _unclaim(manager, it["name"], it["session"])
+            continue
+        if len(group) > 1:
+            if _deliver(manager, group[0]["parent"], compose_group(group)):
+                sent += len(group)
+            else:
+                for it in group:
+                    _unclaim(manager, it["name"], it["session"])
+        else:
+            for it in group:
+                if _deliver_item(manager, it):
+                    sent += 1
+                else:
+                    _unclaim(manager, it["name"], it["session"])
+    return sent
+
+
+def _queue_or_send(manager: Any, item: Dict[str, Any]) -> bool:
+    """A daemon-restart notice that groups waits for the settle window (when
+    an event loop is running, as in the daemon); everything else goes now."""
+    import asyncio
+
+    group = (item["why"] == WHY_DAEMON_RESTART
+             and (item.get("policy") or {}).get("group_restarts", True))
+    if not group:
+        return _send(manager, item)
+    if not _claim(manager, item["name"], item["session"]):
+        log.info("child-restarted: %r (%s) already told for this incarnation; skipped",
+                 item["name"], item["why"])
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    global _GROUP_TIMER, _GROUP_LOOP
+    with _GROUP_LOCK:
+        _PENDING.append(item)
+        if loop is not None and (
+                _GROUP_TIMER is None or _GROUP_LOOP is not loop
+                or bool(getattr(_GROUP_TIMER, "cancelled", lambda: False)())
+                or bool(getattr(loop, "is_closed", lambda: False)())):
+            _GROUP_LOOP = loop
+            _GROUP_TIMER = loop.call_later(
+                _group_window(), lambda: _flush(manager))
+    if loop is None:
+        return bool(_flush(manager))
+    return True
+
+
 def tell(manager: Any, name: str, why: str) -> bool:
-    """Compose and deliver the notice for ``name``; whether one went out."""
+    """Compose and deliver the notice for ``name``; whether one was accepted
+    (queued for the settle window on a daemon restart, delivered now
+    otherwise)."""
     found = _found(manager, name, why)
     if found is None:
         return False
-    parent, text, session = found
-    return _send(manager, name, why, parent, text, session)
+    return _queue_or_send(manager, found)
 
 
 def tell_many(manager: Any, names: Iterable[str], why: str) -> int:
@@ -244,11 +430,12 @@ def tell_many(manager: Any, names: Iterable[str], why: str) -> int:
 
 async def announce(manager: Any, names: Iterable[str], why: str) -> int:
     """:func:`tell_many` for a boot's restored sessions: the runs are read
-    on the background pool, the notices typed on the event loop (where the
-    clock types its own)."""
+    on the background pool, the notices queued on the event loop. A daemon
+    restart stays in the settle window so the restore list and the delayed
+    queue of this same boot arrive together (one block per parent)."""
     from . import pools
 
-    def read() -> List[Tuple[str, str, str, Any]]:
+    def read() -> List[Dict[str, Any]]:
         found = []
         for name in dict.fromkeys(names):
             try:
@@ -257,12 +444,12 @@ async def announce(manager: Any, names: Iterable[str], why: str) -> int:
                 log.exception("child-restarted for %r failed", name)
                 continue
             if hit is not None:
-                found.append((name, *hit))
+                found.append(hit)
         return found
 
     sent = 0
-    for name, parent, text, session in await pools.background(read):
-        sent += bool(_send(manager, name, why, parent, text, session))
+    for item in await pools.background(read):
+        sent += bool(_queue_or_send(manager, item))
     return sent
 
 
@@ -279,11 +466,13 @@ def respawn_hook(manager: Any):
 
 def delayed_hook(manager: Any):
     """A ``SessionManager.delayed_wake_hooks`` entry: a record the boot
-    filed as delayed started now -- a daemon restart for its parent."""
+    filed as delayed started now -- a daemon restart for its parent (it
+    joins the settle window's block when the window is still open)."""
     def hook(session: Any) -> None:
         tell(manager, session.sdef.name, WHY_DAEMON_RESTART)
     return hook
 
 
-__all__ = ["WHY_DAEMON_RESTART", "WHY_RESPAWN", "compose", "live_runs", "notice_for", "tell",
-           "tell_many", "announce", "respawn_hook", "delayed_hook"]
+__all__ = ["WHY_DAEMON_RESTART", "WHY_RESPAWN", "compose", "compose_group", "live_runs",
+           "notice_for", "tell", "tell_many", "announce", "respawn_hook", "delayed_hook",
+           "_flush"]
