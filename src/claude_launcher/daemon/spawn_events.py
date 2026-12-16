@@ -38,10 +38,8 @@ minutes for hours is one situation, not a hundred.
 
 **A permanent failure reports again once per gap.** The gap is a window, not
 a mute: when it clears, the pair is re-armed and the report that follows
-carries ``repeats``. So a refusal that never stops -- the sweep retrying
-every :data:`claude_launcher.daemon.delayed_sweep.SPAWN_BACKOFF` seconds,
-say -- is one event, then one more per fifteen minutes, each saying how many
-attempts it folded. This is deliberate (claunch-is4o4, raised by s597-rev and
+carries ``repeats``. So a refusal that never stops is one event, then one
+more per fifteen minutes, each saying how many attempts it folded. This is deliberate (claunch-is4o4, raised by s597-rev and
 s511-rev): the issue asks that a repeat be *one* report, and a situation that
 lasts for hours has to stay visible -- a single line, then silence, reads as
 a failure that was fixed. The count is what keeps that from being noise:
@@ -51,15 +49,13 @@ four rows an hour, not a hundred.
 one call site: the sweep's default spawn is
 :func:`claude_launcher.daemon.cflow2_exec.default_spawn`, which POSTs to this
 daemon's own children route, so the route reports first (``api.spawn``) and
-:meth:`delayed_sweep.Clock._report_spawn_failure` reports the same refusal
-second (``delayed_sweep.attend``). What keeps those two to one row is this
-fold. A caller that reports unconditionally -- even one that means "once per
-generation" -- writes a second row beside the route's, which is the very
-duplication the issue is about (s5808-rev measured it: two rows, and the
-opt-out also cleared the pair from ``seen`` so the outer report believed it
-was first). "Once" belongs to whichever caller owns the generation, and the
-row is still one; a ``retry-watcher`` bump inside the window folds into the
-still-fresh row and the count surfaces when the window turns over.
+a caller that reports the same refusal second writes beside it. What keeps
+those two to one row is this fold. A caller that reports unconditionally
+writes a second row beside the route's, which is the very duplication the
+issue is about (s5808-rev measured it: two rows, and the opt-out also cleared
+the pair from ``seen`` so the outer report believed it was first). A repeat
+inside the window folds into the still-fresh row and the count surfaces when
+the window turns over.
 
 **The reason is normalised** because the same failure is seen twice: the
 route reports what it answered, and a caller that reached it over HTTP
@@ -183,10 +179,9 @@ class Failures:
 
         ``notice=False`` records the event and skips the transient line. A
         caller that already reached the person another way sets it, so one
-        failure does not arrive twice: :meth:`delayed_sweep.Clock._spawn_failure`
-        types a block into the owner for a *permanent* refusal
-        (claunch-k3acp), while the event here is still worth keeping -- that
-        block is typed text, and the history outlives it.
+        failure does not arrive twice: it types a block into the owner itself,
+        while the event here is still worth keeping -- that block is typed
+        text, and the history outlives it.
 
         Returns the recorded event, or ``None`` when this failure was folded
         into an earlier report.

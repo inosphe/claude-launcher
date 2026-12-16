@@ -279,51 +279,6 @@ def job_state(queue, ident):
     return {"job": ident, "status": row["status"], "tip": ident, "done": row["status"] in VERDICTS}
 
 
-def window_entries(sha, ref):
-    """(holders, queue) entries of the daemon's test window that name this job, or None."""
-    try:
-        from claude_launcher import daemon_client
-        client, _ = daemon_client.connect_with_diagnosis()
-        if client is None:
-            return None
-        status = client.get("/api/window")
-    except Exception:
-        return None
-    def mine(entry):
-        label = str(entry.get("label") or "")
-        return sha in label or ref in label
-    holders = [e for e in status.get("holders") or [] if mine(e)]
-    waiting = [i for i, e in enumerate(status.get("queue") or [], 1) if mine(e)]
-    return holders, waiting, len(status.get("holders") or []), len(status.get("queue") or [])
-
-
-def nudge_text(queue, ident):
-    """The reminder a sweep-watching session reads on every wake-up.
-
-    A session whose sweep holds the test window is told to leave it alone; one
-    still waiting for the window is told it has nothing to do but stay. Both are
-    told the exit conditions, because an idle session is held (ended) by the
-    daemon and only a message or a workflow notice brings it back."""
-    state = job_state(queue, ident)
-    row = queue.get(state["tip"])
-    head = f"sweep job {row['id']} ({row['sha'][:12]}, {1 + len(queue.members(row['id']))} merge(s))"
-    if state["done"]:
-        return (f"DONE: {head} is {state['status']}. Read claunch delayed-sweep status for the "
-                "receipt and report it; there is nothing left to wait for.")
-    window = window_entries(row["sha"], row["ref"])
-    if row["status"] == "running" and window and window[0]:
-        return (f"TEST WINDOW HELD: {head} is running and holds the sweep window. Do not kill, "
-                "restart or re-run it, and do not start any other test: a second sweep invalidates "
-                "both. The result arrives through the queue. Wait for the next wake-up.")
-    if window and window[1]:
-        return (f"WAITING FOR WINDOW: {head} is number {window[1][0]} of {window[3]} in the test "
-                "window queue (sweeps rank below unit tests, so the wait can be long). "
-                "Nothing is wrong and nothing needs doing. Stay in the workflow's wait.")
-    return (f"QUEUED: {head} is {row['status']} and not yet in the window queue; the daemon starts "
-            "it once lane B of the window has a free worker. Nothing needs doing. "
-            "Stay in the workflow's wait.")
-
-
 def sweep_tool(repo, explicit=None):
     """The sweep script an ``enqueue`` records for the job.
 
@@ -415,9 +370,6 @@ def main(argv=None):
                        help="the queue's cap and age limit, what waits per repository, "
                             "and the most recent jobs the bounds dropped, with reasons")
     p.add_argument("--limit", type=int, default=10)
-    p = sub.add_parser("retry-watcher",
-                       help="ask again for the watching session a final refusal denied")
-    p.add_argument("--job", required=True)
     p = sub.add_parser("remeasure", help="measure a failed job's SHA again (leader action, once)")
     p.add_argument("--repo", type=Path, required=True)
     p.add_argument("--job", required=True)
@@ -443,8 +395,6 @@ def main(argv=None):
     p = sub.add_parser("job-state", help="exit 0 once the job (or its batch tip) has a verdict, 1 while it waits")
     p.add_argument("--job", required=True)
     p = sub.add_parser("suspects", help="merges that can have broken a failed sweep, and the merges stacked on it")
-    p.add_argument("--job", required=True)
-    p = sub.add_parser("nudge", help="print the reminder for a session watching this sweep job")
     p.add_argument("--job", required=True)
     p = sub.add_parser("run-one")
     p.add_argument("--job", required=True)
@@ -484,13 +434,6 @@ def main(argv=None):
         elif args.action == "bounds":
             keep, age = queue_policy() or (0, 0.0)
             result = queue.bounds(keep, age, limit=args.limit)
-        elif args.action == "retry-watcher":
-            queue.retry_watcher(args.job)
-            row = queue.get(args.job)
-            # The status is what makes the answer checkable: a bump is only
-            # worth anything on a status the daemon gives a watcher to, and
-            # ``retry_watcher`` refuses the rest (claunch-k3acp.1).
-            result = {"job": args.job, "generation": row["generation"], "status": row["status"]}
         elif args.action == "unbatch":
             result = queue.unbatch(args.job)
         elif args.action == "job-state":
@@ -499,9 +442,6 @@ def main(argv=None):
             return 0 if result["done"] else 1
         elif args.action == "suspects":
             result = queue.suspects(args.job)
-        elif args.action == "nudge":
-            print(nudge_text(queue, args.job))
-            return 0
         elif args.action == "remeasure":
             queue.remeasure(args.repo, args.job, args.reason)
             result = queue.get(args.job)

@@ -8728,8 +8728,8 @@ def _input_env(r: Run) -> Dict[str, str]:
 
     A command reads a run value from the environment only, and a start input
     is what a spawner fills (the daemon's ``cflow_inputs``), so without this
-    an argv such as sweep-job-v2's ``$CFLOW_IN_TOOL`` expanded to nothing
-    (claunch-b847d). A param of the same name overrides it, and an input too
+    an argv such as ``$CFLOW_IN_JOB`` expanded to nothing (claunch-b847d). A
+    param of the same name overrides it, and an input too
     large for the environment is left out like a top-level ``data`` value."""
     env: Dict[str, str] = {}
     for name, value in ((r.state.get("data") or {}).get("inputs") or {}).items():

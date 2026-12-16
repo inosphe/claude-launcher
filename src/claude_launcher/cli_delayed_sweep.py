@@ -37,7 +37,7 @@ def register(sub) -> None:
         description=(
             "Run the delayed sweep queue tool with the arguments that follow: "
             "enqueue, admit, repair, release, status, cancel, requeue, "
-            "retry-watcher, remeasure, unbatch, job-state, suspects, nudge, "
+            "remeasure, unbatch, job-state, suspects, "
             "run-one, check-batch, check-enqueued, check-merges, check-pause. The exit code "
             "is the tool's own (job-state: 0 done, 1 still waiting; check-pause: always 0, a failed "
             "sweep pauses nothing since claunch-xavjh.4; "

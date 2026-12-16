@@ -219,5 +219,5 @@ def resolve(tier_id: str) -> Optional[Tuple[str, str, str]]:
 | --- | --- | --- |
 | 1 | shim 동적 라우트 + alias 해석 (기능 1·2 코어) | 완료 (f4d9f6e1) |
 | 2 | `model_tiers` 저장·검증·API·설정 카드 (기능 3 기반) | 백엔드 완료 (f3899576), 설정 카드 동반 커밋 예정 |
-| 3 | 라우팅 slot: improv-worker-v2 delegate·reviewer, improv-leader-v2 sweep-watch 연결 | claunch-cvife.1 (5.7) |
+| 3 | 라우팅 slot: improv-worker-v2 delegate·reviewer, improv-leader-v2 sweep-watch 연결 (sweep-watch는 claunch-4s5l6에서 제거) | claunch-cvife.1 (5.7) |
 | 4 | 하위 워커용 slot: improv-worker-v2 design·hard·easy — improv-child-spawn-v2를 `slot_owner`로 공용화하고 워커의 implement·wrapup이 그 절차를 부른다 (docs/cflow-v2.md 10g) | claunch-day9l |

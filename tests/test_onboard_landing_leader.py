@@ -217,7 +217,7 @@ def test_a_workflow_with_no_landing_relation_asks_nobody(monkeypatch):
     mm = _JoinMgr(_mesh_neighbours(_Mesh({"lead-h": ("s29", ["leader"])})))
     monkeypatch.setattr(onboard, "_landing_target",
                         lambda *a: (_ for _ in ()).throw(AssertionError("asked")))
-    plan = onboard.Plan(mesh="claunch", parent="p", workflow="sweep-job-v2",
+    plan = onboard.Plan(mesh="claunch", parent="p", workflow="oneshot-job-v2",
                         workflow_version=2, cflow_inputs={"goal": "x"})
     out = asyncio.run(onboard._join(plan, "w", mesh_mgr=mm, cwd="/w", manager=object()))
     assert "landing_leader" not in out and mm.links == []

@@ -13,12 +13,11 @@ import pytest
 
 from claude_launcher import cli, profile_usage, store
 from claude_launcher.cflow2 import frontend
-from claude_launcher.daemon import api, delayed_sweep, model_tiers, routing_slots as rs
+from claude_launcher.daemon import api, model_tiers, routing_slots as rs
 from claude_launcher.profile import create as create_profile
 
 DELEGATE = "improv-worker-v2/delegate"
 REVIEWER = "improv-worker-v2/reviewer"
-WATCH = "improv-leader-v2/sweep-watch"
 
 
 def _profiles(*names: str) -> None:
@@ -117,7 +116,7 @@ def test_a_slot_input_must_be_a_string_input():
 
 def test_the_three_first_slots_are_declared_by_the_packaged_workflows(home):
     declared = rs.declared()
-    assert {DELEGATE, REVIEWER, WATCH} <= set(declared)
+    assert {DELEGATE, REVIEWER} <= set(declared)
     assert declared[DELEGATE]["default"] == {"profile": "ds4", "model": "small"}
     assert declared[DELEGATE]["input"] == "delegate_route"
     # claunch-diyqv: the reviewer keeps the spawning session's profile and
@@ -125,7 +124,6 @@ def test_the_three_first_slots_are_declared_by_the_packaged_workflows(home):
     assert declared[REVIEWER]["default"] == {"model": "large"}
     assert declared[REVIEWER]["model"] is True
     assert declared[REVIEWER]["input"] == "reviewer_route"
-    assert declared[WATCH]["default"] == "session"
 
 
 # --- the run input -------------------------------------------------------------
@@ -629,20 +627,4 @@ def test_cli_resolve_dry_run_keeps_the_cursor(home, capsys):
 def test_cli_list_shows_every_declared_slot(home, capsys):
     assert cli.main(["route-slot", "list", "--json"]) == 0
     ids = {row["id"] for row in json.loads(capsys.readouterr().out)}
-    assert {DELEGATE, REVIEWER, WATCH} <= ids
-
-
-# --- the sweep watcher -----------------------------------------------------------
-
-def test_the_sweep_watcher_takes_its_slot_setting(home):
-    assert delayed_sweep.watch_route() == {}
-    _profiles("a")
-    rs.save({WATCH: {"mode": "profile", "profile": "a", "model": "small"}})
-    assert delayed_sweep.watch_route() == {"profile": "a", "model": "small"}
-
-
-def test_an_unresolvable_watcher_slot_falls_back_to_the_leaders_profile(home, monkeypatch):
-    _profiles("a")
-    rs.save({WATCH: _own("manual", "a")})
-    monkeypatch.setattr(rs, "_default_peek", lambda _s: _spent())
-    assert delayed_sweep.watch_route() == {}
+    assert {DELEGATE, REVIEWER} <= ids
