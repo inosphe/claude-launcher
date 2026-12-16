@@ -98,6 +98,15 @@ description: >-
 # · 사람에게 온 질문에 대신 답하지 않는다: 질문을 기다리는 회차는 gds6 가 409 waiting_human 으로
 #   거절하고, 결정 대기 범위는 명령이 거절한다.
 default_role: worker
+# 자식에게서 받는 신호 (claunch-0d6c2): 워커의 신호는 데몬이 이 런의 `woke` 작업을
+# 사건으로 끝내며 전달한다(deliver: task). `woke` 결과의 `event` 줄과 저널
+# `children_signal` 에 `signal: <종류> · issue: <범위> · child: <세션> · on: run:<대기>`
+# 한 줄이 실린다. 데몬 재시작으로 워커 여럿이 재시작되면 부모(이 런)당 한 번으로 묶는다.
+from_children:
+  signals: [stalled, error, gone, restarted, result-ready, window-reclaimed]
+  deliver: task
+  task: woke
+  group-restarts: true
 # 사용자의 마일스톤 추가 요청(claunch-pirmt): dispatch 가 요청을 에픽에 열고 이 side 런을
 # 띄운다. side 런이라 이 런(dispatch·wake)은 그것을 기다리지 않는다(docs/cflow-v2.md 2.9).
 sides:
@@ -320,7 +329,8 @@ nodes:
     prompt: |
       한 바퀴는 지금 쌓인 사건을 모두 처리하고 `claunch milestone state` 의 next 를
       보고하는 것이다. 사건은 넷이다: 워커의 메시 보고, 사용자의 지시, 데몬이 보내는 워커
-      사건(child-stalled·child-restarted), 주기적 재조회.
+      신호(stalled·error·gone·restarted·result-ready·window-reclaimed, claunch-0d6c2),
+      주기적 재조회.
       명령에는 언제나 `--spec ${data.inputs.spec}` 를 준다.
 
       1. 워커 보고 처리 (메시로 온 것 전부)
@@ -711,16 +721,18 @@ nodes:
               루프가 이미 끝났다) 이슈에 그 사유를 남기고 사용자에게 thread 로 알린다.
            4) 결과: 멤버의 collect 가 사용자 스레드에 `ONE-OFF <outcome> <이슈> — <요지>` 한 줄을
               남긴다. 이 바퀴의 summary 에는 연 멤버와 끝난 멤버의 이슈 id 를 적는다.
-         · 데몬의 워커 사건(claunch-tb1ux): 블록의 `event:` 줄로 가른다.
-           - `event: child-stalled`: 워커(`session:`)가 같은 대기(`wait:`)에서 입력 없이 멈춰
-             있다. 데몬이 대기마다 한 번 보내고, 결정 대기·hold 범위에는 보내지 않는다. 그
+         · 데몬의 워커 신호(claunch-0d6c2): 한 줄은 `signal: <종류> · issue: <범위> · child: <세션> · on: run:<대기>` 이다. 이 런의 `from_children` 이 데몬에게 그 줄을 `woke` 작업의 사건으로 넘기게 한다(`deliver: task`) — `flow_status` 의 `result.woke.value.event` 가 그 줄이고(80자에서 잘려 보이면 `results: ['woke']` 로 읽는다), 같은 줄이 저널 `children_signal` 의 `line` 에도 있다. `woke` 가 열려 있지 않을 때만 이 터미널에 `# claunch: child-<종류>` 블록(`event: child-<종류>`)으로 온다. 종류(`signal`)로 가른다 — 워커나 보드에 다시 묻지 않고 이 줄의 `signal:`·`issue:`·`child:`·`on:` 로 판단한다.
+           - `signal: stalled`: 워커(`child:`)가 같은 대기(`on:`)에서 입력 없이 멈춰
+             있다. 데몬이 대기마다 한 번 보내고, 결정 대기·hold 범위와 배정 대기·병합 결과
+             대기에는 보내지 않는다(milestone-worker-v2 의 `to_parent`). 그
              워커에게 메시로 진행 확인을 한 번 보낸다(「<범위> 진행 확인: 지금 task 를
              flow_status 로 읽고 이어 가라」). 다음 바퀴에 그 워커의 런이 같은 대기에
-             있으면(`claunch cflow2 status -t <워커> --json` 의 active 가 블록의 `wait:` 와
+             있으면(`claunch cflow2 status -t <워커> --json` 의 active 가 `on:` 의 대기 이름과
              같다) 사용자 스레드에 워커·범위·대기 task 를 한 줄로 올린다. 범위를 다른 워커에
              옮기거나 워커를 끝내지 않는다.
-           - `event: child-restarted`: 워커가 재시작됐고(`why:` daemon_restart 또는 respawn)
+           - `signal: restarted`: 워커가 재시작됐고(터미널 블록이면 `why:` daemon_restart 또는 respawn; 데몬 재시작으로 여럿이면 `event` 값에 자식마다 한 줄, 블록이면 `children: N` 과 자식마다 한 줄)
              런을 flow_status 에서 이어 간다. 아무것도 보내지 않고 summary 에 한 줄만 적는다.
+           - `signal: error`·`signal: gone`·`signal: result-ready`·`signal: window-reclaimed`: 워커가 실패했거나(error), 기다리던 대상이 사라졌거나(gone), 런이 끝나 결과를 들고 있거나(result-ready), window 회수로 세션이 정리됐다(window-reclaimed). `on:`·`issue:`·`child:` 로 범위를 바로 읽어 summary 에 적고, stalled 처럼 확인이 필요하면 같은 규칙으로 처리한다.
       2. 배정: `claunch milestone workers --spec ${data.inputs.spec} --concurrency
          ${data.inputs.concurrency} --json` 을 읽는다(state 의 next·ready 와 이 세션 자식 워커의
          class, 위임 여유 room 이 함께 온다 — claunch-rlta1). class 는 셋이다: idle(열린 범위가
@@ -804,9 +816,14 @@ nodes:
     prompt: |
       다음 사건을 기다린다: 워커의 메시 보고, 사용자의 지시, 범위가 풀렸다는
       `[claunch milestone]` 줄(결정 대기·hold 해제 때 데몬이 보낸다), 또는 데몬이 보내는
-      워커 사건 블록 — `event: child-stalled`(워커가 같은 대기에서 멈춰 있다)와
-      `event: child-restarted`(워커가 재시작됐다, claunch-tb1ux) — 이 이 터미널에 오면
-      이 작업을 보고한다(무엇이 왔는지 한 줄, 워커 사건이면 event 와 session). 사건이 없으면 턴을 끝내고 기다린다 —
+      워커 신호다(claunch-0d6c2 — milestone-worker-v2 의 `to_parent` 와 이 런의
+      `from_children` 이 정한다). 신호는 데몬이 이 작업(`woke`)을 사건으로 끝내며 오거나
+      (`deliver: task` — 그때는 이 작업이 이미 끝나 `dispatch` 가 열려 있고, 신호 한 줄은
+      `flow_status` 의 `result.woke.value.event` 와 저널 `children_signal` 에 있다), 이 터미널에
+      `# claunch: child-<종류>` 블록(`event: child-stalled`·`event: child-restarted` 등)으로
+      온다. 신호 한 줄은 `signal: <종류> · issue: <범위> · child: <세션> · on: run:<대기>`
+      형식이다. 터미널 블록으로 왔으면 이 작업을 보고한다 — `event` 값에 그 신호 한 줄을
+      그대로 적는다(여럿이면 줄마다 한 자식). 사건이 없으면 턴을 끝내고 기다린다 —
       재조회 타이머(아래 wake 의 timer)가 지나면 이 대기는 저절로 끝나고 재조회가 돈다.
       타이머는 600초에서 시작해 변화 없는 바퀴마다 길어지고(최대 3000초), 열린 범위가
       결정 대기·hold 뿐이면 서지 않는다 — 그때는 사건이나 데몬 재기동만 이 대기를 끝낸다.

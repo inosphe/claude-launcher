@@ -2119,7 +2119,7 @@ _SPAWN_KEYS = (
     # delegating to a cheaper model preset names one (claunch-yl0to)
     "model", "effort",
     "fork", "tools", "project", "prompt_packs", "workflow_version", "workflow_params",
-    "cflow_inputs", "root", "reason", "meshes",
+    "cflow_inputs", "root", "reason", "meshes", "notify_parent",
 )
 
 

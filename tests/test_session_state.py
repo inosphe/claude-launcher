@@ -330,7 +330,7 @@ def test_the_clock_tells_the_parent_once_and_keeps_job_and_waiting_quiet(home):
     from datetime import datetime, timezone
     w1.last_output_at = datetime.fromtimestamp(time.time() - 5000, timezone.utc).isoformat()
     due = clock.scan()
-    assert [(p, c, k) for p, c, k, _, _ in due] == [("lead", "w1", "stalled")]
+    assert [(d[0], d[1], d[2]) for d in due] == [("lead", "w1", "stalled")]
     assert clock.scan() == []
     block = ss.alert_block("w1", "stalled", due[0][3], old=due[0][4])
     assert "event: child-stalled" in block and "session: w1" in block
@@ -344,7 +344,7 @@ def test_a_restart_compares_against_what_the_last_daemon_saw(home):
     app = _app(_Manager(lead=lead, w1=w1))
     ss.declare("w1", "session:s9")   # s9 is not here: gone
     first = ss.StateClock(app, summarize_fn=lambda a, n: ss.summarize(a, n, run=_none_run))
-    assert [(c, k) for _, c, k, _, _ in first.scan()] == [("w1", "gone")]
+    assert [(d[1], d[2]) for d in first.scan()] == [("w1", "gone")]
     # A new clock (the next daemon) reads the stored rows: no second notice.
     again = ss.StateClock(_app(_Manager(lead=lead, w1=w1)),
                           summarize_fn=lambda a, n: ss.summarize(a, n, run=_none_run))
@@ -390,28 +390,84 @@ def test_a_spinning_tui_with_fresh_output_still_reads_stalled(home):
     assert ss.summarize(_app(_Manager(w2=busy)), "w2", run=_none_run)["state"] == "working"
 
 
-def test_a_child_whose_run_waits_on_it_is_left_to_cflow2s_notice(home, monkeypatch):
+def test_a_run_wait_is_published_to_session_state_and_told_once_per_wait(home, monkeypatch):
+    # claunch-0d6c2: the cflow2 clock no longer tells the parent; it publishes
+    # the run wait (position, elapsed) here, and this clock judges it with the
+    # one threshold and sends the one notice per wait.
     working = {"state": "working", "on": None}
-    assert ss.transition(working, {"state": "stalled", "run_on_driver": True}) is None
+    assert ss.transition(working, {"state": "stalled", "run_on_driver": True}) == "stalled"
     assert ss.transition(working, {"state": "error", "run_on_driver": True}) == "error"
-    # the run reader sees a task on the driver
+    # _run_signals still reports run_on_driver (a run reader may show it)
     from claude_launcher.cflow2 import runtime
 
     monkeypatch.setattr(runtime, "status", lambda **kw: {
         "status": "running", "tasks": [{"instance": "work@1"}], "calls": []})
     assert ss._run_signals("w1", "/x")["run_on_driver"] is True
-    monkeypatch.setattr(runtime, "status", lambda **kw: {
-        "status": "running", "tasks": [{"instance": "work@1"}],
-        "calls": [{"instance": "work@1", "status": runtime.CALL_OPEN}]})
-    assert "run_on_driver" not in ss._run_signals("w1", "/x")
-    # the clock: stalled shows, nobody is told by it
+    # the clock: a published run wait past the threshold reads stalled and is
+    # told once, with on: run:<wait>; the same wait is not told twice, a
+    # different wait is.
     lead = _Sess("lead", busy=True)
-    w1 = _Sess("w1", parent="lead", quiet=5000)
+    w1 = _Sess("w1", parent="lead", quiet=10)
     app = _app(_Manager(lead=lead, w1=w1))
-    clock = ss.StateClock(app, summarize_fn=lambda a, n: ss.summarize(
-        a, n, run=lambda name, cwd: {"run_on_driver": name == "w1"}))
-    assert clock.scan() == []
-    assert ss.latest_state("w1") == "stalled"
+    clock = ss.StateClock(app, summarize_fn=lambda a, n: ss.summarize(a, n, run=_none_run))
+    try:
+        ss.set_run_wait("w1", {
+            "cwd": "", "scope": "w1", "driver": "w1", "wait": ["work@1"],
+            "wait_names": ["build"], "wait_nodes": ["n.build"], "since": 0.0,
+            "idle_for": 100.0, "restarted": False, "issue": ""})
+        row = ss.summarize(app, "w1", run=_none_run)
+        assert row["state"] == "working"
+        assert row["on"]["kind"] == "run" and row["on"]["id"] == "build"
+        assert clock.scan() == []          # caches the working row
+        ss.set_run_wait("w1", {
+            "cwd": "", "scope": "w1", "driver": "w1", "wait": ["work@1"],
+            "wait_names": ["build"], "wait_nodes": ["n.build"], "since": 0.0,
+            "idle_for": 901.0, "restarted": False, "issue": ""})
+        due = clock.scan()
+        assert [(d[0], d[1], d[2]) for d in due] == [("lead", "w1", "stalled")]
+        assert ss.latest_state("w1") == "stalled"
+        assert clock.scan() == []          # the same wait is told once
+        row = ss.summarize(app, "w1", run=_none_run)
+        assert row["on"] == {"kind": "run", "id": "build", "scope": "w1"}
+        # a different wait earns its own notice
+        ss.set_run_wait("w1", {
+            "cwd": "", "scope": "w1", "driver": "w1", "wait": ["work@2"],
+            "wait_names": ["report"], "wait_nodes": ["n.report"], "since": 0.0,
+            "idle_for": 1000.0, "restarted": False, "issue": ""})
+        due = clock.scan()
+        assert [(d[0], d[1], d[2]) for d in due] == [("lead", "w1", "stalled")]
+        assert due[0][3]["on"]["id"] == "report"
+    finally:
+        ss.clear_run_wait("w1")
+
+
+def test_a_window_reclaimed_restarts_the_stalled_clock_of_the_same_wait(home):
+    # claunch-0d6c2 (sched th-e8db67 m-33bc4b39): after window-reclaimed is
+    # sent the same wait's clock starts over, so the same event is not told
+    # twice at once.
+    lead = _Sess("lead", busy=True)
+    w1 = _Sess("w1", parent="lead", quiet=10)
+    app = _app(_Manager(lead=lead, w1=w1))
+    clock = ss.StateClock(app, summarize_fn=lambda a, n: ss.summarize(a, n, run=_none_run))
+    rw = {"cwd": "", "scope": "w1", "driver": "w1", "wait": ["work@1"],
+          "wait_names": ["build"], "wait_nodes": ["n.build"], "since": 0.0,
+          "idle_for": 100.0, "restarted": False, "issue": ""}
+    try:
+        ss.set_run_wait("w1", rw)
+        assert clock.scan() == []
+        ss.set_run_wait("w1", {**rw, "idle_for": 901.0})
+        due = clock.scan()
+        assert [(d[0], d[1], d[2]) for d in due] == [("lead", "w1", "stalled")]
+        row = {"state": "stalled", "on": {"kind": "run", "id": "build", "scope": "w1"},
+               "why": "run wait build", "run_scope": "w1", "run_issue": ""}
+        asyncio.run(clock._deliver("lead", "w1", "window-reclaimed", row, None,
+                                   "", {"deliver": "terminal"}))
+        assert any("event: child-window-reclaimed" in t for t in lead.delivered)
+        assert ss.take_run_wait_reset("w1") is not None
+        # the consumed reset is gone after one take
+        assert ss.take_run_wait_reset("w1") is None
+    finally:
+        ss.clear_run_wait("w1")
 
 
 def test_an_ended_session_forgets_its_declaration(home):

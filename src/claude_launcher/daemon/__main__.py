@@ -819,6 +819,9 @@ async def _serve(
     # stalled, error or a gone target (claunch-hco3e).
     from . import session_state
 
+    # claunch-0d6c2: old cflow2_child_stall* keys are no longer read; a
+    # warning names the new switch (notify_parent) at every boot.
+    session_state.warn_legacy_stall_config()
     session_state_clock = session_state.StateClock(app)
     manager.exit_hooks.append(session_state_clock.session_exited)
     manager.settle_hooks.append(session_state_clock.session_settled)

@@ -278,6 +278,11 @@ class SessionDef:
     #: directory), because they describe one fault's handling and not the
     #: definition of the session.
     auto_key_switch: bool = False
+    #: claunch-0d6c2: whether the daemon's default parent-child signals
+    #: (stalled/error/gone...) are sent to this session's parent. ``False`` is
+    #: spawn's ``notify_parent: off``; a workflow's ``to_parent`` still
+    #: governs its own child runs.
+    notify_parent: bool = True
     #: Hide Claude Code's built-in Artifact tool for this session. Persisted
     #: in the definition so both daemon restore and an operator reborrow keep
     #: the same tool surface.
@@ -525,6 +530,7 @@ class SessionDef:
             # above: a session that never asked for it keeps the record it
             # had before the field existed.
             **({"auto_key_switch": True} if self.auto_key_switch else {}),
+            **({"notify_parent": False} if not self.notify_parent else {}),
             "task": self.task,
             "issue": self.issue,
             "keep_alive": self.keep_alive,
@@ -644,6 +650,7 @@ class SessionDef:
             null_token=bool(data.get("null_token")),
             key_id=str(data.get("key_id") or "").strip() or None,
             auto_key_switch=bool(data.get("auto_key_switch")),
+            notify_parent=bool(data.get("notify_parent", True)),
             disable_artifact_tool=bool(data.get("disable_artifact_tool")),
             task=str(data.get("task") or "").strip() or None,
             issue=str(data.get("issue") or "").strip() or None,
