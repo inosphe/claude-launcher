@@ -1,25 +1,20 @@
 """A wait probe reads the run's start inputs (claunch-b847d).
 
-sweep-job-v2's ``sweep-wait`` probe is a fixed argv that references the run's
-start inputs: the daemon fills ``job`` and ``database`` as ``cflow_inputs``
-(``delayed_sweep.watch_body``), and the engine stores them in
-``data.inputs``, which the probe reaches as ``$CFLOW_IN_<NAME>``.
+A wait probe's fixed argv can reference the run's start inputs: the spawner
+fills ``cflow_inputs``, the engine stores them in ``data.inputs``, and the probe
+reaches them as ``$CFLOW_IN_<NAME>``.
 
-The command part of the probe is a literal now (claunch-sr6ex): it used to
-start with ``$CFLOW_IN_PYTHON $CFLOW_IN_TOOL``, and an empty value made
-``argv[0]`` the empty string, which on Windows failed with ``[WinError 87]``
-and everywhere else counted as an undecidable probe (claunch-dt5cr). Only the
-two remaining references can be empty, and a literal ``claunch`` is what the
-package installs.
+The command part of the probe is a literal (claunch-sr6ex): it used to start
+with ``$CFLOW_IN_PYTHON $CFLOW_IN_TOOL``, and an empty value made ``argv[0]``
+the empty string, which on Windows failed with ``[WinError 87]`` and elsewhere
+counted as an undecidable probe (claunch-dt5cr).
 
-The first test runs the real chart and the daemon clock's ``wait_tick`` with a
+The first test runs a chart through the daemon clock's ``wait_tick`` with a
 capturing runner, so the probe's argv and the environment it is given are both
 measured; the second measures the ``$CFLOW_IN_*`` expansion itself.
 """
 
 from __future__ import annotations
-
-from pathlib import Path
 
 import yaml
 
@@ -28,23 +23,46 @@ from claude_launcher.daemon import cflow2_clock
 
 T0 = 1_000_000.0
 SCOPE = "s9"
-WORKFLOW = Path(runtime.__file__).resolve().parents[1] / "workflows" / "v2" / "sweep-job-v2.yaml"
 JOB = "c758d48e06ce10b3a90cc4ad"
+CHART = """cflow: 2
+name: probe-inputs
+inputs:
+  job:
+    type: string
+    default: ""
+  database:
+    type: string
+    default: ""
+nodes:
+  attend:
+    prompt: A
+    returns:
+      ok: {state: str}
+body:
+  seq:
+    - attend
+    - id: sweep-wait
+      wait:
+        probe: ["claunch", "delayed-sweep", "job-state", "--job", "$CFLOW_IN_JOB",
+                "--database", "$CFLOW_IN_DATABASE"]
+        poll: 60
+        seconds: 900
+        describe: done
+"""
 
 
 def _chart():
-    return frontend.compile_text(WORKFLOW.read_text(encoding="utf-8"))
+    return frontend.compile_text(CHART)
 
 
 def _probe():
-    """The ``sweep-wait`` probe argv as the chart declares it."""
-    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    loop = doc["body"]["seq"][1]["loop"]
-    return loop["do"]["seq"][0]["wait"]["probe"]
+    """The probe argv as the chart declares it."""
+    doc = yaml.safe_load(CHART)
+    return doc["body"]["seq"][1]["wait"]["probe"]
 
 
 def _watch(tmp_path):
-    """The sweep-job-v2 run the daemon starts for a batch tip, past ``attend``."""
+    """Start the chart and report its first node."""
     inputs = {"job": JOB, "database": str(tmp_path / "delayed-sweeps.sqlite3")}
     runtime.start(_chart(), cwd=str(tmp_path), scope=SCOPE, inputs=inputs, now=T0)
     runtime.report("attend", value={"state": "QUEUED"}, cwd=str(tmp_path), scope=SCOPE,

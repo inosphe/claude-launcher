@@ -19941,7 +19941,7 @@ async def h_session_spawn(request: web.Request) -> web.Response:
                          if actor.get("kind") == actors.AGENT else "")
     if actor.get("kind") == actors.AGENT and (root or permission_reason or not spawn_gate_exempt(body)):
         return await _file_spawn_request(request, parent, body, root=root, reason=reason)
-    # A cflow run's own spawn (a ``session`` delegation, the sweep watcher)
+    # A cflow run's own spawn (a ``session`` delegation)
     # carries a profile/model only from a routing slot: the workflow's declared
     # default or the person's setting on the Routing slots card, never the
     # agent's words (claunch-h6qjq). Those are a person's choices, so the

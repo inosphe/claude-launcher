@@ -3,8 +3,8 @@ name: improv-leader-v2
 description: >
   배치 머지를 처리하고 각 성공한 머지 결과를 고정 브랜치와 지속 검증 큐에
   기록하는 리더. 사후 스윕은 큐가 머지 5건 단위로 묶어, 데몬 큐 실행 프로세스가
-  낮은 테스트 우선순위로 수행하고 감시 자식 세션(sweep-job-v2)이 주기 알림으로
-  지켜본다. 다음 머지 회차는 스윕을 기다리지 않는다. 회귀 실패 시 해당 저장소의 새 일반
+  낮은 테스트 우선순위로 수행한다. 데몬 Clock이 스윕 결과를 소유 리더에게 한 번 통지하고,
+  대기 중 held 상태인 소유자를 결과 통지로 깨운다. 다음 머지 회차는 스윕을 기다리지 않는다. 회귀 실패 시 해당 저장소의 새 일반
   머지를 중단하고 수정 자식 세션을 생성한다. 수정 머지의 전체 검증이 통과하면
   재개한다. restart_live 입력(기본 true)에 따라 배치 뒤 라이브 반영을 확인한다.
   전체 스윕 완료를 기다리지 않고 반영하므로 검증 전 코드가 라이브에 올라갈 수 있다.
@@ -25,16 +25,6 @@ filter_roles:
 default_child_cflow: improv-worker-v2
 
 include: [improv-common]
-
-# 이 런 바깥에서 데몬이 세우는 세션의 라우팅 자리(claunch-cvife.1). 스윕 작업
-# 감시 세션(sweep-job-v2)은 데몬의 delayed_sweep이 리더의 자식으로 세우고, 그
-# profile을 이 slot으로 정한다 — 설정 페이지 Routing slots에서 고르고, 설정이
-# 없으면 지금처럼 리더의 profile을 물려받는다. 런 시작 입력은 없다.
-routing_slots:
-  sweep-watch:
-    label: 스윕 작업 감시 세션
-    help: 데몬이 머지 배치 스윕마다 세우는 sweep-job-v2 감시 세션
-    default: session
 
 inputs:
   restart_live:
@@ -701,11 +691,13 @@ nodes:
         priority=0이다.
       - 배치 스윕: 큐는 같은 저장소의 대기 중 머지를 5건(또는 가장 오래된 머지가
         5분 대기)씩 묶는다 — 통합 창과 같은 규칙이다. 누적 체크포인트라 가장 새 머지(배치 tip)의 스냅샷 하나를
-        스윕하면 앞선 머지 전부가 덮인다(`covered`). 데몬이 tip마다 감시
-        자식 세션(sweep-job-v2)을 스폰하고, 스윕은 격리된 detached 워크트리에서 낮은
-        우선순위로 돈다. 감시 자식은 창 대기 동안 주기 알림을 받아 idle hold로 내려가지
-        않는다. 리더는 자식에게 일을 시키지도 기다리지도 않는다 — 결과는 큐와 데몬
-        통지가 전한다. 설정은 `delayed_sweep_batch_size`(0이면 머지마다 따로)와
+        스윕하면 앞선 머지 전부가 덮인다(`covered`). 스윕은 격리된 detached 워크트리에서
+        낮은 우선순위로 돈다. 데몬 Clock이 큐를 지켜보고 결과가 나오면 소유 리더에게 한 번
+        통지하며, held 상태인 소유자는 그 결과 통지로 깨어난다. 리더는 자식에게 일을
+        시키지도 기다리지도 않는다 — 결과는 큐와 데몬 통지가 전한다. 실패·stuck tip의 덮인
+        머지를 자동으로 푸는 unbatch는 `delayed_sweep_auto_unbatch`(기본 false)로 켜며,
+        기본값에서는 리더가 필요할 때 `claunch delayed-sweep unbatch --job <tip>`을 실행한다.
+        설정은 `delayed_sweep_batch_size`(0이면 머지마다 따로)와
         `delayed_sweep_batch_settle`이다.
         사후 스윕(priority<0)은 측정 창이 비어 있을 때만 시작하고, 실행 중에도
         lane B만 쓴다 — 표적 실행은 lane A와 C를 계속 받는다. 창이 계속 바쁘면
@@ -1116,8 +1108,9 @@ nodes:
            이슈와 SHA. 어느 머지가 원인인지 확인하지 못했으면 「원인 미상」이라고 적는다.
          - 재현 명령과 완료 기준(실패 테스트가 그 SHA 위의 수정에서 통과)
          원인 머지를 좁히려면 `claunch delayed-sweep unbatch --job <실패 job>`으로
-         덮인 머지를 하나씩 재게 할 수 있다. 자동으로는 돌지 않으며, 창 비용이 크므로
-         원인을 좁히는 것이 수정에 필요할 때만 쓴다.
+         덮인 머지를 하나씩 재게 할 수 있다. 기본값에서는 자동으로 돌지 않으며
+         (`delayed_sweep_auto_unbatch=false`; 켜면 데몬 Clock이 실패·stuck tip을 자동으로
+         푼다), 창 비용이 크므로 원인을 좁히는 것이 수정에 필요할 때만 쓴다.
       3. 워커 만들기: `children`으로 슬롯을 확인하고 `spawn`으로 worker 자식 세션을
          만든다. 별도 세션 접두사 worktree, issue=<수정 이슈>,
          cflow_inputs: {relation: independent}, workflow: improv-worker-v2를 명시한다.

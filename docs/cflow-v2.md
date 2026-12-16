@@ -1923,8 +1923,6 @@ sync_project_layer.py`가 쓰는 방식과 같다). 생성기는 이 표 블록�
 | stack-v2 | base | string | true | - | - |
 | stack-v2 | remote | string |  | - | - |
 | stack-v2 | repo | string |  | - | - |
-| sweep-job-v2 | job | string | true | - | - |
-| sweep-job-v2 | database | string |  | "" | - |
 <!-- end: generated input declarations -->
 
 #### 회차 리셋과 잠금(`round_reset`·`lock`, claunch-5h24e.1)
@@ -6389,7 +6387,6 @@ profile을 설정 페이지에서 정하고 런 시작 입력으로 덮을 수 �
 | `improv-worker-v2/design` | 워커가 세우는 하위 워커 — 정말 어려운 설계·Decision 일감(10g, claunch-day9l) | 없음 | 워커의 profile `@large` |
 | `improv-worker-v2/hard` | 워커가 세우는 하위 워커 — 다소 어려운 과제(10g, claunch-day9l) | 없음 | 워커의 profile `@medium` |
 | `improv-worker-v2/easy` | 워커가 세우는 하위 워커 — 쉬운 과제(10g, claunch-day9l) | 없음 | 워커의 profile `@small` |
-| `improv-leader-v2/sweep-watch` | 지연 스윕의 작업 감시 세션(`daemon/delayed_sweep.watch_route`) | 없음 | 리더의 profile |
 
 `improv-worker-v2`의 `design`·`hard`·`easy`는 `improv-coordinator-v2`의 같은 이름 slot과 id가
 다르다(`<workflow>/<slot>`의 앞부분이 다르다). 설정 페이지 Routing slots에는 두 벌이 따로
@@ -6898,7 +6895,7 @@ lane B만 받는다. 표적 테스트는 그 옆에서 lane A와 C를 계속 받
 OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 우선순위를
 낮출 수 있으며 양수 우선순위·force는 운영자 권한을 유지한다.
 
-#### 배치 스윕과 감시 자식 세션 (claunch-yfkt2)
+#### 배치 스윕과 데몬 결과 통지 (claunch-yfkt2, claunch-4s5l6)
 
 리더의 머지 관문은 워커의 표적 단위 테스트와 `merge_ready` 심사까지다. 전체 스윕은 머지 뒤
 큐가 맡고 리더는 기다리지 않는다. 머지마다 enqueue하는 규칙은 그대로이고, 큐가 스윕 횟수를
@@ -6913,24 +6910,20 @@ OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 �
 - 판정 전파: tip이 `passed`면 covered 작업은 같은 영수증으로 `passed`(통지 없음)가 된다.
   tip이 실패하면 covered 작업은 그대로 두고, `unbatch --job <tip>`이 그것들을 개별
   `queued` 작업으로 풀어(`bisect_of`=tip) 개별 스윕으로 원인 머지를 좁힌다. `unbatch`는
-  리더가 필요할 때만 수동으로 실행한다. 자동 실행은 없다(claunch-xavjh.4).
+  기본값에서 리더가 필요할 때만 수동으로 실행한다(claunch-xavjh.4).
+  `delayed_sweep_auto_unbatch`(기본 `false`)를 켜면 데몬 Clock이 `failed`·`stuck` tip의
+  covered 작업을 틱마다 자동으로 풀고, 그 수를 결과 통지 블록에 적는다. 켜져 있지 않으면
+  통지 블록은 수동 `unbatch --job <tip>` 명령만 싣는다.
   tip을 `cancel`하면 covered 작업은 묶기 풀로 돌아간다.
-- 감시 자식: 데몬 Clock이 tip이 `running`이 된 뒤에 `sweep-job-v2` 런을 도는 자식 세션을 리더의 자식으로
-  spawn한다(창 순번을 기다리는 `queued` tip에는 세션이 없다. 동시에 3개까지, 실패하면 300초 뒤 재시도, 실패해도 스윕은 돈다). 스윕 프로세스는
-  전과 같이 데몬이 시작하고 테스트 창에서 priority -1로 대기한다. 자식은 직접 테스트를
-  돌리지 않는다.
-- 주기 알림: 자식의 `wait`(probe `job-state`, 60초 poll)는 900초마다 timeout으로 런을 옮기고,
-  데몬 clock이 드라이버에 「the run moved」 블록을 보내 idle hold된 자식도 깨운다(6.5).
-  깨어난 자식은 `claunch delayed-sweep nudge --job <id>`의 문구를 읽는다: 창을 쥐고 돌 때는
-  TEST WINDOW HELD(건드리지 않는다), 창 순번을 기다릴 때는 WAITING FOR WINDOW 또는 QUEUED
-  (할 일 없음). 판정이 나면 `result` 단계가 passed는 보고만, failed는 덮인 머지 목록을
-  보고에 적고 리더에게 한 줄을 보낸다. `unbatch`는 실행하지 않는다.
-- 대기 상한: 자식은 단발성이다. 알림 8회(약 2시간) 동안 판정이 없으면 `timed-out` 단계가
-  `timed_out`, 작업 id, 큐 상태 한 줄을 보고하고 런이 끝난다(kill-on-end). `loop.max`는 상한이
-  아니다(`loop_limit`으로 사람을 기다린다). 상한 뒤에는 같은 job(같은 generation)에 감시 자식을
-  다시 세우지 않는다(`retry-watcher`가 새로 요청한다). 결과는 감시 자식과 무관하게 Clock이 소유
-  리더에게 `claunch delayed-sweep: result` 블록으로 전달하며, failed·stuck 블록은 수동으로 쓸 수
-  있는 `unbatch --job <tip>` 명령을 함께 싣는다.
+- 결과 통지: 데몬 Clock이 `NOTIFIED` 상태(`passed`·`failed`·`stuck`·`skipped`)가 된 작업의
+  `claunch delayed-sweep: result` 블록을 소유 리더에게 한 번 전달하고 `notified`를 표시한다.
+  리더 세션이 idle hold(`held_at`) 상태면 전달이 `notice`로 세션을 깨워 결과를 전한다.
+  그래서 배치 스윕을 지켜보는 자식 세션이 없어도 대기 중인 소유 리더가 idle hold에 머물지
+  않는다. 전달에 성공하지 못하면 다음 틱에 다시 시도한다.
+- 감시 세션 제거: claunch-4s5l6에서 `sweep-job-v2` 런을 띄우는 감시 자식 세션, 주기 알림,
+  대기 상한(알림 8회, 약 2시간), `retry-watcher`·`nudge` 명령, `improv-leader-v2/sweep-watch`
+  라우팅 slot을 제거했다. 같은 스윕 결과가 데몬 결과 블록과 감시 세션 메시지로 두 번
+  통지되던 경로도 없어졌다.
 - 우선순위: 스윕은 priority -1이라 대기 중 단위 테스트(0)를 막지 않는다. 창의 lane B에 빈
   자리가 있을 때 시작하며, 실행 중에도 lane B만 써서 표적 실행이 lane A와 C를 받는다
   (claunch-xavjh.2, 그리고 창이 통째로 비어야 한다는 조건을 lane B 여유로 바꾼

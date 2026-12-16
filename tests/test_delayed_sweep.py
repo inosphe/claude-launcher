@@ -1571,34 +1571,6 @@ def test_job_state_reports_the_tip_verdict_for_a_covered_merge(repo, tmp_path):
     out = run("job-state", "--job", jobs[0]["id"])
     assert out.returncode == 0 and json.loads(out.stdout)["status"] == "passed"
     assert run("job-state", "--job", tip["id"]).returncode == 0
-    assert run("nudge", "--job", jobs[0]["id"]).stdout.startswith("DONE")
-
-
-def test_nudge_tells_a_waiting_job_to_stay_put(repo, tmp_path):
-    q = queue(tmp_path)
-    job, _ = enqueue(q, repo, "a")
-    db = q.database
-    out = subprocess.run([sys.executable, str(TOOL.with_name("delayed_sweep.py")), "--database", str(db),
-                          "nudge", "--job", job["id"]], capture_output=True, text=True)
-    assert out.returncode == 0
-    assert out.stdout.split()[0] in ("QUEUED:", "WAITING")
-    assert "Nothing needs doing" in out.stdout or "nothing needs doing" in out.stdout
-
-
-def test_the_done_nudge_names_the_packaged_command_not_a_checkout_path(repo, tmp_path):
-    """A sweep-watching session in a repository without the wrapper would run a
-    file that is not there (claunch-sr6ex, found in peer review): every message
-    nudge_text writes is an instruction a session follows, so the DONE one names
-    the installed command like the workflow prose does."""
-    from claude_launcher import delayed_sweep_cli
-
-    q = queue(tmp_path)
-    job, _ = enqueue(q, repo, "a")
-    q.finish(job["id"], "passed", "receipt")
-    text = delayed_sweep_cli.nudge_text(q, job["id"])
-    assert text.startswith("DONE")
-    assert "claunch delayed-sweep status" in text
-    assert "tools/delayed_sweep.py" not in text
 
 
 def test_a_queue_file_without_the_batch_columns_is_upgraded(tmp_path):
@@ -1616,16 +1588,6 @@ def test_a_queue_file_without_the_batch_columns_is_upgraded(tmp_path):
     assert {"covered_by", "formed", "child", "bisect_of"} <= columns
 
 
-def spawner(names, fail=False):
-    calls = []
-    def spawn(parent, body):
-        calls.append((parent, body))
-        if fail:
-            raise RuntimeError("daemon refused")
-        return names[len(calls) - 1]
-    return calls, spawn
-
-
 def live_manager():
     return SimpleNamespace(get=lambda name: SimpleNamespace(exited=False))
 
@@ -1641,141 +1603,36 @@ def reporting_manager(delivered):
     return SimpleNamespace(get=lambda name: _Session())
 
 
-def test_the_clock_gives_each_batch_tip_one_watching_child_and_still_sweeps(repo, tmp_path, monkeypatch):
-    q = queue(tmp_path)
-    jobs = merges(q, repo, list("abcde"))
-    calls, spawn = spawner(["w1", "w2"])
-    async def launch(*args, **kwargs):
-        return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
-    clock = Clock(live_manager(), q, batch=True, spawn=spawn, policy=(5, 3600))
-    asyncio.run(clock.tick())
-    asyncio.run(clock.tick())
-    assert len(calls) == 1
-    parent, body = calls[0]
-    assert parent == "leader" and body["workflow"] == "sweep-job-v2" and body["workflow_version"] == 2
-    assert body["cflow_inputs"]["job"] == jobs[-1]["id"] and body["beads"] is False
-    # The watcher is a one-shot job, and its run says so; the daemon composes
-    # this body itself, so the name has to ride here too (claunch-k3acp).
-    assert body["role"] == daemon_sweep.WATCH_ROLE == "oneshot"
-    assert q.get(jobs[-1]["id"])["child"] == "w1"
-    assert q.get(jobs[-1]["id"])["status"] == "running"
+def test_batching_follows_the_daemon_settings(monkeypatch):
+    assert daemon_sweep.batch_policy({}) == (5, 300.0)
+    assert daemon_sweep.batch_policy({"delayed_sweep_batch_size": 0}) is None
+    assert daemon_sweep.batch_policy({"delayed_sweep_batch_size": 3,
+                                      "delayed_sweep_batch_settle": 60}) == (3, 60.0)
 
 
-def test_the_watch_body_and_its_workflow_name_one_role(repo, tmp_path):
-    """``watch_body`` carries ``default_role`` by hand; this keeps it honest."""
-    from claude_launcher.cflow2 import layers
-    from claude_launcher.daemon import mesh_roles
-
-    declared = (layers.load("sweep-job-v2", None).meta or {}).get("default_role")
-    assert declared == daemon_sweep.WATCH_ROLE, (
-        "sweep-job-v2 and daemon.delayed_sweep.WATCH_ROLE disagree")
-    assert mesh_roles.resolve().get(declared) is not None, (
-        f"{declared!r} is not in the packaged vocabulary — the join would refuse it")
-
-    q = queue(tmp_path)
-    jobs = merges(q, repo, list("abcde"))
-    tip = q.claim(batch=(5, 3600))
-    body = Clock(live_manager(), q).watch_body(q.get(tip["id"]))
-    assert body["role"] == declared
-    assert body["workflow"] == "sweep-job-v2"
-
-
-def test_a_permanent_refusal_is_reported_once_and_never_retried(repo, tmp_path, monkeypatch):
-    """A 4xx about the request itself is final: one attempt, one report
-    (claunch-k3acp — 34 refusals a minute, each with a traceback)."""
-    from claude_launcher.daemon.cflow2_exec import SpawnRefused
-
-    q = queue(tmp_path)
-    jobs = merges(q, repo, list("abcde"))
-    calls = []
-
-    def spawn(parent, body):
-        calls.append((parent, body))
-        raise SpawnRefused("POST /api/sessions/leader/children: session 'leader' is in "
-                           "2 meshes (claunch, leader)", permanent=True)
-
-    delivered = []
-    async def launch(*args, **kwargs):
-        return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
-    clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
-    for _ in range(3):
-        asyncio.run(clock.tick())
-
-    assert len(calls) == 1, "a refusal a retry cannot change was asked again"
-    assert len(delivered) == 1, "the owner was not told exactly once"
-    assert jobs[-1]["id"] in delivered[0]
-    assert "2 meshes" in delivered[0]
-    assert q.get(jobs[-1]["id"])["child"] == ""
-    assert q.get(jobs[-1]["id"])["status"] == "running", "the sweep must not be held back"
-
-
-def test_a_requeued_job_gets_a_watcher_without_a_daemon_restart(repo, tmp_path, monkeypatch):
-    """The report's recovery advice has to work (review of 4f3f8b85).
-
-    The refusal is remembered per generation, and ``retry-watcher`` bumps the
-    generation. Without that, the job's watcher could only come back after a
-    daemon restart: ``retry-watcher`` would move a counter nothing read, and
-    the same id would be skipped for the life of the daemon."""
-    from claude_launcher.daemon.cflow2_exec import SpawnRefused
-
+def test_the_result_notice_of_a_failed_tip_names_unbatch(repo, tmp_path, monkeypatch):
+    """The notice carries the manual step while auto-unbatch is off (the default)."""
     q = queue(tmp_path)
     jobs = merges(q, repo, list("abcde"))
     tip = jobs[-1]["id"]
-    calls = []
-    refuse = {"on": True}
-
-    def spawn(parent, body):
-        calls.append(parent)
-        if refuse["on"]:
-            raise SpawnRefused("session 'leader' is in 2 meshes (claunch, leader)",
-                               permanent=True)
-        return "w1"
-
+    q.claim(batch=(5, 3600))
+    q.finish(tip, "failed", "receipt")
     delivered = []
-    async def launch(*args, **kwargs):
-        return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
-    clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
-    asyncio.run(clock.tick())  # claims the tip; its watcher starts once it runs (claunch-1rsgm)
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config", lambda: {})
+    clock = Clock(reporting_manager(delivered), q, batch=True, policy=(5, 3600))
     asyncio.run(clock.tick())
-    assert len(calls) == 1 and len(delivered) == 1
-    asyncio.run(clock.tick())
-    assert len(calls) == 1, "a final refusal was asked again"
-
-    # The owner fixes the cause and asks for the watcher again.
-    refuse["on"] = False
-    assert q.retry_watcher(tip) == 1
-    clock.spawn_tried.clear()
-    asyncio.run(clock.tick())
-    assert len(calls) == 2, "the job still had no watcher after the cause was fixed"
-    assert q.get(tip)["child"] == "w1"
+    assert any(f"unbatch --job {tip}" in text and "nothing runs it automatically" in text
+               and "delayed-sweep: result" in text for text in delivered)
 
 
-def test_the_requeue_then_retry_watcher_route_the_refusal_names_works(repo, tmp_path, monkeypatch):
-    """The refusal tells an owner to run two commands; both are needed.
-
-    ``requeue`` alone does not do it. The daemon remembers a final refusal per
-    ``(job, generation)`` and ``requeue`` leaves the generation alone, so on a
-    job that was refused before it went stuck the watcher still does not
-    appear — measured here as ``child`` staying empty after the requeue tick.
-    The pair is what works, which is why the message names both rather than
-    just "requeue".
-    """
-    from claude_launcher.daemon.cflow2_exec import SpawnRefused
-
+def test_a_failed_batch_tip_notifies_the_owner_once_without_a_watcher(repo, tmp_path, monkeypatch):
+    """claunch-4s5l6: one failure notice to the owning leader, no watcher session."""
     q = queue(tmp_path)
     jobs = merges(q, repo, list("abcde"))
     tip = jobs[-1]["id"]
-    calls, refuse = [], {"on": True}
+    q.claim(batch=(5, 3600))
+    q.finish(tip, "failed", "receipt")
     delivered = []
-
-    def spawn(parent, body):
-        calls.append(parent)
-        if refuse["on"]:
-            raise SpawnRefused("session 'leader' is in 2 meshes (claunch, leader)", permanent=True)
-        return "w"
 
     class Owner:
         exited = False
@@ -1784,264 +1641,124 @@ def test_the_requeue_then_retry_watcher_route_the_refusal_names_works(repo, tmp_
             delivered.append(text)
             return True
 
-    def manager(name):
-        # The owner is there; the watcher a dead sweep-job run left behind is not.
-        if name == "leader":
-            return Owner()
-        return SimpleNamespace(exited=True)
-
-    async def launch(*args, **kwargs):
-        return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
-    clock = Clock(SimpleNamespace(get=manager), q, batch=True, spawn=spawn, policy=(5, 3600))
-
-    # A final refusal is recorded while the tip is still watchable.
-    asyncio.run(clock.tick())  # claims the tip; its watcher starts once it runs (claunch-1rsgm)
-    asyncio.run(clock.tick())
-    assert len(calls) == 1 and clock.spawn_permanent, "the refusal was not remembered"
-
-    # The runner then exhausts its retries: the tip parks as stuck with its watcher gone.
-    with q.connect() as db:
-        db.execute("UPDATE jobs SET status='stuck', child='w1', failures=? WHERE id=?",
-                   (mod.RETRY_LIMIT - 1, tip))
-    q.finish(tip, "retry", detail="uv sync failed")
-    assert q.get(tip)["status"] == "stuck"
-
-    # First command: requeue. Alone it is not enough — the memory is per generation.
-    refuse["on"] = False
-    q.requeue(tip)
-    clock.spawn_tried.clear()
-    asyncio.run(clock.attend(q, (5, 3600)))
-    assert len(calls) == 1, "requeue alone revived the refused spawn; the message could say one command"
-    assert q.get(tip)["child"] == ""
-
-    # Second command: the one the refusal names.
-    assert q.retry_watcher(tip) == 1
-    q.claim(batch=(5, 3600))  # the watcher starts when the requeued sweep runs
-    assert q.get(tip)["status"] == "running"
-    clock.spawn_tried.clear()
-    asyncio.run(clock.attend(q, (5, 3600)))
-    assert len(calls) == 2, "the pair the refusal prints did not produce a watcher"
-    assert q.get(tip)["child"] == "w"
+    manager = SimpleNamespace(get=lambda name: Owner())
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config", lambda: {})
+    clock = Clock(manager, q, batch=True, policy=(5, 3600))
+    for _ in range(3):
+        asyncio.run(clock.tick())
+    assert len(delivered) == 1
+    assert delivered[0].count("# claunch delayed-sweep: result") == 1
+    assert "status: failed" in delivered[0]
+    assert q.get(tip)["notified"] == 1
+    assert q.get(tip)["child"] == "", "no watching child session is attached"
+    assert [q.get(j["id"])["status"] for j in jobs[:-1]] == ["covered"] * 4
 
 
-def test_a_job_with_a_verdict_is_not_given_a_retry_watcher(repo, tmp_path):
-    q = queue(tmp_path)
-    job, _ = enqueue(q, repo, "a")
-    q.claim()
-    q.finish(job["id"], "passed", "receipt")
-    with pytest.raises(ValueError, match="verdict"):
-        q.retry_watcher(job["id"])
-
-
-def test_a_stuck_job_is_not_given_a_retry_watcher_but_is_told_to_requeue(repo, tmp_path):
-    """claunch-k3acp.1: the command reported a generation nothing could read.
-
-    ``retry_watcher`` refused only the past-the-verdict statuses, while
-    ``unattended`` selected a literal list that excluded ``stuck``. A stuck job
-    therefore took the bump and was told it had asked for a watcher, and
-    ``Clock.attend`` never spawned one -- the recovery advice handed to the
-    owner did nothing on exactly the status whose notice recommends it.
-    """
-    q = queue(tmp_path)
-    job, _ = enqueue(q, repo, "a")
-    with q.connect() as db:
-        db.execute("UPDATE jobs SET failures=? WHERE id=?", (mod.RETRY_LIMIT - 1, job["id"]))
-    q.finish(job["id"], "retry", detail="uv sync failed")
-    assert q.get(job["id"])["status"] == "stuck"
-
-    with pytest.raises(ValueError) as raised:
-        q.retry_watcher(job["id"])
-    message = str(raised.value)
-    assert "stuck" in message
-    assert f"requeue --job {job['id']}" in message, "the refusal must name the command that works"
-    assert f"retry-watcher --job {job['id']}" in message, (
-        "requeue alone is not enough when the job was already refused at this generation; "
-        "the message must name both, and "
-        "test_the_requeue_then_retry_watcher_route_the_refusal_names_works measures why")
-    assert q.get(job["id"])["generation"] == 0, "a refused request must not move the generation"
-
-    # The route it names does work, and after it the watcher request is legal.
-    q.requeue(job["id"])
-    assert q.retry_watcher(job["id"]) == 1
-
-
-def test_every_status_retry_watcher_accepts_is_one_unattended_would_watch(repo, tmp_path):
-    """The refusal list and the selection are one tuple (claunch-k3acp.1).
-
-    They were written apart -- a blacklist against a literal SELECT -- and the
-    gap between them was the defect. This measures both against the same
-    statuses so a status added to one side and not the other turns red instead
-    of silently accepting a request nothing reads.
-    """
-    statuses = ("pending", "queued", "retry", "running", "covered",
-                "passed", "failed", "stuck", "cancelled")
-    q = queue(tmp_path)
-    accepted, watched = [], []
-    for index, status in enumerate(statuses):
-        job, _ = enqueue(q, repo, f"m{index}")
-        with q.connect() as db:
-            db.execute("UPDATE jobs SET status=?, formed=1, child='', covered_by=? WHERE id=?",
-                       (status, "the-tip" if status == "covered" else None, job["id"]))
-        try:
-            q.retry_watcher(job["id"])
-            accepted.append(status)
-        except ValueError:
-            pass
-        if any(j["id"] == job["id"] for j in q.unattended()):
-            watched.append(job["id"])
-            # unattended is the watcher question, so what it picks must be bumpable
-            assert status in accepted, f"unattended watches {status}, but retry_watcher refuses it"
-        with q.connect() as db:
-            db.execute("UPDATE jobs SET child='taken' WHERE id=?", (job["id"],))
-
-    assert accepted == list(mod.WATCHABLE)
-    assert len(watched) == len(mod.WATCHABLE)
-
-
-def test_retry_watcher_from_the_command_line(repo, tmp_path):
-    db = tmp_path / "jobs.sqlite3"
-    q = mod.Queue(db)
-    job, _ = enqueue(q, repo, "a")
-    tool = TOOL.with_name("delayed_sweep.py")
-    out = subprocess.run([sys.executable, str(tool), "--database", str(db),
-                          "retry-watcher", "--job", job["id"]],
-                         capture_output=True, text=True)
-    assert out.returncode == 0, out.stderr
-    answer = json.loads(out.stdout)
-    assert answer["generation"] == 1
-    assert answer["status"] == "queued", "the answer names the status that makes the bump readable"
-    assert q.get(job["id"])["status"] == job["status"], "the job itself must not move"
-
-
-def test_the_command_line_fails_on_a_stuck_job_and_names_requeue(repo, tmp_path):
-    """A person running the notice's advice must not get exit 0 on a no-op."""
-    db = tmp_path / "jobs.sqlite3"
-    q = mod.Queue(db)
-    job, _ = enqueue(q, repo, "a")
-    with q.connect() as conn:
-        conn.execute("UPDATE jobs SET failures=? WHERE id=?", (mod.RETRY_LIMIT - 1, job["id"]))
-    q.finish(job["id"], "retry", detail="uv sync failed")
-    tool = TOOL.with_name("delayed_sweep.py")
-    out = subprocess.run([sys.executable, str(tool), "--database", str(db),
-                          "retry-watcher", "--job", job["id"]],
-                         capture_output=True, text=True)
-    assert out.returncode == 2, "a refused request must not read as success"
-    assert out.stdout == ""
-    assert "stuck" in out.stderr and f"requeue --job {job['id']}" in out.stderr
-    assert q.get(job["id"])["generation"] == 0
-
-
-def test_a_transient_refusal_is_still_retried_and_not_reported(repo, tmp_path, monkeypatch):
-    """No answer, a timeout or a 5xx can change on the next tick."""
-    from claude_launcher.daemon.cflow2_exec import SpawnRefused
-
-    q = queue(tmp_path)
-    merges(q, repo, list("abcde"))
-    calls = []
-
-    def spawn(parent, body):
-        calls.append((parent, body))
-        raise SpawnRefused("cannot reach daemon at http://127.0.0.1:9: timed out")
-
-    delivered = []
-    async def launch(*args, **kwargs):
-        return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
-    clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
-    asyncio.run(clock.tick())  # claims the tip; its watcher starts once it runs (claunch-1rsgm)
-    asyncio.run(clock.tick())
-    # Backed off within SPAWN_BACKOFF, as before: one attempt so far.
-    assert len(calls) == 1
-    assert delivered == []
-    # Once the backoff has passed the same job is asked again.
-    clock.spawn_tried.clear()
-    asyncio.run(clock.tick())
-    assert len(calls) == 2
-    assert delivered == []
-
-
-def test_a_failed_spawn_is_retried_later_and_does_not_stop_the_sweep(repo, tmp_path, monkeypatch):
-    q = queue(tmp_path)
-    jobs = merges(q, repo, list("abcde"))
-    calls, spawn = spawner([], fail=True)
-    async def launch(*args, **kwargs):
-        return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
-    clock = Clock(live_manager(), q, batch=True, spawn=spawn, policy=(5, 3600))
-    asyncio.run(clock.tick())
-    asyncio.run(clock.tick())
-    assert len(calls) == 1  # backed off
-    assert q.get(jobs[-1]["id"])["status"] == "running"
-    assert q.get(jobs[-1]["id"])["child"] == ""
-
-
-def test_an_exited_watcher_is_replaced(repo, tmp_path, monkeypatch):
-    q = queue(tmp_path)
-    jobs = merges(q, repo, list("abcde"))
-    q.claim(batch=(5, 0))
-    q.attach_child(jobs[-1]["id"], "gone")
-    calls, spawn = spawner(["w2"])
-    async def launch(*args, **kwargs):
-        return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
-    manager = SimpleNamespace(get=lambda name: SimpleNamespace(exited=(name == "gone")))
-    asyncio.run(Clock(manager, q, batch=True, spawn=spawn, policy=(5, 3600)).tick())
-    assert q.get(jobs[-1]["id"])["child"] == "w2"
-
-
-def test_batching_follows_the_daemon_settings(monkeypatch):
-    assert daemon_sweep.batch_policy({}) == (5, 300.0)
-    assert daemon_sweep.batch_policy({"delayed_sweep_batch_size": 0}) is None
-    assert daemon_sweep.batch_policy({"delayed_sweep_batch_size": 3,
-                                      "delayed_sweep_batch_settle": 60}) == (3, 60.0)
-
-
-def test_a_watcher_starts_when_the_sweep_runs_and_is_not_replaced_when_it_ends(repo, tmp_path, monkeypatch):
-    """claunch-1rsgm: a job waiting for the window holds no watching session, and
-    a watcher that ended at its wait cap does not come back for the same job."""
+def test_the_clock_runs_a_batch_tip_without_spawning_a_watcher(repo, tmp_path, monkeypatch):
     q = queue(tmp_path)
     jobs = merges(q, repo, list("abcde"))
     tip = jobs[-1]["id"]
-    q.dispatch(5, 0)
-    assert q.get(tip)["status"] == "queued"
-    calls, spawn = spawner(["w1", "w2"])
-    alive = {"w1": True}
-    manager = SimpleNamespace(get=lambda name: SimpleNamespace(exited=alive.get(name, True) is False))
-    clock = Clock(manager, q, batch=True, spawn=spawn, policy=(5, 3600))
-    asyncio.run(clock.attend(q, (5, 3600)))
-    assert calls == [] and q.get(tip)["child"] == "", "a queued job was given a session"
+    launched = []
 
-    q.claim(batch=(5, 3600))
-    asyncio.run(clock.attend(q, (5, 3600)))
-    assert len(calls) == 1 and q.get(tip)["child"] == "w1"
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(pid=os.getpid(), returncode=None)
 
-    # The watcher ends at its cap with no verdict: the job is not watched again.
-    alive["w1"] = False
-    clock.spawn_tried.clear()
-    asyncio.run(clock.attend(q, (5, 3600)))
-    assert len(calls) == 1 and q.get(tip)["child"] == ""
-
-    # retry-watcher asks for another one.
-    q.retry_watcher(tip)
-    asyncio.run(clock.attend(q, (5, 3600)))
-    assert len(calls) == 2 and q.get(tip)["child"] == "w2"
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config", lambda: {})
+    clock = Clock(live_manager(), q, batch=True, policy=(5, 3600))
+    asyncio.run(clock.tick())
+    asyncio.run(clock.tick())
+    assert launched, "the sweep itself still starts"
+    assert q.get(tip)["status"] == "running" and q.get(tip)["child"] == ""
 
 
-def test_the_result_notice_of_a_failed_tip_names_unbatch(repo, tmp_path, monkeypatch):
-    """The watcher can be gone by the time a tip fails; the notice carries the step."""
+def test_a_held_owner_is_woken_by_the_result_notice(repo, tmp_path):
+    """No watcher session: the daemon's notice itself wakes a held owner."""
+    from claude_launcher.daemon import manager as manager_mod
+    from claude_launcher.daemon.session import _deliver_after_hold
+
+    assert "notice" in manager_mod.AUTOMATIC_WAKES
+
+    class Awake:
+        exited = False
+
+        def __init__(self, owner):
+            self.owner = owner
+
+        async def deliver(self, text, **kw):
+            self.owner.awake.append(text)
+            return True
+
+    class Held:
+        exited = True
+        held_at = "2026-12-16T00:00:00+00:00"
+        sdef = SimpleNamespace(name="leader")
+
+        def __init__(self):
+            self.awake = []
+            self.by = None
+
+        async def wake_on_message(self, name, *, by=""):
+            self.by = by
+            return Awake(self)
+
+        async def deliver(self, text, **kw):
+            return await _deliver_after_hold(self, text, **kw)
+
+    owner = Held()
+    q = queue(tmp_path)
+    bad, _ = enqueue(q, repo, "bad")
+    q.finish(bad["id"], "failed", "receipt")
+    clock = Clock(SimpleNamespace(get=lambda name: owner), q)
+    asyncio.run(clock.tick())
+    assert owner.by == "notice"
+    assert len(owner.awake) == 1 and "# claunch delayed-sweep: result" in owner.awake[0]
+    assert q.get(bad["id"])["notified"] == 1
+    asyncio.run(clock.tick())
+    assert len(owner.awake) == 1
+
+
+def test_an_exited_owner_without_a_hold_is_not_a_delivery_target(repo, tmp_path):
+    q = queue(tmp_path)
+    bad, _ = enqueue(q, repo, "bad")
+    q.finish(bad["id"], "failed", "receipt")
+    owner = SimpleNamespace(exited=True, held_at=None)
+    asyncio.run(Clock(SimpleNamespace(get=lambda name: owner), q).tick())
+    assert q.get(bad["id"])["notified"] == 0
+
+
+def test_auto_unbatch_defaults_off(monkeypatch):
+    from claude_launcher import store
+
+    assert mod.AUTO_UNBATCH is False
+    assert store.DAEMON_DEFAULTS["delayed_sweep_auto_unbatch"] is False
+    assert mod.auto_unbatch_policy({}) is False
+    assert mod.auto_unbatch_policy({"delayed_sweep_auto_unbatch": "false"}) is False
+    assert mod.auto_unbatch_policy({"delayed_sweep_auto_unbatch": True}) is True
+    assert mod.auto_unbatch_policy({"delayed_sweep_auto_unbatch": "yes"}) is True
+
+
+def test_auto_unbatch_releases_covered_merges_when_enabled(repo, tmp_path, monkeypatch):
     q = queue(tmp_path)
     jobs = merges(q, repo, list("abcde"))
     tip = jobs[-1]["id"]
     q.claim(batch=(5, 3600))
     q.finish(tip, "failed", "receipt")
     delivered = []
-    async def launch(*args, **kwargs):
-        return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
-    clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawner([])[1], policy=(5, 3600))
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config",
+                        lambda: {"delayed_sweep_auto_unbatch": True})
+    busy = SimpleNamespace(status=lambda: {"holders": [{}], "queue": []})
+    clock = Clock(reporting_manager(delivered), q, window=busy, batch=True, policy=(5, 3600))
     asyncio.run(clock.tick())
-    assert any(f"unbatch --job {tip}" in text and "delayed-sweep: result" in text for text in delivered)
+    for job in jobs[:-1]:
+        row = q.get(job["id"])
+        assert row["status"] == "queued" and row["bisect_of"] == tip
+    assert len(delivered) == 1
+    assert "released 4 covered merge" in delivered[0]
+    assert "nothing runs it automatically" not in delivered[0]
+    asyncio.run(clock.tick())
+    assert len(delivered) == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -2214,7 +1931,6 @@ def test_a_skipped_merge_is_never_claimed_batched_or_notified(repo, tmp_path):
     assert q.claim(batch=(1, 0)) is None
     assert q.for_session("leader") == []
     assert q.operator_view()["jobs"] == []
-    assert q.unattended() == []
     notices = []
 
     async def deliver(notice):
@@ -2396,16 +2112,6 @@ def test_the_claunch_subcommand_runs_the_same_tool(repo, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["jobs"] == []
 
 
-def test_the_watcher_body_names_the_packaged_command(repo, tmp_path):
-    q = queue(tmp_path)
-    jobs = merges(q, repo, list("abcde"))
-    tip = q.claim(batch=(5, 3600))
-    body = Clock(live_manager(), q).watch_body(q.get(tip["id"]))
-    assert "claunch delayed-sweep" in body["task"]
-    assert "tools/delayed_sweep.py" not in body["task"]
-    assert body["cflow_inputs"] == {"job": tip["id"], "database": str(q.database)}
-
-
 # -- claunch-6oxg6 (D): a daemon restart must not end the runner ------------
 
 GRANDCHILD = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', "
@@ -2580,7 +2286,7 @@ def test_the_clock_reads_and_claims_the_queue_off_the_event_loop(repo, tmp_path)
     q = queue(tmp_path)
     enqueue(q, repo, "a")
     seen = {}
-    for name in ("status", "claim", "dispatch", "unattended"):
+    for name in ("status", "claim", "dispatch"):
         real = getattr(q, name)
 
         def spy(*a, _real=real, _name=name, **k):
@@ -2597,7 +2303,7 @@ def test_the_clock_reads_and_claims_the_queue_off_the_event_loop(repo, tmp_path)
                     batch=True, policy=(5, 3600)).tick()
 
     asyncio.run(run())
-    assert set(seen) == {"status", "claim", "dispatch", "unattended"}
+    assert set(seen) == {"status", "claim", "dispatch"}
     assert all(t is not loop[0] for ts in seen.values() for t in ts)
 
 

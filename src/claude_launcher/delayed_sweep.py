@@ -163,6 +163,10 @@ PAUSES_REMOVED = ("regression pauses were removed (claunch-xavjh.4): a failed sw
 #: for the batch, and a failure is narrowed afterwards with ``unbatch``.
 BATCH_SIZE = 5
 BATCH_SETTLE = 300.0
+#: Whether the daemon Clock unbatches a failed or stuck batch tip by itself.
+#: Off by default (claunch-4s5l6): a failed sweep leaves its covered merges
+#: for the leader to release with ``unbatch`` when narrowing the cause needs it.
+AUTO_UNBATCH = False
 #: Bounds on the waiting queue (claunch-flg0f.2). A post-merge sweep is worth
 #: running for the tip it verifies, and that value falls as the tip ages: on
 #: 2026-11-25 one queue held 112 waiting jobs, none ever started, the oldest
@@ -197,6 +201,21 @@ def queue_policy(cfg=None):
         return None
     keep, age = max(0, keep), max(0.0, age)
     return (keep, age) if keep or age else None
+
+
+def auto_unbatch_policy(cfg=None):
+    """Whether the daemon unbatches failed or stuck tips by itself.
+
+    ``delayed_sweep_auto_unbatch`` defaults to :data:`AUTO_UNBATCH` (False):
+    a failed sweep leaves its covered merges for the leader's manual
+    ``unbatch``. An unreadable value stays off."""
+    from . import store
+
+    cfg = store.daemon_config() if cfg is None else cfg
+    value = cfg.get("delayed_sweep_auto_unbatch", AUTO_UNBATCH)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
 
 
 #: A background job (priority < 0) is claimed when the window has room for it:
@@ -235,50 +254,18 @@ BROWSER_IDLE_WAIT = 1800
 BROWSER_STALE = BROWSER_IDLE_WAIT + 3600 + 900
 #: The hard stop on the tool process, beyond its idle wait and own budget.
 BROWSER_PROCESS_LIMIT = BROWSER_IDLE_WAIT + 3600 + 600
-#: Statuses a job can be in while it still waits for a verdict *and* a watching
-#: session can be given to it. ``unattended`` selects on this set and
-#: ``retry_watcher`` refuses everything outside it, so one tuple answers both
-#: questions. They used to be written apart -- a blacklist of past-the-verdict
-#: statuses on one side, a literal status list in a SELECT on the other -- and a
-#: ``stuck`` job fell between them: ``retry-watcher`` reported the generation it
-#: had bumped and no watcher could ever read it (claunch-k3acp.1).
-WATCHABLE = ("queued", "retry", "running")
+#: Statuses a job can be in while it still waits for a verdict.
+UNDECIDED = ("queued", "retry", "running")
 
 #: Statuses a batch tip can be in while it still owes an answer. A job whose
 #: ``covered_by`` names one of these has not reached a verdict either -- the
 #: tip answers for it later -- so the session that enqueued it still waits on
 #: it and its header line must not drop it (claunch-h1gi4 review, finding 2).
-#: Kept apart from :data:`WATCHABLE` on purpose: ``unattended`` and
-#: ``retry_watcher`` select on that tuple to decide who may be given a
-#: watcher, and a ``covered`` job is never given one -- the tip is.
 TIP_UNDECIDED = ("pending", "queued", "retry", "running")
 
 
 def retry_delay(failures):
     return min(RETRY_BASE_DELAY * 2 ** max(0, failures - 1), RETRY_MAX_DELAY)
-
-
-def no_watcher_message(row):
-    """Why ``retry-watcher`` cannot help this job, and what can.
-
-    The caller is a person who read a notice and typed the command it named, so
-    the message says which state the job is in and the one command that changes
-    it, rather than telling them to try again. A stuck or cancelled job gets
-    ``requeue``; a status that already answers for the merge gets nothing to
-    run, and says so."""
-    job, status = row["id"], row["status"]
-    if status in ("stuck", "cancelled"):
-        return (f"job is {status}, so no watcher can be given to it until it runs again: "
-                f"run 'requeue --job {job}' first, then 'retry-watcher --job {job}'")
-    if status in VERDICT_STATUSES:
-        return f"job already has a verdict: {status}"
-    if status == "covered":
-        return (f"job is covered: the batch tip {row['covered_by']} answers for its merge, "
-                f"so ask for that tip's watcher ('retry-watcher --job {row['covered_by']}')")
-    if status == "pending":
-        return ("job is pending: its verification checkpoint was never prepared, so no watcher "
-                "is possible; enqueue the same merge again to repair it")
-    return f"job is {status}, which no watcher is given to"
 
 
 def group_alive(pgid):
@@ -429,16 +416,15 @@ class Queue:
             db.execute("ALTER TABLE jobs ADD COLUMN remeasures INTEGER NOT NULL DEFAULT 0")
         if "history" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN history TEXT NOT NULL DEFAULT '[]'")
-        # ``generation`` counts the watcher retries an operator asked for:
-        # the daemon's Clock remembers a final refusal per generation, so
-        # fixing the cause and bumping this gives the job a watcher again
-        # without a restart (claunch-k3acp, review of 4f3f8b85).
+        # ``generation`` is kept for queue files written before the watching
+        # session was removed (claunch-4s5l6); new rows stay at 0.
         if "generation" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
         # Batching: ``covered_by`` names the tip job whose sweep answers for this
         # merge; ``formed`` marks a job that left the batching pool (a batch tip,
-        # or a job swept alone); ``child`` is the session watching the tip;
-        # ``bisect_of`` is the failed tip a member is swept alone to narrow.
+        # or a job swept alone); ``child`` is the old watching session column,
+        # kept for old rows (claunch-4s5l6); ``bisect_of`` is the failed tip a
+        # member is swept alone to narrow.
         # ``promoted``: kept for old rows; a claim no longer promotes a
         # background job (claunch-xavjh.2), so new claims write 0.
         # ``started``: when the current attempt's runner was started, so
@@ -591,7 +577,8 @@ class Queue:
         The rows the session's header line shows: it enqueued the merge, so
         the sweep it waits on is its own. ``pid`` is the runner the daemon
         started, ``covered_by`` the batch tip that answers for a merge swept
-        inside a batch, and ``child`` the watcher session. Read-only: it takes
+        inside a batch, and ``child`` the old watcher column (empty for new
+        rows since claunch-4s5l6). Read-only: it takes
         no lock the clock needs and reaps nothing.
 
         ``live`` is measured here rather than stored, because a runner can die
@@ -611,7 +598,7 @@ class Queue:
 
         if not owner:
             return []
-        marks = ",".join("?" * len(WATCHABLE))
+        marks = ",".join("?" * len(UNDECIDED))
         tip_marks = ",".join("?" * len(TIP_UNDECIDED))
         with self.connect() as db:
             # ``rowid`` is selected explicitly: ``sqlite3.Row`` only exposes the
@@ -620,7 +607,7 @@ class Queue:
             # merges were enqueued in whichever batch they landed in.
             rows = db.execute(
                 "SELECT rowid AS rowid, * FROM jobs WHERE owner=? AND status IN (" + marks + ") "
-                "ORDER BY created,rowid", (owner, *WATCHABLE)).fetchall()
+                "ORDER BY created,rowid", (owner, *UNDECIDED)).fetchall()
             # The merges this session enqueued that a batch absorbed: they are
             # ``covered``, so the filter above drops them, and they belong on
             # this session's line for as long as the tip owes an answer.
@@ -880,25 +867,13 @@ class Queue:
             return [dict(r) for r in db.execute(
                 "SELECT * FROM jobs WHERE covered_by=? ORDER BY created,rowid", (ident,))]
 
-    def unattended(self):
-        """Batch tips that still wait for a verdict and have no watching session."""
-        with self.connect() as db:
-            marks = ",".join("?" * len(WATCHABLE))
-            return [dict(r) for r in db.execute(
-                "SELECT * FROM jobs WHERE formed=1 AND priority<0 AND child='' AND covered_by IS NULL "
-                f"AND status IN ({marks}) ORDER BY created,rowid", WATCHABLE)]
-
-    def attach_child(self, ident, child):
-        with self.connect() as db:
-            db.execute("UPDATE jobs SET child=? WHERE id=?", (child, ident))
-
     def unbatch(self, job):
         """Release the merges a failed, stuck or cancelled tip covered.
 
         Each becomes a queued job swept alone (``bisect_of`` records the tip),
-        so the first one that fails is the merge that broke the batch. Only the
-        leader asks for it; a failed tip is not unbatched by itself
-        (claunch-xavjh.4)."""
+        so the first one that fails is the merge that broke the batch. Off by
+        default: the leader asks for it, and the daemon Clock does it by itself
+        only when ``delayed_sweep_auto_unbatch`` is on (claunch-4s5l6)."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
@@ -948,7 +923,7 @@ class Queue:
                 # counting, a runner that cannot start at all (claunch-jakfg: the
                 # daemon's PYTHON_GIL=0 killed it in preinit) was claimed again every
                 # tick, 2239 times, and the job never reached ``stuck`` -- its
-                # watching session waited for a verdict that could not come.
+                # owner waited for a verdict that could not come.
                 failures = row["failures"] + 1
                 if failures >= RETRY_LIMIT:
                     db.execute("UPDATE jobs SET status='stuck',pid=0,available=0,notified=0,failures=?,"
@@ -1263,31 +1238,6 @@ class Queue:
             detail = f"requeued (was {row['status']})" + (f": {before[:300]}" if before else "")
             db.execute("UPDATE jobs SET status='queued',failures=0,available=0,notified=0,detail=?,"
                        "history=? WHERE id=?", (detail, json.dumps(history), job))
-
-    def retry_watcher(self, job):
-        """Let a permanently refused watcher be spawned again, verdict untouched.
-
-        A refusal the daemon answered finally is remembered by the sweep for
-        the life of the daemon, so fixing the cause was not enough: the job
-        kept its missing watcher until a restart (claunch-k3acp review). This
-        bumps ``generation``, which is what the daemon keys that memory on, and
-        changes nothing else — the sweep itself was never held back by the
-        refusal, so its status, verdict, attempts and covered merges stay as
-        they are.
-
-        A job outside ``WATCHABLE`` is refused instead of bumped, because
-        ``unattended`` reads that same tuple: a status it does not select would
-        take the bump and never read it, and the caller would be told a watcher
-        was asked for when nothing could appear (claunch-k3acp.1)."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
-            if row is None:
-                raise ValueError("unknown verification job")
-            if row["status"] not in WATCHABLE:
-                raise ValueError(no_watcher_message(row))
-            db.execute("UPDATE jobs SET generation=generation+1 WHERE id=?", (job,))
-            return db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()["generation"]
 
     def remeasure(self, repo, job, reason):
         """Leader action: measure a failed job's SHA again, at most REMEASURE_LIMIT times.

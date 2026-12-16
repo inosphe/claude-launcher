@@ -7,12 +7,12 @@ import json
 import logging
 import os
 import subprocess
-import time
 from pathlib import Path
 
-from ..delayed_sweep import BATCH_SETTLE, BATCH_SIZE, NOTIFIED, Queue, queue_policy
+from ..delayed_sweep import (BATCH_SETTLE, BATCH_SIZE, NOTIFIED, Queue,
+                           auto_unbatch_policy, queue_policy)
 from .. import config, git_identity, store, test_window
-from . import instance_manifest, paths, pools, spawn_events
+from . import instance_manifest, paths, pools
 from .session import delivery_wake
 
 log = logging.getLogger("claunch.daemon.delayed_sweep")
@@ -31,17 +31,6 @@ def _ensure_git_identity(env):
     git_identity.ensure_git_identity(env, name=git_identity.SWEEP_NAME,
                                      email=git_identity.SWEEP_EMAIL)
 
-
-#: Live watching sessions at once, and the pause before a failed spawn is tried again.
-CHILDREN_MAX = 3
-SPAWN_BACKOFF = 300.0
-#: Seconds between nudges the watching session's workflow sends (its wait timeout).
-WATCH_WORKFLOW = "sweep-job-v2"
-#: The role that run declares for itself (``default_role`` in
-#: workflows/v2/sweep-job-v2.yaml). Unlike a cflow2 delegation, the daemon
-#: composes this spawn body itself, so it carries the name here; a test keeps
-#: the two spellings equal.
-WATCH_ROLE = "oneshot"
 
 #: The queue tool's module inside the package. The runner used to be the
 #: verified repository's ``tools/delayed_sweep.py``; that file is now only a
@@ -103,15 +92,6 @@ async def spawn_runner(*argv, stdout, stderr, env):
     return await asyncio.to_thread(
         subprocess.Popen, list(argv), stdin=subprocess.DEVNULL,
         stdout=stdout, stderr=stderr, env=env, **_detached())
-
-
-def queue_command(database):
-    """The command a watcher session runs to read the queue.
-
-    The action comes first: ``claunch delayed-sweep`` passes everything after
-    the command name through, and that pass-through starts at the first
-    positional, so the options follow the action."""
-    return f"claunch delayed-sweep <action> ... --database {database}"
 
 
 def _recheck_line(body):
@@ -193,41 +173,8 @@ def sweep_room(window):
     return False, f"lane B has no free worker (in use: sweep {used} of {width})"
 
 
-#: The routing slot whose setting picks the watcher's profile (claunch-cvife.1):
-#: declared by improv-leader-v2 (``routing_slots.sweep-watch``), set on the
-#: settings page's Routing slots card.
-WATCH_SLOT = "improv-leader-v2/sweep-watch"
-
-
-def watch_route() -> dict:
-    """The ``profile``/``model`` fields of a watcher spawn, from
-    :data:`WATCH_SLOT`; ``{}`` -- the leader's own profile -- when the slot
-    has no setting, is not declared, or resolves to nothing usable. A
-    failure is logged, never raised: the sweep runs whether or not it is
-    watched, and a watcher on the leader's profile beats none."""
-    from . import routing_slots
-
-    try:
-        decl = routing_slots.declaration(WATCH_SLOT)
-        if decl is None:
-            return {}
-        result = routing_slots.resolve(WATCH_SLOT, decl=decl)
-    except Exception as exc:  # noqa: BLE001 - routing must not stop a sweep
-        log.warning("sweep watcher routing: %s", exc)
-        return {}
-    if not result["ok"]:
-        log.warning("sweep watcher routing: %s -- spawning on the leader's profile",
-                    result["error"])
-        return {}
-    out = {}
-    if result["selector"]:
-        out["profile"] = result["selector"]
-    if result["model"]:
-        out["model"] = result["model"]
-    return out
-
 class Clock:
-    def __init__(self, manager, queue=None, poll=15, window=None, batch=False, spawn=None, policy=None):
+    def __init__(self, manager, queue=None, poll=15, window=None, batch=False, policy=None):
         self.manager = manager
         self.queue = queue
         self.poll = poll
@@ -239,37 +186,11 @@ class Clock:
         #: list because a test's stand-in runner need not be hashable.
         self.runners: list = []
         self.window = window
-        #: True: group background merges into batches and watch each with a child session.
+        #: True: group background merges into batches. The owner is told the
+        #: verdict by ``tick``; no child session watches the batch.
         self.batch = batch
-        self.spawn = spawn
         #: (size, settle) fixed by the caller; None reads the daemon settings each tick.
         self.policy = policy
-        self.spawn_tried = {}
-        #: ``(job id, generation)`` pairs that already got a watcher. The
-        #: watcher is one-shot (it ends at its wait cap, see
-        #: workflows/v2/sweep-job-v2.yaml), so an exited watcher of a job
-        #: that has no verdict yet is not replaced: the verdict reaches the
-        #: owner through ``tick``'s result block either way. ``retry-watcher``
-        #: bumps the generation and asks for another one (claunch-1rsgm).
-        self.watched: set = set()
-        #: Jobs whose watcher the daemon refused in a way a retry cannot
-        #: change, and the refusal it gave. A refused spawn never holds the
-        #: sweep back, but an answer that is already final must not be asked
-        #: for again every SPAWN_BACKOFF: each attempt costs a session number
-        #: and a log line, and on 2026-10-27 it cost 34 of each per minute
-        #: (claunch-k3acp).
-        #: Keyed by ``(job id, generation)``, not by the job id alone: a person
-        #: who fixes the cause the refusal named asks again with
-        #: ``retry-watcher``, which bumps the generation, so the job gets a
-        #: watcher without a daemon restart (claunch-k3acp review of
-        #: 4f3f8b85).
-        self.spawn_permanent: dict = {}
-        #: Jobs whose owner has been told, and with which reason — one report
-        #: per job and generation, whatever it says the second time.
-        self.spawn_reported: dict = {}
-        #: How often each reason has been seen, so repeats are counted
-        #: instead of logged.
-        self.spawn_failures: dict = {}
 
     def start(self):
         self.task = asyncio.create_task(self.run())
@@ -372,13 +293,61 @@ class Clock:
                 session = self.manager.get(job["owner"])
             except KeyError:
                 continue
-            if session.exited:
+            if session.exited and not getattr(session, "held_at", None):
                 continue
             notice = await asyncio.to_thread(self.browser_notice, job)
             with delivery_wake("notice"):
                 delivered = await session.deliver(notice)
             if delivered:
                 await pools.background(queue.browser_notified_mark, job["id"])
+
+    @staticmethod
+    def _unbatch_note(job, auto_unbatch, released):
+        """The notice line about a failed batch tip's covered merges."""
+        if job["status"] not in ("failed", "stuck"):
+            return ""
+        if auto_unbatch:
+            count = released.get(job["id"])
+            if not count:
+                return ""
+            return (f"This tip covered other merges; delayed_sweep_auto_unbatch released "
+                    f"{count} covered merge(s) to be swept one by one. ")
+        # Narrowing a batch is the leader's call by default
+        # (claunch-xavjh.4): delayed_sweep_auto_unbatch is off.
+        return (f"If this tip covered other merges and the cause must be narrowed, "
+                f"'claunch delayed-sweep unbatch --job {job['id']}' sweeps them one "
+                "by one; nothing runs it automatically. ")
+
+    async def _auto_unbatch(self, queue, jobs):
+        """Release covered merges of this daemon's failed or stuck batch tips.
+
+        Only runs when ``delayed_sweep_auto_unbatch`` is on (default off).
+        Returns ``{tip id: released count}`` for the tips released this tick."""
+        covered = {}
+        for row in jobs:
+            if row["status"] == "covered" and row.get("covered_by"):
+                covered[row["covered_by"]] = covered.get(row["covered_by"], 0) + 1
+        released = {}
+        origin_base = str(paths.base_home().resolve())
+        for job in jobs:
+            if job["status"] not in ("failed", "stuck") or not covered.get(job["id"]):
+                continue
+            try:
+                origin = json.loads(job["origin"])
+            except (TypeError, ValueError):
+                continue
+            if (origin.get("instance") != paths.instance()
+                    or origin.get("base") != origin_base):
+                continue
+            try:
+                result = await pools.background(queue.unbatch, job["id"])
+            except ValueError:
+                continue
+            if result.get("released"):
+                released[job["id"]] = result["released"]
+                log.info("delayed sweep: auto-unbatched %s, released %d covered merge(s)",
+                         job["id"], result["released"])
+        return released
 
     async def tick(self):
         # Everything below that touches the queue file, the config file or the
@@ -392,16 +361,22 @@ class Clock:
         # Read every tick, not only when batching: the queue's bounds
         # (claunch-flg0f.2) live in the same settings file.
         cfg = await pools.background(store.daemon_config)
-        for job in (await pools.background(queue.status))["jobs"]:
+        jobs = (await pools.background(queue.status))["jobs"]
+        auto_unbatch = auto_unbatch_policy(cfg)
+        released = {}
+        if auto_unbatch:
+            released = await self._auto_unbatch(queue, jobs)
+        origin_base = str(paths.base_home().resolve())
+        for job in jobs:
             if job["status"] not in NOTIFIED or job["notified"]:
                 continue
             origin = json.loads(job["origin"])
             if (origin.get("instance") != paths.instance()
-                    or origin.get("base") != str(paths.base_home().resolve())):
+                    or origin.get("base") != origin_base):
                 continue
             try:
                 session = self.manager.get(job["owner"])
-                if session.exited:
+                if session.exited and not getattr(session, "held_at", None):
                     continue
                 notice = ("---\n# claunch delayed-sweep: result -- machine-generated\n"
                           f"job: {job['id']}\nrepo: {job['repo']}\n"
@@ -411,12 +386,7 @@ class Clock:
                              if job["status"] in ("stuck", "skipped") else "")
                           + (await asyncio.to_thread(suspect_lines, queue, job)
                              if job["status"] == "failed" else "")
-                          # Narrowing a batch is the leader's call since
-                          # claunch-xavjh.4: nothing unbatches by itself.
-                          + (f"If this tip covered other merges and the cause must be narrowed, "
-                             f"'claunch delayed-sweep unbatch --job {job['id']}' sweeps them one "
-                             "by one; nothing runs it automatically. "
-                             if job["status"] in ("failed", "stuck") else "")
+                          + self._unbatch_note(job, auto_unbatch, released)
                           + "protocol: call flow_status, read 'claunch delayed-sweep status "
                           "--repo <this repository>' for its queue. A failed sweep stops no "
                           "merge: the leader's handle-regression opens a P1 fix issue under "
@@ -435,7 +405,7 @@ class Clock:
         await self.notify_browser(queue)
         policy = (self.policy or batch_policy(cfg)) if self.batch else None
         if policy:
-            await self.attend(queue, policy)
+            await pools.background(queue.dispatch, *policy)
         # Bound the queue before taking from it, and before the memory gate
         # below: a job past the cap or the age limit is cancelled with its
         # reason, never run (claunch-flg0f.2), and a trim is one sqlite write
@@ -534,211 +504,6 @@ class Clock:
             await pools.background(queue.spawned, job["id"], runner.pid)
         except Exception as exc:
             await pools.background(queue.finish, job["id"], "retry", detail=str(exc))
-
-    def watch_body(self, job, queue=None):
-        """Spawn request for the session that watches a batch tip.
-
-        Reads the queue file: called off the event loop."""
-        queue = queue or self.queue or Queue()
-        members = len(queue.members(job["id"]))
-        task = (f"스윕 작업 {job['id']}({job['sha'][:12]}, 머지 {1 + members}건)를 지켜보는 일회성 세션이다.\n"
-                "스윕은 데몬이 테스트 창에서 단위 테스트보다 낮은 우선순위로 돌린다. 직접 테스트를 "
-                "돌리지 않는다. 워크플로(sweep-job-v2)가 대기와 주기 알림을 몬다 — flow_status로 "
-                "시작한다.\n"
-                f"큐 도구: {queue_command(queue.database)}")
-        return {"task": task, "workflow": WATCH_WORKFLOW, "workflow_version": 2,
-                # The role the run declares (``default_role`` in
-                # workflows/v2/sweep-job-v2.yaml). The daemon builds this body
-                # itself, so the declaration is not read off the chart the way
-                # ``cflow2_exec.session_body`` reads a delegation's — the two
-                # are kept in step by a test, and the watcher joins its
-                # parent's main mesh as ``oneshot`` rather than falling to the
-                # handle's default.
-                "role": WATCH_ROLE,
-                "cflow_inputs": {"job": job["id"], "database": str(queue.database)},
-                "beads": False,
-                **watch_route()}
-
-    async def attend(self, queue, policy):
-        """Form batches, then give each unwatched batch tip a child session.
-
-        A tip is swept whether or not it has a watcher; a spawn that fails is
-        tried again after SPAWN_BACKOFF and never holds the sweep back.
-
-        A failure the daemon answered finally (a 4xx about the request) is not
-        tried again: the job is marked in ``spawn_permanent`` and its owner is
-        told once. Every attempt costs a session number and a log line, and
-        on 2026-10-27 an unretryable refusal was asked 34 times a minute
-        (claunch-k3acp). Anything else — no answer, a timeout, a 5xx — keeps
-        its retry."""
-        await pools.background(queue.dispatch, *policy)
-        jobs = (await pools.background(queue.status))["jobs"]
-        live = 0
-        for job in jobs:
-            if not job["child"] or job["covered_by"] or job["status"] in ("passed", "failed", "skipped", "stuck", "cancelled"):
-                continue
-            try:
-                gone = self.manager.get(job["child"]).exited
-            except KeyError:
-                gone = True
-            except AttributeError:
-                gone = False
-            if gone:
-                await pools.background(queue.attach_child, job["id"], "")
-            else:
-                live += 1
-        spawn = self.spawn
-        if spawn is None:
-            from .cflow2_exec import default_spawn as spawn
-        for job in await pools.background(queue.unattended):
-            if live >= CHILDREN_MAX:
-                break
-            # A job still waiting for the window needs no session: the owner is
-            # told the verdict by ``tick`` whether or not anyone watches. The
-            # watcher starts when the sweep does (claunch-1rsgm).
-            if job["status"] != "running":
-                continue
-            if (job["id"], job["generation"]) in self.watched:
-                continue
-            if (job["id"], job["generation"]) in self.spawn_permanent:
-                continue
-            origin = json.loads(job["origin"])
-            if (origin.get("instance") != paths.instance()
-                    or origin.get("base") != str(paths.base_home().resolve())):
-                continue
-            if time.monotonic() - self.spawn_tried.get((job["id"], job["generation"]),
-                                                       -SPAWN_BACKOFF) < SPAWN_BACKOFF:
-                continue
-            try:
-                if self.manager.get(job["owner"]).exited:
-                    continue
-            except KeyError:
-                continue
-            self.spawn_tried[(job["id"], job["generation"])] = time.monotonic()
-            try:
-                body = await pools.background(self.watch_body, job, queue)
-                name = await asyncio.to_thread(spawn, job["owner"], body)
-            except Exception as exc:  # noqa: BLE001 - refused or unreachable alike
-                await self._spawn_failed(job, exc)
-                # ``_spawn_failed`` owns everything this failure decides --
-                # the log, the retry, and (for a permanent refusal) the typed
-                # block plus the durable warning event, which it emits from
-                # inside :meth:`_report_spawn_failure` so both ride the same
-                # ``(job id, generation)`` condition (claunch-is4o4,
-                # claunch-k3acp). Nothing is reported here: a second gate at
-                # this call site would drift from that one the first time a
-                # person bumps the generation with ``retry-watcher``.
-                continue
-            await pools.background(queue.attach_child, job["id"], name)
-            self.watched.add((job["id"], job["generation"]))
-            live += 1
-
-    async def _spawn_failed(self, job, exc) -> None:
-        """Record one failed watcher spawn; report it if it is final.
-
-        The log carries one line per reason, not one per attempt: a transient
-        failure repeats every SPAWN_BACKOFF and the count is the only thing
-        that changes.
-
-        A *transient* failure still reaches the person as a warning event in
-        the session history (claunch-is4o4) -- that retry loop never becomes
-        final, so nothing else would tell them it is happening (34 failures a
-        minute, one session number burned each time). The event folds repeats
-        of one (owner, reason) into one report, so it is not one row per
-        attempt."""
-        raw = str(exc) or exc.__class__.__name__
-        reason = _one_line(raw)
-        if getattr(exc, "permanent", False):
-            self.spawn_permanent[(job["id"], job["generation"])] = reason
-            self.spawn_failures[reason] = self.spawn_failures.get(reason, 0) + 1
-            log.warning("sweep watcher for %s will not be created: %s",
-                        job["id"], reason)
-            # ``raw``, not ``reason``: the event's fold key is
-            # ``normalize(reason)``, and the route that already reported this
-            # same refusal keys on the untruncated sentence. ``_one_line``
-            # cuts at 300 chars *before* the HTTP call prefix is stripped, so
-            # handing it over would key the long case differently on each
-            # side and write two rows (s5808-rev, claunch-is4o4).
-            await self._report_spawn_failure(job, raw)
-            return
-        count = self.spawn_failures[reason] = self.spawn_failures.get(reason, 0) + 1
-        if count == 1:
-            log.warning("sweep watcher for %s could not be created: %s "
-                        "(retrying every %ds; later repeats are counted, not logged)",
-                        job["id"], reason, int(SPAWN_BACKOFF))
-        else:
-            log.debug("sweep watcher for %s still failing (%d times): %s",
-                      job["id"], count, reason)
-        spawn_events.report(
-            job["owner"], kind="fail", reason=reason,
-            site="delayed_sweep.attend", job=job["id"], sha=job.get("sha", ""),
-            generation=job.get("generation"), permanent=False,
-        )
-
-    async def _report_spawn_failure(self, job, reason: str) -> None:
-        """Tell the job's owner once, with the refusal and what it costs them.
-
-        One report per job generation: the reason is kept, so a job the daemon
-        refuses for a second reason still reports that second one, while a
-        repeat of the first is not sent again. A generation bump
-        (``retry-watcher``) is a new attempt by a person, and its report is
-        new too.
-
-        The durable event is emitted here, inside the same guard, rather than
-        at the call site: the block below is typed text that scrolls away, and
-        the event is what a person can still find afterwards. Keeping both on
-        one ``(job id, generation)`` condition means a ``retry-watcher`` bump
-        cannot deliver a block with no matching row, or the reverse
-        (claunch-is4o4, claunch-k3acp)."""
-        key = (job["id"], job["generation"])
-        if self.spawn_reported.get(key) == reason:
-            return
-        self.spawn_reported[key] = reason
-        # ``reason`` may be the untruncated sentence (see the caller): it is
-        # what the event keys on, while the typed block shows one short line.
-        line = _one_line(reason)
-        spawn_events.report(
-            job["owner"], kind="fail", reason=reason,
-            site="delayed_sweep.attend", job=job["id"], sha=job.get("sha", ""),
-            generation=job.get("generation"), permanent=True,
-            # The block below already puts this in front of the person, so the
-            # transient line is suppressed. The fold is left ON: the sweep's
-            # default spawn is ``cflow2_exec.default_spawn``, which POSTs to
-            # this daemon's own children route -- so the route has already
-            # reported this same refusal once (``api.spawn``), and folding is
-            # what keeps the two call sites to one row. Turning it off here
-            # would also clear the pair from ``seen`` and make this report
-            # write a second row beside the route's (s5808-rev, claunch-is4o4).
-            # "Once per generation" is this guard's job, not the fold's: a
-            # ``retry-watcher`` bump opens the guard and the report goes out
-            # again, folding into the still-fresh route row inside the window.
-            notice=False,
-        )
-        try:
-            session = self.manager.get(job["owner"])
-            if session.exited:
-                return
-            notice = ("---\n# claunch delayed-sweep: watcher not created -- machine-generated\n"
-                      f"job: {job['id']}\n"
-                      f"owner: {job['owner']}\n"
-                      f"repo: {job['repo']}\n"
-                      f"sha: {job['sha']}\n"
-                      f"reason: {line}\n"
-                      "protocol: the daemon refused this spawn with an answer a retry "
-                      "cannot change, so it will not try again. The sweep itself still "
-                      "runs; only the watching session is missing. Fix the cause named "
-                      "above, then ask for the watcher again with "
-                      f"'claunch delayed-sweep retry-watcher --job {job['id']}' — the "
-                      "job keeps its status, its verdict and its covered merges, and the "
-                      f"daemon gives it a watcher on the next tick. To drop the job "
-                      f"instead: 'cancel --job {job['id']} --reason ...'.\n---")
-            with delivery_wake("notice"):
-                await session.deliver(notice)
-        except KeyError:
-            pass
-        except Exception as exc:  # noqa: BLE001 - the report must not fail the tick
-            log.warning("sweep watcher refusal for %s was not delivered: %s",
-                        job["id"], _one_line(str(exc) or exc.__class__.__name__))
 
     async def run(self):
         while True:

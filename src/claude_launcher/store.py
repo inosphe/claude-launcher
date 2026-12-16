@@ -1133,9 +1133,14 @@ DAEMON_DEFAULTS = {
     # Post-merge sweeps (delayed_sweep, claunch-yfkt2). Background sweeps are
     # grouped: delayed_sweep_batch_size merges (0 = every merge alone) or the
     # oldest queued merge having waited delayed_sweep_batch_settle seconds.
-    # One child session per batch tip watches it and is nudged on a timer.
+    # The daemon Clock delivers each verdict to the owning leader once and
+    # wakes a held owner; no child session watches the batch (claunch-4s5l6).
     "delayed_sweep_batch_size": 5,
     "delayed_sweep_batch_settle": 300.0,
+    # Whether the daemon Clock releases a failed or stuck batch tip's covered
+    # merges to be swept one by one. Off by default: the leader runs
+    # 'claunch delayed-sweep unbatch --job <tip>' when narrowing needs it.
+    "delayed_sweep_auto_unbatch": False,
     # Bounds on the waiting queue (claunch-flg0f.2). A sweep is worth running
     # for the tip it verifies; a queue that never drains is a list of merges
     # that will not be swept. delayed_sweep_queue_max keeps the newest N

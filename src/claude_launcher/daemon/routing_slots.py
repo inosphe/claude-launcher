@@ -2,8 +2,8 @@
 
 A workflow declares its *slots* in its definition (``routing_slots:``, parsed
 by :func:`claude_launcher.cflow2.frontend._routing_slots`): improv-worker-v2's
-delegated child (``delegate``) and reviewer (``reviewer``), improv-leader-v2's
-sweep watcher (``sweep-watch``). A slot's id is ``<workflow>/<slot>``.
+delegated child (``delegate``) and reviewer (``reviewer``). A slot's id is
+``<workflow>/<slot>``.
 
 The settings page picks, per slot, one of three modes (claunch-cvife.1):
 
@@ -56,7 +56,7 @@ Storage is the top-level ``routing_slots:`` block of ``.claunch.yaml``::
           strategy: rotation
           entries: [{profile: work}, {profile: work, harness: codex}]
           active: 0
-        improv-leader-v2/sweep-watch: {mode: inherit, tier: economy, strategy: random}
+        improv-worker-v2/design: {mode: inherit, tier: economy, strategy: random}
       cursors:
         improv-worker-v2/reviewer: 1
 """
