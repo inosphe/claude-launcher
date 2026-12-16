@@ -140,7 +140,8 @@ async def apply(window, grant_id: str, verdict: str, *, by: str = "",
 def runner_descendants(root: int) -> list:
     """The live processes ``root`` started, for :meth:`WindowManager.handoff`
     (``memory_guard.process_tree``: psutil when present, else the ``/proc``
-    ppid chain; on Windows psutil). Blocking: run it off the event loop."""
+    ppid chain, or on Windows the Toolhelp32 snapshot, claunch-iw67w).
+    Blocking: run it off the event loop."""
     return [p for p in memory_guard.process_tree(root)[1:] if p != root]
 
 

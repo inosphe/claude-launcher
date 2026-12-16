@@ -42,6 +42,13 @@ log = logging.getLogger("claunch.daemon.win_job")
 _warned_unavailable = False
 
 
+def _warn_once(message: str) -> None:
+    global _warned_unavailable
+    if not _warned_unavailable:
+        _warned_unavailable = True
+        log.warning("%s", message)
+
+
 def _kernel32():
     import ctypes
     from ctypes import wintypes
@@ -121,10 +128,9 @@ class ProcessJob:
         self._k32 = k32
 
     @classmethod
-    def for_pid(cls, pid: int) -> Optional["ProcessJob"]:
-        """Create a job and put ``pid`` in it; ``None`` when that cannot be
-        done here (not Windows, or the OS refused). Never raises."""
-        global _warned_unavailable
+    def create(cls) -> Optional["ProcessJob"]:
+        """A kill-on-close job with nothing in it yet; ``None`` when not
+        Windows or the OS refuses. Never raises."""
         if sys.platform != "win32":
             return None
         import ctypes
@@ -145,28 +151,47 @@ class ProcessJob:
                 err = ctypes.get_last_error()
                 k32.CloseHandle(job)
                 raise OSError(err, "SetInformationJobObject")
-            proc = k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
-            if not proc:
-                err = ctypes.get_last_error()
-                k32.CloseHandle(job)
-                raise OSError(err, "OpenProcess")
-            ok = k32.AssignProcessToJobObject(job, proc)
-            err = ctypes.get_last_error()
-            k32.CloseHandle(proc)
-            if not ok:
-                k32.CloseHandle(job)
-                raise OSError(err, "AssignProcessToJobObject")
             return cls(job, k32)
         except Exception as exc:
-            if not _warned_unavailable:
-                _warned_unavailable = True
-                log.warning(
-                    "job object unavailable for pid %s (%s); session trees "
-                    "will not be ended as a unit",
-                    pid,
-                    exc,
-                )
+            _warn_once(f"job object unavailable ({exc}); process trees will not be "
+                       "ended as a unit")
             return None
+
+    def assign(self, pid: int) -> bool:
+        """Put ``pid`` in the job, and with it everything it starts later.
+
+        A process already in another job (a session harness under the memory
+        limit's job) joins this one as a nested job, which Windows 8 and
+        later allow. False when the OS refuses -- the caller then falls back
+        to the ppid tree walk (claunch-iw67w)."""
+        if self._handle is None or pid <= 0:
+            return False
+        import ctypes
+
+        try:
+            proc = self._k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+            if not proc:
+                return False
+            try:
+                return bool(self._k32.AssignProcessToJobObject(self._handle, proc))
+            finally:
+                self._k32.CloseHandle(proc)
+        except Exception:
+            return False
+
+    @classmethod
+    def for_pid(cls, pid: int) -> Optional["ProcessJob"]:
+        """Create a job and put ``pid`` in it; ``None`` when that cannot be
+        done here (not Windows, or the OS refused). Never raises."""
+        job = cls.create()
+        if job is None:
+            return None
+        if job.assign(pid):
+            return job
+        job.close()
+        _warn_once(f"job object unavailable for pid {pid}; session trees "
+                   "will not be ended as a unit")
+        return None
 
     def terminate(self, exit_code: int = 1) -> None:
         """End every process in the job right now."""
