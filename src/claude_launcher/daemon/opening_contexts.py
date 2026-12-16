@@ -37,13 +37,12 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
-from . import paths
+from . import paths, tree_delete
 
 #: How many context items one opening may carry.
 MAX_ITEMS = 20
@@ -150,8 +149,11 @@ def store(session: str, items: List[Item]) -> List[dict]:
     ``path``). A directory left by an earlier session of the same name is
     replaced -- the new session's opening names these items and no others."""
     folder = contexts_dir(session)
-    if folder.exists():
-        shutil.rmtree(folder)
+    if tree_delete.exists(folder):
+        # links as themselves, never their targets (claunch-t9ska.13)
+        done = tree_delete.remove_tree(folder, what="opening contexts")
+        if not done["removed"]:
+            raise OSError(f"could not replace {folder}: {done['reason']}")
     if not items:
         return []
     folder.mkdir(parents=True)
