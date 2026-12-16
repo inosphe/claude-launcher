@@ -2735,3 +2735,97 @@ def test_a_failed_only_sweep_result_leaves_now_passing_as_it_was(tmp_path, repo,
     stalled = pool_baseline.view(rig.sched.baselines.get("claunch", "linux-wsl-py3.12"))[
         "now_passing_stalled"]
     assert stalled is not None and stalled["at"] and "worker" in stalled
+
+
+# ---- a checkout that fails the same way (claunch-efwmg) ------------------------ #
+
+LFS_ERROR = ("git worktree add --detach C:\\slots\\claunch\\2\\checkout abc: fatal: "
+             "x.uasset: smudge filter lfs failed")
+
+
+def _checkout_failed(rig, rec, lease):
+    rig.pool.release(rec, lease["lease_id"], {
+        "protocol": 1, "reason": "checkout failed 2 time(s) with the same error",
+        "checkout_failed": {"error": LFS_ERROR, "attempts": 2}})
+
+
+def test_a_checkout_failed_lease_has_the_request_run_here_at_once(tmp_path, repo):
+    """Not given back to the queue for another worker or another attempt: the
+    request runs here, with the error as the reason."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=5)
+        one = rig.worker("w1")
+        held = await rig.window.acquire("sweep", session=None, pid=os.getpid())  # keeps it queued
+        gid = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, one)
+        rig.worker("w2")  # free, and still not offered the request
+        _checkout_failed(rig, one, lease)
+        await rig.sched.run_once()
+        assert rig.pool.leases[lease["lease_id"]]["state"] == "checkout-failed"
+        assert rig.pool.list_leases()["jobs"] == []
+        assert rig.sched.attempts.get(gid, 0) == 0
+        entry = _entry(rig, gid)
+        assert entry["pool"]["refused"] == f"the checkout failed on worker w1: {LFS_ERROR}"
+        assert entry.get("borrow") is None  # waits to run here
+        rig.window.release(held["grant_id"])
+        [cool] = rig.sched.cooldowns
+        assert cool["worker_id"] == one["worker_id"] and cool["workspace"] == "claunch"
+        assert cool["commit"] == lease["job"]["commit"] and cool["error"] == LFS_ERROR
+
+    asyncio.run(run())
+
+
+def test_the_worker_takes_no_request_of_that_commit_until_the_cooldown_ends(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=5, checkout_fail_cooldown=600.0)
+        one = rig.worker("w1")
+        first = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, one)
+        _checkout_failed(rig, one, lease)
+        await rig.sched.run_once()
+        rig.window.release(first)
+        # A later request of the same commit, with the window busy so the pool
+        # would take it: it waits, and says why.
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())
+        entry = {"grant_id": "g-later", "borrow_info": rig.info()}
+        placed = rig.sched.place(entry)
+        assert placed["slot"] is None
+        row = next(r for r in placed["slots"] if r["slot"] == one["worker_id"])
+        assert row["code"] == "checkout-failed" and LFS_ERROR in row["why"]
+        why = rig.sched.waiting_reason(entry, rig.clock())
+        assert why.startswith("the checkout of this commit failed on worker w1") and LFS_ERROR in why
+        assert one["worker_id"] in rig.sched.job_for(entry, 1, "r")["exclude_workers"]
+        # The cooldown ends: the worker takes it again.
+        rig.clock.offset += 601
+        assert rig.sched.place(entry)["slot"] == one["worker_id"]
+        assert rig.sched.cooldowns == []
+
+    asyncio.run(run())
+
+
+def test_the_cooldown_is_per_commit(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    rig.sched.cool("w-1", "claunch", "a" * 40, "fatal: x")
+    assert set(rig.sched.cooled("claunch", "a" * 40)) == {"w-1"}
+    assert rig.sched.cooled("claunch", "b" * 40) == {}
+    assert rig.sched.cooled("other", "a" * 40) == {}
+
+
+def test_the_cooldown_survives_a_scheduler_restart(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    rig.sched.cool("w-1", "claunch", "a" * 40, "fatal: x")
+    again = rig.scheduler()
+    assert set(again.cooled("claunch", "a" * 40)) == {"w-1"}
+
+
+def test_the_cooldown_setting_is_read_with_its_default():
+    assert pool_scheduler.settings({})["checkout_fail_cooldown"] == 3600.0
+    assert pool_scheduler.settings({"daemon": {"pool_checkout_fail_cooldown": 30}})["checkout_fail_cooldown"] == 30

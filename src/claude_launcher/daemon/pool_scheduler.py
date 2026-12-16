@@ -43,7 +43,11 @@ What brings a request back to its place in the window queue: a lease the
 worker released, a lease reclaimed for silence or revoked with its worker, a
 worker that could not prepare the run (``outcome: error``), or no worker
 taking the job within ``pool_claim_timeout``. Each counts as an attempt; at
-``pool_max_attempts`` the request runs here.
+``pool_max_attempts`` the request runs here. A lease that ended
+``checkout-failed`` -- the worker's checkout failed the same way in
+``pool_checkout_repeat`` slots (claunch-efwmg) -- has the request run here at
+once, and keeps that worker off every request of the same workspace and
+commit for ``pool_checkout_fail_cooldown`` seconds (:attr:`PoolScheduler.cooldowns`).
 
 The scheduler is off for a request whose client set ``CLAUNCH_WINDOW_POOL=0``
 (``borrow_info.pool`` false), for every request while ``pool_schedule`` or
@@ -60,7 +64,7 @@ import logging
 import os
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -104,6 +108,7 @@ DEFAULTS = {
     "ref_grace": 900.0,
     "ref_sweep": 300.0,
     "snapshot_untracked": True,
+    "checkout_fail_cooldown": 3600.0,
 }
 
 
@@ -148,8 +153,20 @@ def settings(doc: Optional[dict] = None) -> dict:
         "ref_sweep": _num(cfg.get("pool_ref_sweep"), DEFAULTS["ref_sweep"], floor=1),
         "snapshot_untracked": bool(cfg.get("pool_snapshot_untracked",
                                            DEFAULTS["snapshot_untracked"])),
+        "checkout_fail_cooldown": _num(cfg.get("pool_checkout_fail_cooldown"),
+                                       DEFAULTS["checkout_fail_cooldown"], floor=1),
+        "checkout_repeat": base["checkout_repeat"],
+        "stall_timeout_checkout": base["stall_timeout_checkout"],
         **{field: base[field] for field in worker_pool.pool_logs.DEFAULTS},
     }
+
+
+def _iso_at(ts) -> str:
+    """A time as the UTC ISO string the window page shows."""
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "?"
 
 
 def _ts(value) -> Optional[float]:
@@ -283,6 +300,10 @@ class PoolScheduler:
         #: grant_id -> worker ids that released it (claunch-i5bqz.8): its next
         #: job excludes them, and capacity does not count them for it
         self.released_by: Dict[str, List[str]] = {}
+        #: workers whose checkout of a commit failed (claunch-efwmg): {worker_id,
+        #: workspace, commit, until, error}; no request of that workspace and
+        #: commit goes to that worker before ``until``
+        self.cooldowns: List[dict] = []
         #: grant_id -> {workspace, slot}, from wants() to the lent() that follows it
         self._wanted: Dict[str, dict] = {}
         #: the last placements, newest last (claunch-i5bqz.24): {at, grant_id,
@@ -328,12 +349,15 @@ class PoolScheduler:
                                 if isinstance(v, list)}
             self.garbage = [g for g in (doc.get("garbage") or []) if isinstance(g, dict)
                             and g.get("ref") and g.get("top")]
+            self.cooldowns = [c for c in (doc.get("cooldowns") or []) if isinstance(c, dict)
+                              and c.get("worker_id") and isinstance(c.get("until"), (int, float))]
 
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         data = json.dumps({"version": 1, "loans": self.loans, "attempts": self.attempts,
                            "released_by": self.released_by,
-                           "garbage": self.garbage}, ensure_ascii=False)
+                           "garbage": self.garbage,
+                           "cooldowns": self.cooldowns}, ensure_ascii=False)
         with atomic.scratch(self.state_path) as tmp:
             tmp.write_text(data, encoding="utf-8")
             atomic.replace(tmp, self.state_path)
@@ -357,6 +381,43 @@ class PoolScheduler:
         if info.get("files"):
             return "shard"
         return "sweep" if entry.get("cls") == "sweep" else "targeted"
+
+    # ---- checkout cooldowns (claunch-efwmg) ------------------------------ #
+
+    @staticmethod
+    def _commit_of(entry: dict) -> str:
+        ref = (entry.get("borrow_info") or {}).get("ref")
+        return str(ref.get("commit") or "") if isinstance(ref, dict) else ""
+
+    def cooled(self, workspace: Optional[str], commit: str) -> Dict[str, dict]:
+        """worker id -> its cooldown, for the workers that may not take a
+        request of ``workspace`` at ``commit`` now. Expired ones are dropped."""
+        now = self.clock()
+        live = [c for c in self.cooldowns if float(c["until"]) > now]
+        if len(live) != len(self.cooldowns):
+            self.cooldowns = live
+            self._save()
+        return {str(c["worker_id"]): c for c in live
+                if c.get("workspace") == workspace and c.get("commit") == commit and commit}
+
+    def cool(self, worker_id: str, workspace: str, commit: str, error: str) -> None:
+        """Keep ``worker_id`` off ``workspace`` at ``commit`` for
+        ``pool_checkout_fail_cooldown`` seconds."""
+        until = self.clock() + float(self.config()["checkout_fail_cooldown"])
+        self.cooldowns = [c for c in self.cooldowns
+                          if not (c.get("worker_id") == worker_id and c.get("workspace") == workspace
+                                  and c.get("commit") == commit)]
+        self.cooldowns.append({"worker_id": worker_id, "workspace": workspace, "commit": commit,
+                               "until": until, "error": error[:400]})
+        self._save()
+
+    def excluded(self, entry: dict, workspace: Optional[str]) -> List[str]:
+        """Workers that may not take ``entry``: those that released it
+        (claunch-i5bqz.8) and those cooling down from a failed checkout of its
+        commit (claunch-efwmg)."""
+        out = list(self.released_by.get(str(entry.get("grant_id") or "")) or [])
+        out += [w for w in self.cooled(workspace, self._commit_of(entry)) if w not in out]
+        return out
 
     def ineligible(self, entry: dict) -> Optional[str]:
         """Why ``entry`` may not go to the pool, or None."""
@@ -482,7 +543,8 @@ class PoolScheduler:
                 "slot": LOCAL, "name": LOCAL, "code": "ineligible", "taken": True,
                 "why": f"it cannot go to a worker: {why}"}]}
         workspace = self.workspace_of(str(entry["borrow_info"]["toplevel"]))
-        exclude = self.released_by.get(gid) or ()
+        cooled = self.cooled(workspace, self._commit_of(entry))
+        exclude = self.excluded(entry, workspace)
         command = self.is_command(entry)
         shared = self.capacity(workspace, exclude, command=command)
         rows: List[dict] = []
@@ -508,6 +570,10 @@ class PoolScheduler:
             gate = self.worker_gate(rec) or self.workspace_gate(workspace, rec, command=command)
             if gate is not None:
                 row.update(code=gate["code"], why=gate["text"])
+            elif slot in cooled:
+                row.update(code="checkout-failed", why=(
+                    "the worker's checkout of this commit failed until "
+                    f"{_iso_at(cooled[slot]['until'])}: {cooled[slot].get('error') or '?'}"))
             elif slot in exclude:
                 row.update(code="released", why="the worker released this request or did not claim it within the claim timeout")
             elif shared <= 0 or self.worker_free(rec) < self._width(rec, self.kind_of(entry)):
@@ -624,13 +690,21 @@ class PoolScheduler:
         if why is not None:
             return why
         workspace = self.workspace_of(str(entry["borrow_info"]["toplevel"]))
-        exclude = self.released_by.get(str(entry["grant_id"])) or ()
+        cooled = self.cooled(workspace, self._commit_of(entry))
+        exclude = self.excluded(entry, workspace)
         required = self.config()["require_platform"] or None
-        allowing = [rec for rec in self.pool.workers.values()
+        approved = [rec for rec in self.pool.workers.values()
                     if rec.get("status") == "approved"
-                    and workspace in (rec.get("workspaces") or [])
-                    and rec["worker_id"] not in exclude]
+                    and workspace in (rec.get("workspaces") or [])]
+        allowing = [rec for rec in approved if rec["worker_id"] not in exclude]
         if not allowing:
+            failed = [rec for rec in approved if rec["worker_id"] in cooled]
+            if failed:
+                rec = failed[0]
+                return (f"the checkout of this commit failed on worker "
+                        f"{rec.get('name') or rec['worker_id']} "
+                        f"(kept off it until {_iso_at(cooled[rec['worker_id']]['until'])}): "
+                        f"{cooled[rec['worker_id']].get('error') or '?'}")
             return f"no approved worker allows workspace {workspace}"
         command = self.is_command(entry)
         if command:
@@ -797,6 +871,17 @@ class PoolScheduler:
         ended = [lease for lease in self.pool.leases.values() if lease["job_id"] == job["job_id"]]
         last = max(ended, key=lambda lease: lease.get("issued") or 0) if ended else {}
         worker = (self.pool.workers.get(last.get("worker_id") or "") or {}).get("name") or "?"
+        if last.get("state") == "checkout-failed":
+            # claunch-efwmg: another slot or worker of the same kind fails the
+            # same way; the request runs here, and the worker is kept off
+            # this commit for a while.
+            error = str(last.get("checkout_error") or "?")
+            if last.get("worker_id"):
+                self.cool(str(last["worker_id"]), str(job.get("workspace") or ""),
+                          str(job.get("commit") or ""), error)
+            self.pool.withdraw(job["job_id"])
+            self.refuse(gid, f"the checkout failed on worker {worker}: {error}")
+            return
         if last.get("state") == "released" and last.get("worker_id"):
             gone = self.released_by.setdefault(gid, [])
             if last["worker_id"] not in gone:
@@ -1247,7 +1332,7 @@ class PoolScheduler:
             job["shard"] = dict(info["shard"])
         if required:
             job["require_platform"] = dict(required)
-        exclude = list(self.released_by.get(entry["grant_id"]) or [])
+        exclude = self.excluded(entry, job["workspace"])
         # A worker whose platform has no ready baseline for this workspace
         # takes no job of it (claunch-i5bqz.5, d-pre).
         if not command:

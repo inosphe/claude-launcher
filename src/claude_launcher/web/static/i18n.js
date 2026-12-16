@@ -1568,6 +1568,10 @@
       en: "The latest {n} finished leases. Older logs, within the retention limit, are read with the CLI: claunch window pool log <lease>",
       ko: "최근 끝난 lease {n}건입니다. 그보다 오래된 로그는 보존 한도 안에서 CLI로 읽습니다: claunch window pool log <lease>",
     },
+    "pool.leases.checkout-failed": {
+      en: "Checkout failed with the same error; the request ran on this machine: {error}",
+      ko: "같은 오류로 체크아웃에 실패하여 요청을 이 머신에서 실행했습니다: {error}",
+    },
     "pool.leases.ended.at": {
       en: "ended {age} ago",
       ko: "{age} 전 종료",
@@ -1807,6 +1811,30 @@
     "pool.setting.stall-timeout-testing-detail": {
       en: "The same limit while the lease is in its testing phase; it has to cover a whole suite. Range 60-604800.",
       ko: "lease가 testing 단계일 때의 같은 기준입니다. 스위트 전체 실행 시간을 덮어야 합니다. 범위 60-604800.",
+    },
+    "pool.setting.stall-timeout-checkout": {
+      en: "Stall limit in checkout",
+      ko: "checkout 단계 정지 회수 시간",
+    },
+    "pool.setting.stall-timeout-checkout-detail": {
+      en: "The same limit while the lease is in its checkout phase. Each lease records how long its checkout took (checkout_seconds). Range 60-604800.",
+      ko: "lease가 checkout 단계일 때의 같은 기준입니다. lease마다 체크아웃 소요 시간(checkout_seconds)이 기록됩니다. 범위 60-604800.",
+    },
+    "pool.setting.checkout-repeat": {
+      en: "Checkout failures with the same error",
+      ko: "같은 오류의 체크아웃 실패 횟수",
+    },
+    "pool.setting.checkout-repeat-detail": {
+      en: "When this many slots of one lease fail to check out with the same error, the worker stops trying slots and the lease ends checkout-failed; the request runs on this machine. Range 1-64.",
+      ko: "한 lease에서 이 수만큼의 슬롯이 같은 오류로 체크아웃에 실패하면 worker가 슬롯 시도를 멈추고 lease는 checkout-failed로 끝납니다. 요청은 이 머신에서 실행됩니다. 범위 1-64.",
+    },
+    "pool.setting.checkout-fail-cooldown": {
+      en: "Checkout failure cooldown",
+      ko: "체크아웃 실패 후 제외 시간",
+    },
+    "pool.setting.checkout-fail-cooldown-detail": {
+      en: "How long a worker whose lease ended checkout-failed takes no request of the same workspace and commit. Range 1-604800.",
+      ko: "lease가 checkout-failed로 끝난 worker에게 같은 workspace·commit의 요청을 주지 않는 시간입니다. 범위 1-604800.",
     },
     "pool.setting.baseline-retry-interval": {
       en: "Baseline retry interval",

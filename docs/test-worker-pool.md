@@ -783,6 +783,9 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 | `pool_worker_timeout` | `60` | heartbeat 없이 이 초가 지나면 `liveness: offline` |
 | `pool_stall_timeout` | `1800` | `testing` 밖의 단계에서 진행 보고·출력 없이 이 초가 지나면 heartbeat가 와도 lease 회수 (60–604800) |
 | `pool_stall_timeout_testing` | `7200` | `testing` 단계의 같은 상한 (60–604800) |
+| `pool_stall_timeout_checkout` | `1800` | `checkout` 단계의 같은 상한 (60–604800, claunch-efwmg). 데몬이 lease에 `checkout_seconds`(체크아웃 단계 소요, 성공·실패 모두)를 남기므로 기본값은 그 값을 측정해 다시 정한다 |
+| `pool_checkout_repeat` | `2` | 한 lease에서 같은 오류(슬롯 경로를 지운 첫 줄)로 실패한 슬롯이 이 수에 이르면 worker가 슬롯을 더 만들지 않고 lease를 `checkout_failed`와 함께 release한다 (1–64). 데몬은 lease를 `checkout-failed`로 끝내고 `end_reason`에 오류 첫 줄을 남기며, 요청은 이 머신에서 실행한다 |
+| `pool_checkout_fail_cooldown` | `3600` | `checkout-failed`로 끝난 worker에게 같은 workspace·commit의 요청을 주지 않는 시간(초, 1–604800). 상태는 `scheduler.json`의 `cooldowns` |
 | `pool_baseline_retry_interval` | `300` | 실패한 baseline을 다시 시도하기까지의 최소 간격(초, 1–86400). 횟수는 `pool_max_attempts` |
 | `pool_log_lease_bytes` | `2097152` | lease의 testing 단계 로그 한도(바이트). 넘으면 최근 3/4을 남긴다 |
 | `pool_log_phase_bytes` | `262144` | 다른 단계 로그 각각의 한도 |

@@ -21,7 +21,11 @@ the LAN or through a relay's ``PEER_OPEN`` bridge.
   ``pool_lease_timeout`` seconds is reclaimed by :meth:`WorkerPool.reap` and
   its job goes back on the queue; so is a lease whose worker still beats but
   has reported no phase and no output for ``pool_stall_timeout`` seconds
-  (``pool_stall_timeout_testing`` in its testing phase, claunch-i5bqz.23).
+  (``pool_stall_timeout_testing`` in its testing phase, claunch-i5bqz.23;
+  ``pool_stall_timeout_checkout`` in its checkout phase, claunch-efwmg). A
+  worker whose checkout fails the same way in more than one slot releases the
+  lease with ``checkout_failed``: it ends ``checkout-failed`` with the error's
+  first line in ``end_reason`` (claunch-efwmg).
 
 The worker routes sit under ``/pool/`` -- outside ``/api/``, so the daemon's
 Bearer middleware does not apply -- and check the worker token themselves,
@@ -96,6 +100,13 @@ TRANSPORTS = ("lan", "relay")
 #: the testing phase runs a whole suite, the others a fetch or a setup.
 STALL_TIMEOUT = 1800.0
 STALL_TIMEOUT_TESTING = 7200.0
+#: The same limit in the checkout phase (``pool_stall_timeout_checkout``,
+#: claunch-efwmg): the value the other phases had, until the checkout times
+#: the lease records (``checkout_seconds``) say otherwise.
+STALL_TIMEOUT_CHECKOUT = 1800.0
+#: Slots one lease may see fail with the same error before the worker gives
+#: it back as ``checkout-failed`` (``pool_checkout_repeat``, claunch-efwmg).
+CHECKOUT_REPEAT = 2
 
 #: ``pool_lease_limit`` when the settings carry no value: how long a lease may
 #: run from its start, whatever its worker reports (claunch-i5bqz.48).
@@ -119,6 +130,9 @@ POOL_SETTING_KEYS = {
     "worker_timeout": ("pool_worker_timeout", "number", 1, 86400),
     "stall_timeout": ("pool_stall_timeout", "number", 60, 604800),
     "stall_timeout_testing": ("pool_stall_timeout_testing", "number", 60, 604800),
+    "stall_timeout_checkout": ("pool_stall_timeout_checkout", "number", 60, 604800),
+    "checkout_repeat": ("pool_checkout_repeat", "int", 1, 64),
+    "checkout_fail_cooldown": ("pool_checkout_fail_cooldown", "number", 1, 604800),
     "schedule": ("pool_schedule", "bool", None, None),
     "dispatch_order": ("pool_dispatch_order", "order", 0, 50),
     "max_attempts": ("pool_max_attempts", "int", 1, 20),
@@ -196,6 +210,9 @@ def settings(doc: Optional[dict] = None) -> dict:
         "worker_timeout": _num(cfg.get("pool_worker_timeout"), 60.0),
         "stall_timeout": _num(cfg.get("pool_stall_timeout"), STALL_TIMEOUT),
         "stall_timeout_testing": _num(cfg.get("pool_stall_timeout_testing"), STALL_TIMEOUT_TESTING),
+        "stall_timeout_checkout": _num(cfg.get("pool_stall_timeout_checkout"),
+                                       STALL_TIMEOUT_CHECKOUT),
+        "checkout_repeat": max(1, int(_num(cfg.get("pool_checkout_repeat"), CHECKOUT_REPEAT))),
         **{field: (int if isinstance(default, int) else float)(_num(cfg.get(f"pool_{field}"), float(default)))
            for field, default in pool_logs.DEFAULTS.items()},
     }
@@ -977,6 +994,8 @@ class WorkerPool:
                                    "only_workers")}
         # The limit as set now, for the run's whole length (claunch-i5bqz.48).
         public_job["lease_limit"] = float(self.config().get("lease_limit") or LEASE_LIMIT)
+        # Slots that may fail the same way before the worker stops (claunch-efwmg).
+        public_job["checkout_repeat"] = int(self.config().get("checkout_repeat") or CHECKOUT_REPEAT)
         return {"lease_id": lease_id, "job": public_job,
                 "issued_at": _iso(lease["issued"]), "expires_at": _iso(lease["expires"])}
 
@@ -1025,6 +1044,7 @@ class WorkerPool:
         phase = body.get("phase")
         if phase not in PHASES:
             raise PoolError(400, "bad_request", f"phase must be one of {', '.join(PHASES)}")
+        self._time_checkout(lease, phase)
         lease["phase"] = phase
         lease["detail"] = str(body.get("detail") or "")[:200] or None
         lease["expires"] = self.clock() + self.config()["lease_timeout"]
@@ -1189,7 +1209,22 @@ class WorkerPool:
         lease = self._lease(rec, lease_id)
         lease["reason"] = str(body.get("reason") or "")[:200] or None
         self._exclude(lease)
-        self._end_lease(lease, "released", requeue=True)
+        failed = body.get("checkout_failed")
+        if isinstance(failed, dict):
+            # claunch-efwmg: the checkout failed the same way in more than one
+            # slot. The scheduler runs the request here and keeps this worker
+            # off the commit for a while (pool_scheduler.on_requeue).
+            error = str(failed.get("error") or "").strip()[:400] or "?"
+            attempts = failed.get("attempts")
+            attempts = attempts if isinstance(attempts, int) and not isinstance(attempts, bool) \
+                and attempts > 0 else None
+            lease["checkout_error"] = error
+            lease["checkout_attempts"] = attempts
+            self._end_lease(lease, "checkout-failed", requeue=True, reason=(
+                "checkout failed" + (f" in {attempts} slot(s)" if attempts else "")
+                + f" with the same error: {error}"))
+        else:
+            self._end_lease(lease, "released", requeue=True)
         return {"released": True}
 
     def _exclude(self, lease: dict) -> None:
@@ -1266,8 +1301,24 @@ class WorkerPool:
         except Exception:  # noqa: BLE001 -- the scheduler's failure is not the person's
             log.exception("worker pool: on_stop failed for %s", job.get("job_id"))
 
+    def _time_checkout(self, lease: dict, phase: Optional[str]) -> None:
+        """How long the lease's checkout phase took (claunch-efwmg), on the
+        daemon's clock: ``checkout_started`` when it enters the phase,
+        ``checkout_seconds`` when it leaves it -- for the next phase, or for
+        the lease's end, failed or not. The measure the default of
+        ``pool_stall_timeout_checkout`` is to be set from."""
+        now = self.clock()
+        if phase == "checkout" and lease.get("phase") != "checkout":
+            lease["checkout_started"] = now
+            lease.pop("checkout_seconds", None)
+        elif phase != "checkout" and lease.get("phase") == "checkout" \
+                and lease.get("checkout_started") is not None \
+                and lease.get("checkout_seconds") is None:
+            lease["checkout_seconds"] = round(max(0.0, now - float(lease["checkout_started"])), 1)
+
     def _end_lease(self, lease: dict, state: str, *, requeue: bool,
                    reason: Optional[str] = None) -> None:
+        self._time_checkout(lease, None)
         lease["state"] = state
         lease["ended_at"] = _iso(self.clock())
         if reason:
@@ -1300,10 +1351,13 @@ class WorkerPool:
 
     def stall_limit(self, lease: dict) -> float:
         """Seconds a lease may go without a phase report or output: the
-        testing limit in its testing phase, the other in any other phase."""
+        testing limit in its testing phase, the checkout limit in its checkout
+        phase (claunch-efwmg), the other in any other phase."""
         cfg = self.config()
         if lease.get("phase") == "testing":
             return float(cfg.get("stall_timeout_testing") or STALL_TIMEOUT_TESTING)
+        if lease.get("phase") == "checkout":
+            return float(cfg.get("stall_timeout_checkout") or STALL_TIMEOUT_CHECKOUT)
         return float(cfg.get("stall_timeout") or STALL_TIMEOUT)
 
     @staticmethod
