@@ -1060,6 +1060,7 @@ BROWSER_CHECKS = [
     "threadsreplyactions_browser.cjs",
     "threadclosed_browser.cjs",
     "threadshead_browser.cjs",
+    "threadsgds6_browser.cjs",
     "threadscursor_browser.cjs",
     "threadsfocus_browser.cjs",
     "sessionprs_browser.cjs",

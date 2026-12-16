@@ -2378,22 +2378,41 @@ function ThreadsPaneModule(deps) {
      confirmation stays on the gds6 delivery tab), and the card is redrawn
      from the answer: the new pick, a round that moved on (409), or the
      reason gds6 refused. A closed decision draws its options without
-     buttons. A card gds6 could not answer says why and keeps its link. */
+     buttons. A card gds6 could not answer says why and keeps its link.
+
+     The card reads top to bottom (claunch-sohgx): a head (the kind, the
+     state as a chip, the round, the link to gds6), the question on its own
+     line, the rationale as secondary text, one row per option, then what
+     was recorded. An option row is one block -- its label, its marks as
+     badges (권장 / 선택됨 / 확정) and its consequence under them -- and an
+     open decision makes the whole row the button. The button's accessible
+     name is the label alone (aria-labelledby), so a screen reader does not
+     read the consequence as part of the name; the consequence is its
+     description (aria-describedby). A closed or confirmed decision draws
+     the same rows without a button. While a pick is on its way every row
+     button is disabled and the pressed one is aria-busy; a failure gives
+     them back. */
   const GDS6_STATE_LABEL = {open: "답 대기", answered: "확정됨", closed: "닫힘", proposing: "제안 대기"};
+  let gds6Seq = 0;
   function gds6Card(c, where) {
     const g = c.gds6 || {};
     const card = node("div", `th-embed th-embed-gds6 th-embed-${c.status || "ok"}`);
     card.dataset.gds6 = `${g.ws || ""}/${g.run || ""}/${g.key || ""}`;
-    const head = node("div", "th-embed-head");
-    head.append(node("span", "th-embed-who", "gds6 설계 결정"));
-    head.append(node("span", "th-embed-title", c.question || `${g.run || ""} / ${g.key || ""}`));
+    const head = node("div", "th-embed-head th-gds6-head");
+    head.append(node("span", "th-embed-who th-gds6-kind", "gds6 설계 결정"));
     if (c.status === "ok") {
-      const chip = [GDS6_STATE_LABEL[c.state] || c.state || "",
-                    c.round !== undefined && c.round !== null ? `회차 ${c.round}` : ""].filter(Boolean).join(" · ");
-      if (chip) head.append(node("span", "th-embed-at", chip));
+      const label = GDS6_STATE_LABEL[c.state] || c.state || "";
+      if (label) {
+        const chip = node("span", "th-gds6-state", label);
+        chip.dataset.state = c.state || "";
+        head.append(chip);
+      }
+      if (c.round !== undefined && c.round !== null) head.append(node("span", "th-gds6-round", `회차 ${c.round}`));
+    } else {
+      head.append(node("span", "th-embed-title", `${g.run || ""} / ${g.key || ""}`));
     }
     if (c.link) {
-      const a = node("a", "th-embed-link", "gds6에서 열기");
+      const a = node("a", "th-embed-link th-gds6-link", "gds6에서 열기 ↗");
       a.href = c.link;
       a.setAttribute("target", "_blank");
       a.setAttribute("rel", "noopener");
@@ -2406,9 +2425,10 @@ function ThreadsPaneModule(deps) {
       card.title = "링크가 있으면 gds6 배달 화면으로 갑니다";
       return card;
     }
-    if (c.rationale) card.append(node("div", "th-embed-body", c.rationale));
+    if (c.question) card.append(node("div", "th-gds6-question", c.question));
+    if (c.rationale) card.append(node("div", "th-gds6-rationale", c.rationale));
     if (c.state === "proposing") {
-      card.append(node("div", "th-embed-body", "gds6가 아직 선택지를 제안하지 않았습니다."));
+      card.append(node("div", "th-gds6-rationale", "gds6가 아직 선택지를 제안하지 않았습니다."));
       return card;
     }
     const picked = c.pick && c.pick.option ? c.pick : null;
@@ -2419,24 +2439,49 @@ function ThreadsPaneModule(deps) {
     const opts = node("div", "th-gds6-options");
     const note = node("div", "th-gds6-result");
     const buttons = [];
+    const labelOf = (id) => {
+      const o = (c.options || []).find((x) => x.id === id);
+      return o && o.label ? o.label : id;
+    };
+    let busy = false;
     for (const o of c.options || []) {
       const row = node("div", "th-gds6-option");
       const marks = [];
-      if (o.id === c.recommended) marks.push("권장");
-      if (picked && o.id === picked.option) marks.push("선택됨");
-      if (chosen && o.id === chosen.option) marks.push("확정");
-      if (marks.length) row.classList.add(...marks.map((m) => m === "권장" ? "th-gds6-recommended" : m === "확정" ? "th-gds6-chosen" : "th-gds6-picked"));
-      const label = `${o.label || o.id}${marks.length ? ` (${marks.join(", ")})` : ""}`;
+      if (o.id === c.recommended) marks.push(["권장", "recommended"]);
+      if (picked && o.id === picked.option) marks.push(["선택됨", "picked"]);
+      if (chosen && o.id === chosen.option) marks.push(["확정", "chosen"]);
+      for (const [, cls] of marks) row.classList.add(`th-gds6-${cls}`);
+      const seq = ++gds6Seq;
+      const line = node("span", "th-gds6-line");
+      line.append(node("span", "th-gds6-mark"));
+      const label = node("span", "th-gds6-label", o.label || o.id);
+      label.id = `th-gds6-l${seq}`;
+      line.append(label);
+      for (const [text, cls] of marks) line.append(node("span", `th-gds6-badge th-gds6-badge-${cls}`, text));
+      const desc = o.consequence ? node("span", "th-gds6-desc", o.consequence) : null;
+      if (desc) desc.id = `th-gds6-d${seq}`;
       if (closed || !where.mid) {
-        row.append(node("span", "th-gds6-label", label));
+        const body = node("div", "th-gds6-static");
+        body.append(line);
+        if (desc) body.append(desc);
+        row.append(body);
       } else {
-        const b = node("button", "th-gds6-pick", label);
+        const b = node("button", "th-gds6-pick");
         b.type = "button";
         b.dataset.option = o.id;
+        b.setAttribute("aria-labelledby", label.id);
+        if (desc) b.setAttribute("aria-describedby", desc.id);
+        b.append(line);
+        if (desc) b.append(desc);
         buttons.push(b);
         b.addEventListener("click", async (e) => {
           if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+          if (busy) return;
+          busy = true;
           for (const x of buttons) x.disabled = true;
+          b.setAttribute("aria-busy", "true");
+          opts.classList.add("th-gds6-busy");
+          note.classList.remove("th-gds6-result-err");
           note.textContent = "gds6에 기록하는 중…";
           let res;
           try {
@@ -2454,31 +2499,40 @@ function ThreadsPaneModule(deps) {
                 : `회차가 바뀌었습니다 (지금 회차 ${doc.round ?? "없음"}). 다시 고르세요.`)
               : (doc.error || `HTTP ${res.status}`);
             const r = fresh.querySelectorAll(".th-gds6-result")[0];
-            if (r) r.textContent = msg;
+            if (r) {
+              r.textContent = msg;
+              if (res.status !== 200) r.classList.add("th-gds6-result-err");
+            }
             if (typeof card.replaceWith === "function") card.replaceWith(fresh);
             else { card.replaceChildren(...fresh.children); }
             return;
           }
           note.textContent = res.status === 403 ? "에이전트 세션은 이 카드를 누를 수 없습니다."
             : `기록하지 못했습니다: ${doc.error || `HTTP ${res.status}`}`;
+          note.classList.add("th-gds6-result-err");
           for (const x of buttons) x.disabled = false;
+          if (typeof b.removeAttribute === "function") b.removeAttribute("aria-busy");
+          else b.setAttribute("aria-busy", "false");
+          opts.classList.remove("th-gds6-busy");
+          busy = false;
         });
         row.append(b);
       }
-      if (o.consequence) row.append(node("div", "th-gds6-desc", o.consequence));
       opts.append(row);
     }
     card.append(opts);
+    const foot = node("div", "th-gds6-foot");
     if (picked) {
-      card.append(node("div", "th-gds6-picked-by",
-        `고른 값: ${picked.option}${picked.by ? ` — ${picked.by}` : ""}${picked.at ? ` · ${stamp(picked.at)}` : ""}`));
+      foot.append(node("div", "th-gds6-picked-by",
+        `고른 값: ${labelOf(picked.option)}${picked.by ? ` — ${picked.by}` : ""}${picked.at ? ` · ${stamp(picked.at)}` : ""}`));
     }
-    if (chosen) card.append(node("div", "th-gds6-picked-by", `확정: ${chosen.option}${chosen.source ? ` (${chosen.source})` : ""}`));
+    if (chosen) foot.append(node("div", "th-gds6-picked-by", `확정: ${labelOf(chosen.option)}${chosen.source ? ` (${chosen.source})` : ""}`));
     if (closed) {
-      card.append(node("div", "th-gds6-closed", c.state === "answered"
+      foot.append(node("div", "th-gds6-closed", c.state === "answered"
         ? "확정된 결정입니다. 바꾸려면 gds6 배달 탭에서 하세요." : "닫힌 결정입니다. 고를 수 없습니다."));
     }
-    card.append(note);
+    foot.append(note);
+    card.append(foot);
     return card;
   }
   registerCardKind("gds6", gds6Card);

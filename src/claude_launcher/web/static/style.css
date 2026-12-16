@@ -15307,17 +15307,93 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
    missing edge. */
 .th-embed-plan { border-left-color: #7ec699; }
 /* A gds6 design decision card (claunch-gi2ru): a box with option buttons,
-   not an anchor -- the link to the gds6 delivery screen sits in its head. */
-.th-embed-gds6 { border-left-color: #8ab4f8; cursor: default; }
+   not an anchor -- the link to the gds6 delivery screen sits in its head.
+   Its layout (claunch-sohgx): head (kind, state chip, round, link) /
+   question / rationale / option rows / what was recorded. Every colour is
+   a dark-theme literal so the light theme derives it (theme.js). The blue
+   is the card's edge (recommended, picked), green is confirmed, amber is a
+   decision waiting on a person. */
+.th-embed-gds6 {
+  --gds6-c: #8ab4f8; --gds6-ok: #7ec699; --gds6-wait: #d6a04a; --gds6-dim: #8b949e;
+  border-left-color: var(--gds6-c); cursor: default; padding: 10px 12px;
+}
 .th-embed-link { margin-left: 8px; font-size: .9em; }
-.th-gds6-options { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
-.th-gds6-option { display: flex; flex-direction: column; gap: 2px; }
-.th-gds6-pick { align-self: flex-start; text-align: left; }
-.th-gds6-recommended .th-gds6-pick, .th-gds6-recommended .th-gds6-label { font-weight: 600; }
-.th-gds6-picked .th-gds6-pick, .th-gds6-picked .th-gds6-label,
-.th-gds6-chosen .th-gds6-pick, .th-gds6-chosen .th-gds6-label { outline: 1px solid #8ab4f8; }
-.th-gds6-desc { opacity: .7; font-size: .9em; padding-left: 4px; }
-.th-gds6-picked-by, .th-gds6-closed, .th-gds6-result { opacity: .8; font-size: .9em; margin-top: 4px; }
+.th-gds6-head { align-items: center; gap: 6px 8px; }
+.th-gds6-kind {
+  font-size: .78em; font-weight: 700; letter-spacing: .06em; color: var(--gds6-c);
+}
+.th-gds6-state {
+  --st: var(--gds6-dim);
+  padding: 0 7px; border-radius: 9px; font-size: .8em; line-height: 1.6; white-space: nowrap;
+  color: var(--st); border: 1px solid var(--st);
+}
+.th-gds6-state[data-state="open"] { --st: var(--gds6-wait); }
+.th-gds6-state[data-state="answered"] { --st: var(--gds6-ok); }
+.th-gds6-round { font-size: .85em; opacity: .65; font-variant-numeric: tabular-nums; }
+.th-gds6-link {
+  margin-left: auto; font-size: .85em; color: var(--gds6-c); text-decoration: none; white-space: nowrap;
+}
+.th-gds6-link:hover { text-decoration: underline; }
+.th-gds6-question {
+  margin-top: 6px; font-size: 1.08em; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere;
+}
+.th-gds6-rationale {
+  margin-top: 4px; font-size: .9em; line-height: 1.5; opacity: .72; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.th-gds6-options { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.th-gds6-option { display: block; }
+.th-gds6-pick, .th-gds6-static {
+  display: flex; flex-direction: column; gap: 3px; width: 100%; box-sizing: border-box;
+  margin: 0; padding: 8px 10px; border-radius: 6px; text-align: left;
+  font: inherit; color: inherit; background: #ffffff05;
+  border: 1px solid #8b949e59; box-shadow: inset 3px 0 0 transparent;
+}
+.th-gds6-pick { cursor: pointer; transition: background .12s, border-color .12s; }
+.th-gds6-pick:hover:not(:disabled) { background: #8ab4f814; border-color: var(--gds6-c); }
+.th-gds6-pick:focus-visible { outline: 2px solid var(--gds6-c); outline-offset: 1px; }
+.th-gds6-pick:disabled { cursor: progress; opacity: .6; }
+.th-gds6-pick[aria-busy="true"] { opacity: 1; border-style: dashed; border-color: var(--gds6-c); }
+.th-gds6-recommended .th-gds6-pick, .th-gds6-recommended .th-gds6-static {
+  border-color: #8ab4f899; background: #8ab4f80d;
+}
+.th-gds6-picked .th-gds6-pick, .th-gds6-picked .th-gds6-static {
+  border-color: var(--gds6-c); box-shadow: inset 3px 0 0 var(--gds6-c);
+}
+.th-gds6-chosen .th-gds6-pick, .th-gds6-chosen .th-gds6-static {
+  border-color: var(--gds6-ok); background: #7ec69912; box-shadow: inset 3px 0 0 var(--gds6-ok);
+}
+.th-gds6-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.th-gds6-label { font-weight: 600; overflow-wrap: anywhere; }
+/* The row's mark: an empty ring, a filled blue dot for the person's pick,
+   a green check for the confirmed option. */
+.th-gds6-mark {
+  flex: none; width: 10px; height: 10px; border-radius: 50%; box-sizing: border-box;
+  border: 1.5px solid var(--gds6-dim);
+}
+.th-gds6-picked .th-gds6-mark { border-color: var(--gds6-c); background: var(--gds6-c); box-shadow: inset 0 0 0 2px #161b22; }
+.th-gds6-chosen .th-gds6-mark {
+  width: 12px; height: 12px; border: none; background: var(--gds6-ok);
+  -webkit-mask: none; position: relative;
+}
+.th-gds6-chosen .th-gds6-mark::after {
+  content: ""; position: absolute; left: 4px; top: 1.5px; width: 3px; height: 6px;
+  border: solid #161b22; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+.th-gds6-badge {
+  padding: 0 6px; border-radius: 9px; font-size: .75em; font-weight: 600; line-height: 1.6; white-space: nowrap;
+}
+.th-gds6-badge-recommended { color: var(--gds6-c); border: 1px solid var(--gds6-c); }
+.th-gds6-badge-picked { color: #0d1117; background: var(--gds6-c); border: 1px solid var(--gds6-c); }
+.th-gds6-badge-chosen { color: #0d1117; background: var(--gds6-ok); border: 1px solid var(--gds6-ok); }
+.th-gds6-desc { display: block; padding-left: 18px; font-size: .88em; line-height: 1.45; opacity: .7; overflow-wrap: anywhere; }
+.th-gds6-foot {
+  display: flex; flex-direction: column; gap: 2px;
+  margin-top: 10px; padding-top: 6px; border-top: 1px solid #8b949e40;
+}
+.th-gds6-foot:not(:has(> :not(:empty))) { display: none; }
+.th-gds6-picked-by, .th-gds6-closed, .th-gds6-result { font-size: .85em; opacity: .75; }
+.th-gds6-result { opacity: 1; color: var(--gds6-c); }
+.th-gds6-result-err { color: var(--warn, #d6a04a); }
 .th-gds6-result:empty { display: none; }
 .th-embed-remote, .th-embed-missing { border-left-color: var(--warn, #d6a04a); }
 
