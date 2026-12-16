@@ -814,6 +814,12 @@ async def _serve(
     reminder_clock.start()
     window_reminder_clock = window_mod.WindowReminderClock(manager, app["window"])
     window_reminder_clock.start()
+    # Keep a waiting session's prompt cache warm (claunch-uz50d): pings idle
+    # sessions in a window episode (at most two hours) or under a keep timer.
+    from . import keepwarm as keepwarm_mod
+    keepwarm_clock = keepwarm_mod.KeepWarmClock(manager, app["window"])
+    app["keepwarm"] = keepwarm_clock
+    keepwarm_clock.start()
     # Each running session's state summary (working/job/person/waiting/
     # holding-result/stalled/error) and the parent alert on a turn to
     # stalled, error or a gone target (claunch-hco3e).
@@ -1254,6 +1260,7 @@ async def _serve(
             await teardown.step("cflow2_clock", cflow2_clock.shutdown())
         await teardown.step("ping_clock", ping_clock.shutdown())
         await teardown.step("window_reminder_clock", window_reminder_clock.shutdown())
+        await teardown.step("keepwarm_clock", keepwarm_clock.shutdown())
         await teardown.step("session_state_clock", session_state_clock.shutdown())
         await teardown.step("memory_guard_clock", memory_guard_clock.shutdown())
         session_memory_watch.stop()

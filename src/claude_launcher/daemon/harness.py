@@ -328,6 +328,13 @@ class SessionDef:
     #: Persisted with the definition so a daemon restart or respawn does not
     #: silently undo a pause made from the terminal header.
     reminder_paused: bool = False
+    #: Window keep-warm for this session (claunch-uz50d): ``None`` follows
+    #: ``CLAUNCH_WINDOW_KEEPWARM`` in the template/profile env (daemon/keepwarm);
+    #: True/False is a person's explicit choice and wins. Changed live.
+    window_keepwarm: Optional[bool] = None
+    #: The keep timer's end (epoch seconds): the keep-warm clock pings this
+    #: session while idle until then. ``None`` when no timer runs.
+    keepwarm_until: Optional[float] = None
     #: Whether the observer's "pinned only" scope covers this session.
     #: The scope is a cost switch: while it is on, the loop observes only the
     #: sessions this flag names, so the API bill tracks what somebody asked to
@@ -542,6 +549,11 @@ class SessionDef:
         # had before the field existed.
         if self.keep_alive_granted:
             out["keep_alive_granted"] = True
+        # Unset (the default) writes nothing, as above.
+        if self.window_keepwarm is not None:
+            out["window_keepwarm"] = bool(self.window_keepwarm)
+        if self.keepwarm_until is not None:
+            out["keepwarm_until"] = float(self.keepwarm_until)
         # Same rule as the note and the reminder pause below: a session that
         # was never pinned writes no key, so the common record on disk is
         # unchanged by this field.
@@ -649,6 +661,8 @@ class SessionDef:
             issue=str(data.get("issue") or "").strip() or None,
             keep_alive=bool(data.get("keep_alive")),
             keep_alive_granted=bool(data.get("keep_alive_granted")),
+            window_keepwarm=_optional_flag(data.get("window_keepwarm")),
+            keepwarm_until=_optional_float(data.get("keepwarm_until")),
             provider_warning_ignored=bool(data.get("provider_warning_ignored")),
             reminder_paused=bool(data.get("reminder_paused")),
             observe_pin=bool(data.get("observe_pin")),
@@ -677,6 +691,27 @@ class SessionDef:
             location=_str_map_field(data.get("location"), "path"),
             access=_access_field(data.get("access")),
         )
+
+
+def _optional_flag(value) -> Optional[bool]:
+    """A stored optional on/off value: None when absent or unreadable."""
+    if value is None or isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "on", "yes"):
+        return True
+    if text in ("0", "false", "off", "no"):
+        return False
+    return None
+
+
+def _optional_float(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _settings_snapshot_field(value) -> Optional[dict]:

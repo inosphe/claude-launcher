@@ -535,6 +535,12 @@ def check(
         # a child that had it while its siblings did not is not a wider grant.
         child["auto_key_switch"] = bool(request.get("auto_key_switch"))
 
+    if request.get("window_keepwarm") is not None:
+        # Ungated like auto_key_switch: it only says whether the daemon types
+        # a keep-warm ping into this child while it waits for the measurement
+        # window (claunch-uz50d). Unset leaves the template/profile default.
+        child["window_keepwarm"] = bool(request.get("window_keepwarm"))
+
     if "model" in request:
         # After the profile re-resolution: a preset names a slot in the
         # CHILD's profile, which is only known now (claunch-yl0to).

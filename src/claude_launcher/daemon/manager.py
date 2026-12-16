@@ -4076,6 +4076,29 @@ class SessionManager:
         self.persist()
         return session
 
+    def set_window_keepwarm(self, name: str, on: Optional[bool]) -> AnySession:
+        """Set a session's window keep-warm (claunch-uz50d).
+
+        ``None`` returns it to the template/profile default
+        (``CLAUNCH_WINDOW_KEEPWARM``). Read live by the keep-warm clock, so
+        no restart.
+        """
+        session = self.get(name)
+        session.sdef = replace(
+            session.sdef, window_keepwarm=None if on is None else bool(on)
+        )
+        self.persist()
+        return session
+
+    def set_keepwarm_timer(self, name: str, until: Optional[float]) -> AnySession:
+        """Set (or, with ``None``, clear) a session's keep timer end."""
+        session = self.get(name)
+        session.sdef = replace(
+            session.sdef, keepwarm_until=None if until is None else float(until)
+        )
+        self.persist()
+        return session
+
     def set_keep_alive_granted(self, name: str, on: bool) -> AnySession:
         """Record (or clear) that the daemon granted this session keep-alive.
 
