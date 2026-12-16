@@ -2697,6 +2697,40 @@ def test_every_offered_spawn_field_is_forwarded():
                        | set(mesh_mcp._SPAWN_SWITCHES))
 
 
+def test_keepwarm_and_key_switch_reach_the_api_both_ways(monkeypatch):
+    """spawn.py reads ``window_keepwarm`` and ``auto_key_switch``
+    (claunch-uz50d); the MCP spawn must carry them, and the off answer too --
+    a ``False`` dropped on the way would leave the template default on
+    (claunch-uz50d.3)."""
+    from claude_launcher import mesh_mcp
+
+    sent = {}
+
+    class FakeClient:
+        def post(self, path, body):
+            sent.clear()
+            sent.update({"path": path, "body": body})
+            return {"session": {"name": "kid"}}
+
+    monkeypatch.setattr(mesh_mcp, "_client", lambda: FakeClient())
+    monkeypatch.setattr(mesh_mcp, "_session", lambda: "lead")
+
+    mesh_mcp._spawn({"task": "go", "window_keepwarm": True, "auto_key_switch": True})
+    assert sent["body"]["window_keepwarm"] is True
+    assert sent["body"]["auto_key_switch"] is True
+
+    mesh_mcp._spawn({"task": "go", "window_keepwarm": False, "auto_key_switch": False})
+    assert sent["body"]["window_keepwarm"] is False
+    assert sent["body"]["auto_key_switch"] is False
+
+    mesh_mcp._spawn({"task": "go", "window_keepwarm": "off"})
+    assert sent["body"]["window_keepwarm"] == "off"
+
+    mesh_mcp._spawn({"task": "go"})
+    assert "window_keepwarm" not in sent["body"]
+    assert "auto_key_switch" not in sent["body"]
+
+
 def test_the_board_answer_reaches_the_api_in_its_own_spelling(monkeypatch):
     """`no_issue: true` is a falsey `beads: false` on the wire — the exact
     shape a truthiness filter drops, so it is pinned."""
