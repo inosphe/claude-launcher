@@ -8,9 +8,11 @@ and judges it (``worktree_remove.clone_verdict``), links never followed:
   under the tree, compared as written): git decides. Clean, no stash, every
   commit on a remote-tracking ref -> the clone goes; otherwise it stays.
 * unanchored (no remote, or only remotes inside the tree): a clone under a
-  pytest basetemp directory name (``popen-gw<N>``, ``test_<name><N>``) is a
-  test fixture and goes; anywhere else only an empty repository goes -- one
-  with a commit or a change stays as ``unanchored_clone``.
+  name pytest makes -- a ``popen-gw<N>`` component, or a ``test_<name><N>``
+  directory directly under a pytest basetemp root (a directory whose every
+  entry is a pytest-made name) -- is a test fixture and goes; anywhere else
+  only an empty repository goes -- one with a commit or a change stays as
+  ``unanchored_clone``.
 
 Real git and real junctions throughout.
 """
@@ -123,6 +125,32 @@ def test_the_pytest_artifact_pattern_is_one_and_pinned():
         assert not pattern.match(name), name
 
 
+@pytest.mark.parametrize("url", [
+    "git@host.example:org/repo.git",
+    "host.example:org/repo.git",
+    "ssh://git@host.example/org/repo",
+    "https://host.example/org/repo.git",
+])
+def test_a_scp_like_or_scheme_remote_is_an_anchor(url, tmp_path):
+    """Every remote form that is not a local path is outside the tree
+    (s1433 msg-38e49beb5160): a scp-like ``host:path`` with or without a
+    user anchors a clone."""
+    top = _session(tmp_path)
+    clone_dir = top / "scratch" / "work" / "repo"
+    clone_dir.mkdir(parents=True)
+    assert worktree_remove._remote_is_outside(
+        url, str(clone_dir), worktree_remove._as_written(top))
+
+
+def test_a_local_path_remote_is_not_an_anchor(tmp_path):
+    top = _session(tmp_path)
+    clone_dir = top / "scratch" / "work" / "repo"
+    clone_dir.mkdir(parents=True)
+    (top / "remote.git").mkdir()
+    assert not worktree_remove._remote_is_outside(
+        str(top / "remote.git"), str(clone_dir), worktree_remove._as_written(top))
+
+
 def test_the_shape_is_read_below_the_top_only(tmp_path):
     top = tmp_path / "popen-gw1"
     inside = top / "scratch" / "work" / "repo"
@@ -146,6 +174,41 @@ def test_a_test_shaped_unanchored_clone_goes_with_the_tree(tmp_path, rel):
     done = worktree_remove.delete_directory(top)
     assert done["removed"] is True and done["kept_clones"] == [], done
     assert not clone.exists() and not top.exists()
+
+
+def test_a_user_directory_named_like_a_test_tmp_is_not_an_artifact(tmp_path):
+    """A person's ``test_feature2`` beside their notes is no pytest basetemp:
+    an unanchored clone with a commit in it stays (s1433 msg-38e49beb5160)."""
+    top = _session(tmp_path)
+    scratch = top / "scratch"
+    clone = _unanchored_clone(scratch / "test_feature2" / "repo")
+    (scratch / "notes.txt").write_text("n\n", encoding="utf-8")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is False, done
+    assert [r["code"] for r in done["kept_clones"]] == ["unanchored_clone"]
+    assert clone.is_dir()
+
+
+def test_a_test_tmp_dir_under_a_pytest_basetemp_root_is_an_artifact(tmp_path):
+    """The test_*<N> rule needs its parent to read as a pytest basetemp
+    root: every entry there is a pytest-made name."""
+    top = _session(tmp_path)
+    root = top / "scratch" / "pt-abc"
+    (root / "test_other0").mkdir(parents=True)
+    clone = _unanchored_clone(root / "test_feature2" / "repo")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is True and done["kept_clones"] == [], done
+    assert not clone.exists()
+
+
+def test_a_popen_worker_directory_is_an_artifact_in_a_mixed_parent(tmp_path):
+    top = _session(tmp_path)
+    root = top / "scratch" / "mixed"
+    (root / "notes").mkdir(parents=True)
+    clone = _unanchored_clone(root / "popen-gw4" / "work")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is True and done["kept_clones"] == [], done
+    assert not clone.exists()
 
 
 def test_an_unanchored_clone_outside_a_test_path_with_commits_is_kept(tmp_path):
@@ -226,6 +289,26 @@ def test_an_anchored_clone_under_a_test_path_is_still_judged_by_git(tmp_path):
     assert done["removed"] is False
     assert [r["code"] for r in done["kept_clones"]] == ["changes"]
     assert (clone / "new.txt").is_file()
+
+
+@pytest.mark.parametrize("url", [
+    "git@host.example:org/repo.git",
+    "host.example:org/repo.git",
+])
+def test_a_host_path_remote_under_a_test_path_is_still_judged_by_git(tmp_path, url):
+    """A scp-like remote (with or without a user) anchors the clone: under a
+    test-shaped path its unpushed commit still keeps it."""
+    top = _session(tmp_path)
+    clone = _anchored_clone(top / "scratch" / "pt-abc" / "test_x0" / "repo",
+                            tmp_path / "remote.git")
+    (clone / "w.txt").write_text("w\n", encoding="utf-8")
+    git("add", "w.txt", cwd=clone)
+    git("commit", "-q", "-m", "local", cwd=clone)
+    git("remote", "set-url", "origin", url, cwd=clone)
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is False, done
+    assert [r["code"] for r in done["kept_clones"]] == ["unpushed"], done["kept_clones"]
+    assert clone.is_dir()
 
 
 def test_a_remote_inside_the_tree_is_no_anchor(tmp_path):

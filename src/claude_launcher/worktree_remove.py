@@ -185,9 +185,18 @@ def linked_checkout(directory: str) -> bool:
 #: One pattern; pinned by ``tests/test_nested_clones.py``.
 PYTEST_ARTIFACT_DIR = re.compile(r"^(?:popen-gw\d+|test_.*\d+)$")
 
-#: A remote URL with a scheme (``ssh://``, ``https://``, ``git://``) or an
-#: scp-like ``user@host:path``: outside whatever tree is being deleted.
-_NETWORK_REMOTE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://|^[\w.-]+@[\w.-]+:")
+#: The two names above apart: an xdist worker directory (counts anywhere
+#: below the top) and a per-test tmp_path directory pytest makes directly
+#: under a basetemp root (counts only when its parent reads as that root).
+_POPEN_WORKER_DIR = re.compile(r"^popen-gw\d+$")
+_PYTEST_TMP_DIR = re.compile(r"^test_.*\d+$")
+
+#: A remote URL with a scheme (``ssh://``, ``https://``, ``git://``) or
+#: scp-like (``user@host:path``, ``host:path``): outside whatever tree is
+#: being deleted. A Windows drive path (``C:\...``, ``C:/...``) is a local
+#: path and is checked before this (s1433 msg-38e49beb5160).
+_NETWORK_REMOTE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://|^[^/\\:]+:")
+_DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
 
 #: Seconds one git question about a nested clone may take.
 CLONE_GIT_TIMEOUT = 60
@@ -238,20 +247,52 @@ def _remote_is_outside(url: str, clone_dir: str, top_written: str) -> bool:
         target = u[len("file://"):]
         if re.match(r"^/[A-Za-z]:", target):
             target = target[1:]
-    elif _NETWORK_REMOTE.match(u):
+    elif not _DRIVE_PATH.match(u) and _NETWORK_REMOTE.match(u):
         return True
     else:
         target = u if os.path.isabs(u) else os.path.join(clone_dir, u)
     return not _under(target, top_written)
 
 
-def _pytest_artifact(clone_dir: str, top_written: str) -> bool:
-    """Whether ``clone_dir`` sits under a directory name pytest makes
-    (:data:`PYTEST_ARTIFACT_DIR`) below ``top_written``, as written."""
+def _basetemp_entries(names) -> bool:
+    """Whether a directory's entry names read as those of a pytest basetemp
+    directory: every one is a name pytest makes (:data:`PYTEST_ARTIFACT_DIR`,
+    i.e. a ``test_<name><N>`` tmp_path or a ``popen-gw<N>`` worker directory).
+    A directory that also holds anything else -- a person's own
+    ``test_feature2`` beside their notes -- is not one (s1433
+    msg-38e49beb5160)."""
+    names = list(names)
+    return bool(names) and all(PYTEST_ARTIFACT_DIR.match(n) for n in names)
+
+
+def _basetemp_root(path: str) -> bool:
+    """Whether ``path`` holds as a pytest basetemp directory right now."""
+    try:
+        entries = os.listdir(path)
+    except OSError:
+        return False
+    return _basetemp_entries(entries)
+
+
+def _pytest_artifact(clone_dir: str, top_written: str, is_basetemp=None) -> bool:
+    """Whether ``clone_dir`` sits under a name pytest makes below
+    ``top_written``, as written: a ``popen-gw<N>`` directory anywhere, or a
+    ``test_<name><N>`` directory directly under a pytest basetemp root.
+    ``is_basetemp(path)`` says whether a directory was a basetemp root; the
+    deletion walk passes the entries it saw before it removed any of them
+    (:meth:`_Walk._tree`), ``None`` lists the directory now."""
     rel = os.path.relpath(_as_written(clone_dir), top_written)
     if rel in (os.curdir, os.pardir) or rel.startswith(os.pardir + os.sep):
         return False
-    return any(PYTEST_ARTIFACT_DIR.match(part) for part in rel.split(os.sep))
+    root = is_basetemp or _basetemp_root
+    here = top_written
+    for part in rel.split(os.sep):
+        if _POPEN_WORKER_DIR.match(part):
+            return True
+        if _PYTEST_TMP_DIR.match(part) and root(here):
+            return True
+        here = os.path.join(here, part)
+    return False
 
 
 def _clone_git(clone_dir: str, *args: str):
@@ -262,7 +303,7 @@ def _clone_git(clone_dir: str, *args: str):
                           encoding="utf-8", errors="replace", timeout=CLONE_GIT_TIMEOUT)
 
 
-def clone_verdict(clone_dir: str, top) -> Tuple[str, str]:
+def clone_verdict(clone_dir: str, top, is_basetemp=None) -> Tuple[str, str]:
     """Whether the git clone at ``clone_dir`` -- a directory under ``top``
     whose ``.git`` is a directory -- goes with the tree, and if not, the
     code and why (claunch-t9ska.19).
@@ -299,7 +340,7 @@ def clone_verdict(clone_dir: str, top) -> Tuple[str, str]:
             return "", ""
         except (OSError, subprocess.SubprocessError) as exc:
             return UNREADABLE_CLONE, f"git could not be run: {exc}"
-    if _pytest_artifact(clone_dir, top_written):
+    if _pytest_artifact(clone_dir, top_written, is_basetemp):
         return "", ""
     try:
         st = _clone_git(clone_dir, "status", "--porcelain")
@@ -343,6 +384,9 @@ class _Walk:
         self.nested: List[str] = []
         self.kept_clones: List[dict] = []
         self.held = False
+        #: Whether a directory read as a pytest basetemp root when it was
+        #: listed, before any of its entries were removed.
+        self._basetemp_like: Dict[str, bool] = {}
 
     def _fail(self, path: str, exc: OSError) -> None:
         self.left.append(_plain(path))
@@ -406,7 +450,10 @@ class _Walk:
                 self.nested.append(_plain(directory))
                 continue
             if self.top and links.classify(os.path.join(directory, ".git")) == links.DIR:
-                code, why = clone_verdict(_plain(directory), self.top)
+                code, why = clone_verdict(
+                    _plain(directory), self.top,
+                    lambda path: self._basetemp_like.get(
+                        _as_written(path), _basetemp_root(path)))
                 if code:
                     plain = _plain(directory)
                     self.left.append(plain)
@@ -419,6 +466,7 @@ class _Walk:
             except OSError as exc:
                 self._fail(directory, exc)
                 continue
+            self._basetemp_like[_as_written(_plain(directory))] = _basetemp_entries(names)
             for name in names:
                 path = os.path.join(directory, name)
                 kind = links.classify(path)
