@@ -327,9 +327,29 @@ def test_the_notice_lists_clones_by_path_and_counts_them():
              "reason": "no remote outside the tree; has commits", "kind": "clone"}
             for i in range(7)]
     text = tree_delete.notice_text("sz", "archive", kept)
-    first = text.splitlines()[0]
-    assert "7 git clone(s)" in first
-    assert "C:/x/scratch/work/mine0" in text and "C:/x/scratch/work/mine4" in text
-    assert "C:/x/scratch/work/mine5" not in text
-    assert "... and 2 more" in text
-    assert "(.git)" not in text and "unanchored_clone" not in text
+    first, body = text.splitlines()[0], "\n".join(text.splitlines()[1:])
+    assert "7 kept — unanchored_clone 7" in first
+    assert "C:/x/scratch/work/mine0" in body and "C:/x/scratch/work/mine4" in body
+    assert "C:/x/scratch/work/mine5" not in body
+    assert "... and 2 more" in body
+    assert "unanchored_clone" not in body, "a clone row is its path alone"
+
+
+def test_the_notice_first_line_counts_every_reason():
+    """The card alone says what kept the directory and how many of each
+    (s1433 msg-3afc62305d94): ``N kept — code n, ...``."""
+    kept = []
+    for code, n in (("unreadable", 3), ("changes", 2), ("unpushed", 1),
+                    ("unanchored_clone", 4)):
+        kept += [{"path": f"C:/x/scratch/work/{code}{i}", "state": "kept", "code": code,
+                  "reason": "why", "kind": "clone"} for i in range(n)]
+    kept.append({"path": "C:/x/scratch/scope-a", "state": "kept", "code": "owner",
+                 "reason": "owned by other"})
+    first = tree_delete.notice_text("sz", "archive", kept).splitlines()[0]
+    assert "claunch daemon: archive of sz left its session directory in place -- 11 kept — " \
+        in first
+    order = [first.index(f"{code} {n}") for code, n in
+             (("unanchored_clone", 4), ("unreadable", 3), ("changes", 2), ("owner", 1),
+              ("unpushed", 1))]
+    assert order == sorted(order), first
+    assert "1 registered worktree(s) and 10 git clone(s) with work kept" in first

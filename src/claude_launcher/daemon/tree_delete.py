@@ -337,8 +337,9 @@ def first_notice(top, kept: list) -> bool:
 
 def notice_text(name: str, how: str, kept: list) -> str:
     """The notice for a person: which worktrees and nested git clones kept
-    ``name``'s directory and why, at most five listed. A clone is listed by
-    its path alone (claunch-t9ska.19)."""
+    ``name``'s directory and why, at most five listed. The first line counts
+    the kept rows by reason (code); a clone is listed by its path alone
+    (claunch-t9ska.19)."""
     clones = [r for r in kept if r.get("kind") == "clone"]
     trees = [r for r in kept if r.get("kind") != "clone"]
     what = []
@@ -346,9 +347,17 @@ def notice_text(name: str, how: str, kept: list) -> str:
         what.append(f"{len(trees)} registered worktree(s)")
     if clones:
         what.append(f"{len(clones)} git clone(s) with work kept")
-    label = " and ".join(what) if what else f"{len(kept)} item(s)"
+    counts: dict = {}
+    for row in kept:
+        code = str(row.get("code") or "kept")
+        counts[code] = counts.get(code, 0) + 1
+    breakdown = ", ".join(f"{code} {n}"
+                          for code, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    # The first line carries the count per reason so the card alone tells a
+    # person what needs looking at (s1433 msg-3afc62305d94).
     lines = [f"claunch daemon: {how} of {name} left its session directory in place -- "
-             f"{label} in it stayed:"]
+             f"{len(kept)} kept — {breakdown}"
+             + (f" ({' and '.join(what)} stayed):" if what else ":")]
     shown = 0
     for row in trees[:5]:
         lines.append(f"- {row['path']} ({row['code']}: {row['reason']})")
