@@ -797,3 +797,66 @@ def test_the_trash_sweep_leaves_a_worktree_moved_there_with_its_session(home, tm
     assert sweep_sessions_trash(pid=999999) == []
     assert (moved / "scratch" / "scope-a" / "README").exists()
     assert not wt.exists()
+
+
+def test_a_worktree_below_the_shallow_bound_takes_the_careful_path(home, tmp_path):
+    """s1433-bl @6493a5686: below SHALLOW_DEPTH the look cannot say "none";
+    it answers "maybe", so archive takes worktrees where they lie and an
+    unsaved file in a deep one stays where it was."""
+    from claude_launcher.daemon import paths, tree_delete
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    deep = _scratch("sz")
+    for i in range(tree_delete.SHALLOW_DEPTH + 1):
+        deep = deep / f"d{i}"
+    wt = _scope_worktree(repo, deep / "scope-deep", owner="sz", dirty=True)
+    assert tree_delete.may_hold_worktree(paths.session_dir("sz")) is True
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert [r["code"] for r in seen[0][2]] == ["changes"]
+    assert _registered(repo, wt)
+
+
+def test_a_shallow_tree_with_no_worktree_answers_no(home, tmp_path):
+    from claude_launcher.daemon import tree_delete
+
+    top = tmp_path / "s"
+    (top / "a" / "b").mkdir(parents=True)
+    (top / "a" / "b" / "f.txt").write_text("x", encoding="utf-8")
+    assert tree_delete.may_hold_worktree(top) is False
+
+
+def test_a_worktree_below_the_shallow_bound_stays_on_the_loop_path_too(home, tmp_path):
+    """The loop path of the same case: archive does not move the tree to the
+    trash (which would part the worktree from its registration); the
+    worktree stays where it is, unsaved file and registration with it."""
+    import asyncio
+
+    from claude_launcher.daemon import paths, tree_delete
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    deep = _scratch("sz")
+    for i in range(tree_delete.SHALLOW_DEPTH + 1):
+        deep = deep / f"d{i}"
+    wt = _scope_worktree(repo, deep / "scope-deep", owner="sz", dirty=True)
+    seen = _kept_spy(mgr)
+
+    async def run():
+        mgr.archive("sz")
+        for _ in range(1000):
+            if seen:
+                break
+            await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert (wt / "notes.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert _registered(repo, wt)
+    assert _trash_entries() == []
+    assert (paths.session_dir("sz") / "output.log").exists()

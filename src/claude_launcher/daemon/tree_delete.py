@@ -111,8 +111,9 @@ def _linked_worktree(directory: str) -> bool:
 def may_hold_worktree(top) -> bool:
     """Whether ``top`` may hold a linked worktree: a bounded look (at most
     :data:`SHALLOW_DEPTH` levels, :data:`SHALLOW_ENTRIES` entries) for one
-    (:func:`_linked_worktree`), links not followed. ``True`` also when the bound is hit
-    before the look finished -- the caller then takes the careful path."""
+    (:func:`_linked_worktree`), links not followed. ``True`` also when either
+    bound is hit with directories left unread (deeper than the depth, or past
+    the entry count) -- the caller then takes the careful path."""
     seen = 0
     level = [os.fspath(top)]
     for _depth in range(SHALLOW_DEPTH + 1):
@@ -134,7 +135,10 @@ def may_hold_worktree(top) -> bool:
         level = nxt
         if not level:
             return False
-    return False
+    # Directories below the bound were not looked into: unknown, which is
+    # "may hold one" -- the careful path keeps what a wrong "no" would move
+    # (s1433-bl @6493a5686).
+    return True
 
 
 def find_worktrees(top) -> list:
