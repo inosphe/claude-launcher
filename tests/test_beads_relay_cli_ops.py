@@ -125,6 +125,19 @@ def test_ready_parent_is_milestone_ready_args_word_for_word(host):
     assert len(host["runs"]) == 1
 
 
+@pytest.mark.parametrize("limit", [5, 100, True, "0", None])
+def test_ready_parent_takes_every_row_only(host, limit):
+    """claunch-thulc: ``limit`` is 0 or absent, and the argv asks bd for every
+    row either way; a cut of any size is refused rather than run."""
+    _relay()
+    route = beads_relay.route_for("sz", operation="ready.parent")
+    route.request("ready.parent", {"parent": "sz-e", "limit": 0})
+    assert host["runs"][0][-3:-1] == ["--limit", "0"]
+    with pytest.raises(beads_relay.RelayError, match="takes limit 0"):
+        route.request("ready.parent", {"parent": "sz-e", "limit": limit})
+    assert len(host["runs"]) == 1
+
+
 def test_dep_remove_is_a_write_gated_by_allow_writes(host):
     _relay(writes=())
     with pytest.raises(beads_relay.RelayError):
@@ -323,7 +336,7 @@ def test_a_large_answer_crosses_the_relay_in_frames():
      {"edges": [{"issue_id": "sz-2", "depends_on_id": "sz-1", "type": "blocks"}]}),
     (["dep", "remove", "sz-2", "sz-1"], "dep.remove",
      {"issue": "sz-2", "depends_on": "sz-1"}),
-    (milestone.ready_args("sz-e"), "ready.parent", {"parent": "sz-e"}),
+    (milestone.ready_args("sz-e"), "ready.parent", {"parent": "sz-e", "limit": 0}),
 ])
 def test_the_milestone_argv_maps_to_one_operation(argv, op, payload):
     be, calls = _backend(lambda body: {"items": []})
@@ -334,6 +347,10 @@ def test_the_milestone_argv_maps_to_one_operation(argv, op, payload):
 @pytest.mark.parametrize("argv", [
     ["show", "sz-1", "--include-comments"],          # not the fixed flag set
     ["ready", "--parent", "sz-e", "--sort", "oldest"],
+    # the fixed query before claunch-thulc: bd's default limit cut it at 100
+    ["ready", "--parent", "sz-e", "--unassigned", "--type", "task", "--sort", "priority"],
+    ["ready", "--parent", "sz-e", "--unassigned", "--type", "task", "--sort", "priority",
+     "--limit", "5"],
     ["ready", "--parent", "--x", "--unassigned", "--type", "task", "--sort", "priority"],
     ["defer", "sz-1", "--until", "tomorrow"],
 ])
@@ -361,6 +378,40 @@ def test_an_old_host_says_it_must_be_upgraded(refusal):
     assert [c["op"] for c in calls] == ["show.many"]
 
 
+OLD_LIMIT_REFUSAL = "refused: ready.parent carries no key limit (it carries: parent)"
+
+
+@pytest.mark.parametrize("rows, cut", [(99, False), (100, True)])
+def test_an_old_host_is_asked_again_without_the_limit(rows, cut):
+    """claunch-thulc: a host on older code refuses the ``limit`` key; the
+    query goes again without it. Fewer than 100 rows are the whole set;
+    exactly 100 may be cut and come back marked with the warning."""
+    def answer(body):
+        if "limit" in body["payload"]:
+            raise RuntimeError(OLD_LIMIT_REFUSAL)
+        return {"items": [{"id": f"sz-{i}"} for i in range(rows)]}
+    be, calls = _backend(answer)
+    code, out, _ = asyncio.run(be.run(["bd", *milestone.ready_args("sz-e"), "--json"], "."))
+    assert code == 0
+    assert [c["payload"] for c in calls] == [{"parent": "sz-e", "limit": 0}, {"parent": "sz-e"}]
+    doc = json.loads(out)
+    if cut:
+        assert doc["truncated"] is True and len(doc["items"]) == 100
+        assert doc["warning"].startswith(milestone.READY_CUT_WARNING)
+        assert "host-m" in doc["warning"]
+    else:
+        assert isinstance(doc, list) and len(doc) == 99
+
+
+def test_another_refusal_of_the_ready_query_is_not_asked_again():
+    def answer(body):
+        raise RuntimeError("refused: ready.parent needs an issue 'parent'")
+    be, calls = _backend(answer)
+    with pytest.raises(beads_mod.RemoteUnavailable):
+        asyncio.run(be.run(["bd", *milestone.ready_args("sz-e"), "--json"], "."))
+    assert len(calls) == 1
+
+
 # --------------------------------------------------------------------------- #
 # end to end: milestone over the relay, no refusal, bounded round trips
 # --------------------------------------------------------------------------- #
@@ -373,6 +424,7 @@ class _FakeHost:
         self.fb = fb
         self.trips: list = []
         self.exports = 0
+        self.old = False
         self.route = beads_relay.BoardRoute(board="sz", db=db)
         monkeypatch.setattr(beads_relay.BoardRoute, "_send",
                             lambda route, op, payload: self._http(op, payload))
@@ -445,7 +497,9 @@ class _FakeHost:
             ids = [w for w in words[1:] if not w.startswith("-")]
             return 0, json.dumps([self.fb.show(i) for i in ids]), ""
         if words[0] == "ready":
-            return 0, json.dumps(self.fb.ready(words[2])), ""
+            rows = self.fb.ready(words[2])
+            # A host on code from before claunch-thulc: bd's default limit.
+            return 0, json.dumps(rows[:milestone.READY_DEFAULT_LIMIT] if self.old else rows), ""
         if words[:2] == ["dep", "remove"]:
             self.fb.rows[words[2]]["blocked_by"].remove(words[3])
             return 0, json.dumps({"status": "removed"}), ""
@@ -567,3 +621,52 @@ def test_state_and_hold_read_a_board_with_an_unlabelled_issue(over_relay):
     out = milestone.hold(board, NAME, "s1", "asked the user")
     assert out == {"scope": "s1", "held": True, "changed": True}
     assert milestone.LABEL_HOLD in host.fb.rows["s1"]["labels"]
+
+
+def _many_scopes(monkeypatch, tmp_path, *, old):
+    """105 scopes over the relay: s103 waits on open s0, s104 is in progress
+    with no assignee (bd's ready leaves both out). ``old``: the host runs code
+    from before claunch-thulc -- it refuses the ``limit`` key and its bd cuts
+    the ready answer at 100."""
+    fb = milestone_board(scopes=tuple(f"s{i}" for i in range(105)))
+    fb.actor = "client-m"
+    fb.rows["s103"]["blocked_by"] = ["s0"]
+    fb.rows["s104"]["status"] = "in_progress"
+    host = _FakeHost(fb, monkeypatch, str(tmp_path / "ws" / ".beads" / "beads.db"))
+    host.old = old
+    if old:
+        monkeypatch.setitem(beads_relay.CLI_KEYS, "ready.parent", ("parent",))
+    _relay(writes=["sz"])
+    monkeypatch.setattr(beads_db, "configured",
+                        lambda name, doc=None: host.route.db if name == "sz" else None)
+    be = beads_mod.RemoteBackend("host-m", "sz", transport=host.link)
+    return _RelayBoard(be, fb), host
+
+
+def test_a_new_host_answers_every_ready_scope(monkeypatch, tmp_path):
+    """claunch-thulc: past the hundredth, a ready scope is ready."""
+    board, _ = _many_scopes(monkeypatch, tmp_path, old=False)
+    st = milestone.state(board, NAME)
+    assert len(st["ready"]) == 103 and st["ready"][-1] == "s102"
+    assert "s103" in st["blocked"] and "s104" in st["blocked"]
+    assert st["unknown"] == [] and st["warnings"] == []
+
+
+def test_an_old_hosts_cut_answer_is_judged_from_the_rows(monkeypatch, tmp_path):
+    """The scopes a cut answer left out are not read as blocked: each is
+    judged by bd's ready rule from its own row; one that cannot be judged is
+    unknown, and assign does not refuse it. The warning rides in the state."""
+    board, host = _many_scopes(monkeypatch, tmp_path, old=True)
+    st = milestone.state(board, NAME)
+    assert st["ready"][-3:] == ["s100", "s101", "s102"] and len(st["ready"]) == 103
+    assert st["blocked"] == ["s103"]
+    assert st["unknown"] == ["s104"]
+    assert len(st["warnings"]) == 1
+    assert st["warnings"][0].startswith(milestone.READY_CUT_WARNING) and "host-m" in st["warnings"][0]
+    got = milestone.assign(board, NAME, "s104", "w1", concurrency=2)
+    assert got["ready_unknown"] is True and got["warnings"] == st["warnings"]
+    assert host.fb.rows["s104"]["assignee"] == "w1"
+    assert "ready 여부 미확인으로 배정" in host.fb.rows["s104"]["comments"][-1]
+    with pytest.raises(milestone.MilestoneError, match="not ready"):
+        milestone.assign(board, NAME, "s103", "w2", concurrency=5)
+

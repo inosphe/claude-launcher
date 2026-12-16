@@ -3075,16 +3075,33 @@ class RemoteBackend:
             out.extend(_envelope_rows(doc))
         return out
 
-    async def _ready_parent(self, rest: List[str]) -> list:
-        """``milestone.ready_args``'s fixed query, and only that one."""
+    async def _ready_parent(self, rest: List[str]):
+        """``milestone.ready_args``'s fixed query, and only that one.
+
+        The query asks for every row (``--limit 0``, claunch-thulc): bd's
+        default limit of 100 cut sz-m1's ready set, and the scopes past the
+        hundredth read as blocked. A host on older code builds its argv
+        without the limit and refuses the ``limit`` key by name; it is asked
+        again without the key. Its answer of exactly
+        :data:`milestone.READY_DEFAULT_LIMIT` rows may be cut, so it comes back
+        marked ``truncated`` with the warning :func:`milestone.state` carries;
+        fewer rows are the whole set."""
+        from .. import milestone
         parent = rest[1] if len(rest) > 1 else ""
-        if (parent.startswith("-") or not parent
-                or rest != ["--parent", parent, "--unassigned", "--type", "task",
-                            "--sort", "priority"]):
+        if parent.startswith("-") or not parent or rest != milestone.ready_args(parent)[1:]:
             raise self._refuse(["ready", *rest], "the only remote ready is "
-                               "`ready --parent <epic> --unassigned --type task "
-                               "--sort priority`")
-        return _envelope_rows(await self._new_op("ready.parent", {"parent": parent}))
+                               f"`{' '.join(milestone.ready_args('<epic>'))}`")
+        try:
+            return _envelope_rows(await self._new_op("ready.parent",
+                                                     {"parent": parent, "limit": 0}))
+        except cli_beads.BeadsError as exc:
+            if "carries no key limit" not in str(exc):
+                raise
+        rows = _envelope_rows(await self._new_op("ready.parent", {"parent": parent}))
+        if len(rows) < milestone.READY_DEFAULT_LIMIT:
+            return rows
+        return {"items": rows, "truncated": True,
+                "warning": f"{milestone.READY_CUT_WARNING}: 보드 호스트 {self.machine}"}
 
     async def _list_labelled(self, rest: List[str]) -> dict:
         """``list ... --label X``: the whole board, filtered here.

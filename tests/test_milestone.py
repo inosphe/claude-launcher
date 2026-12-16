@@ -213,7 +213,7 @@ def test_two_epics_with_one_ref_is_an_error():
 def test_the_ready_query_is_the_one_fixed_line():
     args = milestone.ready_args("E")
     assert args == ["ready", "--parent", "E", "--unassigned", "--type", "task",
-                    "--sort", "priority"]
+                    "--sort", "priority", "--limit", "0"]
     assert "--recursive" not in args and "--epic" not in args
 
 
@@ -3390,3 +3390,82 @@ def test_open_subissues_keeps_parent_child_rows_only():
         {"id": "d", "status": "blocked", "dependency_type": "parent-child"}]}
     assert [s["id"] for s in milestone.open_subissues(shown)] == ["a", "d"]
     assert milestone.open_subissues({}) == []
+
+
+# --------------------------------------------------------------------------- #
+# claunch-thulc: the ready query asks for every row; a cut answer is not
+# read as "blocked"
+# --------------------------------------------------------------------------- #
+
+def test_the_ready_query_asks_for_every_row():
+    """bd's default limit of 100 cut sz-m1's ready set (claunch-thulc)."""
+    args = milestone.ready_args("E")
+    assert args[-2:] == ["--limit", "0"]
+    assert args[:8] == ["ready", "--parent", "E", "--unassigned", "--type", "task",
+                        "--sort", "priority"]
+
+
+class CutBoard(FakeBoard):
+    """A board whose ready answer is cut at ``cut`` rows, as a board host on
+    older code answers (``ready_cut`` says so, as CliBoard does)."""
+
+    cut = 2
+
+    def ready(self, epic):
+        return super().ready(epic)[:self.cut]
+
+    def ready_cut(self, epic):
+        return milestone.READY_CUT_WARNING + ": 보드 호스트 h"
+
+
+def _cut_board():
+    b = milestone_board(scopes=("s1", "s2", "s3", "s4", "s5", "s6"), board=CutBoard())
+    b.rows["s4"]["blocked_by"] = ["s1"]                 # an open blocker
+    b.rows["s5"]["status"] = "in_progress"              # not open: cannot tell
+    # a dependency kind bd may hold an issue on by a rule not repeated here
+    b.rows["s6"]["dependencies"] = [{"id": "x", "dependency_type": "waits-for"}]
+    return b
+
+
+def test_a_cut_ready_answer_judges_the_rest_by_their_rows():
+    st = milestone.state(_cut_board(), NAME)
+    assert st["ready"] == ["s1", "s2", "s3"], "s3 is ready by its row, past the cut"
+    assert st["blocked"] == ["s4"]
+    assert st["unknown"] == ["s5", "s6"]
+    assert st["warnings"] == [milestone.READY_CUT_WARNING + ": 보드 호스트 h"]
+    assert st["next"] == "assign"
+
+
+def test_an_unknown_scope_is_assigned_with_the_warning():
+    b = _cut_board()
+    got = milestone.assign(b, NAME, "s5", "w1")
+    assert got["ready_unknown"] is True and got["warnings"]
+    assert b.rows["s5"]["assignee"] == "w1"
+    assert b.rows["s5"]["comments"][-1].endswith(
+        "ready 여부 미확인으로 배정: " + milestone.READY_CUT_WARNING + ": 보드 호스트 h")
+    with pytest.raises(milestone.MilestoneError, match="not ready"):
+        milestone.assign(b, NAME, "s4", "w2", concurrency=3)
+
+
+def test_an_unknown_scope_still_waits_for_room():
+    b = _cut_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    with pytest.raises(milestone.MilestoneError, match="in progress already, concurrency 1"):
+        milestone.assign(b, NAME, "s5", "w2")
+
+
+def test_a_whole_ready_answer_leaves_the_rest_blocked_with_no_warning():
+    b = milestone_board(scopes=("s1", "s2"))
+    b.rows["s2"]["status"] = "in_progress"
+    st = milestone.state(b, NAME)
+    assert st["blocked"] == ["s2"] and st["unknown"] == [] and st["warnings"] == []
+
+
+def test_cli_board_reads_the_cut_mark(monkeypatch):
+    board = milestone.CliBoard(".")
+    answers = iter([{"items": [{"id": "s1"}], "truncated": True, "warning": "W"},
+                    [{"id": "s1"}]])
+    monkeypatch.setattr(board, "run", lambda args: next(answers))
+    assert [r["id"] for r in board.ready("E")] == ["s1"] and board.ready_cut("E") == "W"
+    board.ready("E")
+    assert board.ready_cut("E") == ""

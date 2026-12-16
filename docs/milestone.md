@@ -157,8 +157,17 @@ sub-lead 도 답하지 않는다) 워커가 같은 내용을 스레드에 직접
 ### 고정 조회
 
 ```
-br ready --parent <에픽> --unassigned --type task --sort priority --json
+br ready --parent <에픽> --unassigned --type task --sort priority --limit 0 --json
 ```
+
+`--limit 0` 은 모든 행을 받는다는 뜻이다(claunch-thulc). `bd ready` 의 기본 limit 은 100이고, 이 값이
+없던 때에는 sz-m1 처럼 ready 후보가 100건을 넘는 마일스톤에서 101번째부터의 범위가 blocked 로 분류되어
+배정이 'not ready' 로 거절되었다. 원격 보드(beads.remote)의 호스트가 이 변경 전 코드이면 `limit` 키를
+거절하므로 데몬이 키 없이 다시 묻는다. 그 답이 정확히 100건이면 잘렸을 수 있으므로 `truncated` 로 표시되고,
+`milestone.state` 는 ready 목록 밖의 후보를 blocked 로 단정하지 않는다. 각 후보를 범위 행으로 다시
+판정한다(bd 의 ready 조건: status open, 미배정, type task, `blocks` 의존이 모두 closed). 판정하지
+못한 범위는 `unknown` 으로 두고 `assign` 이 거절하지 않는다. state 의 `warnings` 와 CLI 출력에
+「호스트 갱신 필요(ready 100건 잘림)」가 실린다.
 
 `milestone.ready_args` 한 곳에 있다. `--recursive`·`--epic` 을 쓰지 않는다. br 의 `--parent` 는
 직계 자식만 돌려주지만 bd 1.3.4 의 `--parent` 는 자손 전체를 돌려주고 직계만 고르는 플래그가

@@ -490,7 +490,8 @@ CLI_OPERATIONS = frozenset({"comments.list", "show.many", "ready.parent", "dep.r
 #:   checked one by one (no leading ``-``), repeated ids are folded (bd
 #:   answers a repeated id twice), and the cap is counted HERE, after the
 #:   fold, not trusted to the caller.
-#: - ``ready.parent {parent}`` -- ``milestone.ready_args``'s fixed query.
+#: - ``ready.parent {parent, limit}`` -- ``milestone.ready_args``'s fixed query,
+#:   every row (``--limit 0``; ``limit`` is 0 or absent, claunch-thulc).
 #: - ``dep.remove {issue, depends_on}`` -- a WRITE (:data:`WRITE_OPERATIONS`),
 #:   so ``route_for`` checks it against ``allow_writes`` and
 #:   :func:`_with_actor` stamps its actor; the stamped value reaches bd as
@@ -517,7 +518,7 @@ SHOW_MANY_FLAGS = ("--include-dependents", "--brief-deps", "--include-comments")
 CLI_KEYS = {
     "comments.list": ("id",),
     "show.many": ("ids",),
-    "ready.parent": ("parent",),
+    "ready.parent": ("parent", "limit"),
     "dep.remove": ("issue", "depends_on", "actor"),
     "export.rows": (),
 }
@@ -738,9 +739,14 @@ class BoardRoute:
         if operation == "comments.list":
             return ["comments", one("id")]
         if operation == "ready.parent":
-            # milestone.ready_args, word for word (pinned by a test).
+            # milestone.ready_args, word for word (pinned by a test). Every
+            # row (claunch-thulc): ``limit`` is 0 or absent -- the argv carries
+            # ``--limit 0`` either way, and any other value is refused rather
+            # than cut.
+            if payload.get("limit", 0) != 0 or isinstance(payload.get("limit"), bool):
+                raise RelayError("refused", "ready.parent takes limit 0 (every row) only")
             return ["ready", "--parent", one("parent"), "--unassigned",
-                    "--type", "task", "--sort", "priority"]
+                    "--type", "task", "--sort", "priority", "--limit", "0"]
         if operation == "dep.remove":
             actor = payload.get("actor")
             lead = ["--actor", str(actor)] if actor else []
