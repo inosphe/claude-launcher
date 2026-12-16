@@ -622,8 +622,9 @@ class _WSess:
 
 
 class _WWindow:
-    def __init__(self, holder):
+    def __init__(self, holder, views=()):
         self.holder = holder
+        self.views = list(views)
         self.evicted = []
 
     def memory_victims(self):
@@ -631,6 +632,9 @@ class _WWindow:
 
     def evict(self, grant_id, **kw):
         self.evicted.append((grant_id, kw))
+
+    def leftovers(self):
+        return list(self.views)
 
 
 def _tick_reclaim(tmp_path, parent_chart, child_chart, monkeypatch):
@@ -683,6 +687,38 @@ def test_window_reclaimed_is_not_sent_to_a_parent_without_the_declaration(tmp_pa
     assert child.delivered
     assert boss.delivered == []
     assert ss.take_run_wait_reset("w1") is None
+
+
+def test_window_reclaimed_carries_the_leftover_processes_by_pid_and_name(tmp_path, monkeypatch):
+    """claunch-brdp5: the window's leftover record (pid, image name now) is
+    what the parent's window-reclaimed signal names."""
+    from claude_launcher.daemon import memory_guard
+
+    _start(tmp_path, parent_terminal, scope="boss")
+    _start(tmp_path, child_decl, scope="w1")
+    boss = _WSess("boss", str(tmp_path))
+    child = _WSess("w1", str(tmp_path), parent="boss")
+    mgr = _Manager(boss=boss, w1=child)
+    holder = {"grant_id": "g1", "cls": "heavy", "session": "w1", "pid": 123,
+              "label": "tests"}
+    views = [{"grant_id": "g1", "cls": "heavy",
+              "processes": [{"pid": 4321, "name": "gtest.exe", "cmdline": "gtest.exe --gtest_filter=*"}]}]
+    window = _WWindow(holder, views)
+    monkeypatch.setattr(memory_guard, "used_pct", lambda **kw: 95.0)
+    clock = memory_guard.MemoryGuardClock(window, mgr, ender=lambda pid: (1, [4321]))
+    asyncio.run(clock.tick())
+    (text,) = boss.delivered
+    assert "leftover: pid 4321 gtest.exe (gtest.exe --gtest_filter=*)" in text
+    assert "자식 남음" not in text
+    # without a leftover record the plain pid line stays
+    child2 = _WSess("w1", str(tmp_path), parent="boss")
+    boss2 = _WSess("boss", str(tmp_path))
+    window2 = _WWindow(holder, [])
+    clock2 = memory_guard.MemoryGuardClock(window2, _Manager(boss=boss2, w1=child2),
+                                          ender=lambda pid: (1, [4321]))
+    asyncio.run(clock2.tick())
+    (text2,) = boss2.delivered
+    assert "자식 남음: pid 4321" in text2
 
 
 def test_window_reclaimed_ends_the_parent_task_with_the_one_line(tmp_path, monkeypatch):
