@@ -3011,6 +3011,20 @@ repository's `tests/conftest.py`). Any other test command runs under
 `--test-concurrency`, cargo `--test-threads`, ...). When the daemon cannot be
 reached the acquisition fails; there is no file-lock fallback.
 
+`claunch window run --no-lend` waits for this machine's window: the request
+is never lent to the worker pool or a peer. In a session, a `window run` is
+kept in the session's open windows (`window.json` `open_windows`, kept across
+a daemon restart), and its place in the queue is kept while the session lives
+-- past the 300 s a broken long-poll otherwise keeps it. The same session
+calling the same command (fingerprint of its argv) in the same cwd takes that
+place back instead of queueing again, and says which commit the result
+measures, with a warning when HEAD moved since the request. Two or more such
+places are not chosen between: `window run` exits 87 and lists them, and
+`claunch window wait <request_id>` takes one (or shows the result of one that
+ended). A live client's place is never taken. The session's reminder and the
+restart notice carry an `open window:` line per record; an ended record is
+told once, then dropped (claunch-yoqw5).
+
 A run can prepare its tree before it asks for the window (claunch-fdb2r,
 `daemon.window_setup`, off by default; the Settings page has the switch,
 `GET/PUT /api/window-setup-setting`). `claunch window run` and

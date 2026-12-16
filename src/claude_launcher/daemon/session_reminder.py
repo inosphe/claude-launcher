@@ -408,8 +408,12 @@ def _situation_section(lines: List[str]) -> List[str]:
     return rows
 
 
-def situation_lines(name: str, manager, mesh_mgr, open_asks: int = 0) -> List[str]:
-    """Mutable state around a session, recomputed at delivery time."""
+def situation_lines(name: str, manager, mesh_mgr, open_asks: int = 0,
+                    open_windows: Optional[List[str]] = None) -> List[str]:
+    """Mutable state around a session, recomputed at delivery time.
+
+    ``open_windows`` are the session's open window lines
+    (``WindowManager.open_window_lines_for``, claunch-yoqw5)."""
     lines: List[str] = []
     try:
         sdef = manager.get(name).sdef
@@ -458,6 +462,7 @@ def situation_lines(name: str, manager, mesh_mgr, open_asks: int = 0) -> List[st
                 )
         except Exception:  # noqa: BLE001 - no record is not an exited record
             pass
+    lines.extend(str(line) for line in (open_windows or ()) if line)
     if lines:
         lines.insert(
             0,
@@ -590,9 +595,13 @@ def reminder_block(
 class SessionReminderService:
     """Coordinate cflow and role reminders into one delivery per session."""
 
-    def __init__(self, manager, mesh=None, *, poll: float = cflow_clock.REMINDER_POLL):
+    def __init__(self, manager, mesh=None, *, poll: float = cflow_clock.REMINDER_POLL,
+                 window=None):
         self.manager = manager
         self.mesh = mesh
+        #: The measurement window (``daemon/window.py``), or None: a session's
+        #: open windows ride its reminder's Situation (claunch-yoqw5).
+        self.window = window
         self.poll = poll
         self.cflow = cflow_clock.CflowReminderSource(manager)
         # Compatibility for callers and tests that inspect the former clock's
@@ -609,6 +618,15 @@ class SessionReminderService:
         #: reduced body: role key, context and situation lines, pack key,
         #: and how many reduced reminders ran since the last full one.
         self._bodies: Dict[str, dict] = {}
+
+    async def _open_window_lines(self, name: str) -> List[str]:
+        if self.window is None:
+            return []
+        try:
+            return list(await asyncio.to_thread(self.window.open_window_lines_for, name))
+        except Exception:  # noqa: BLE001 - decoration never sinks a delivery
+            log.exception("session reminder: open windows of %r unreadable", name)
+            return []
 
     def start(self) -> None:
         if self._task is None:
@@ -1551,7 +1569,8 @@ class SessionReminderService:
             open_asks = len(await asyncio.to_thread(cflow_engine.open_asks, name))
         except Exception:  # noqa: BLE001 - decoration never sinks a delivery
             open_asks = 0
-        situation = situation_lines(name, self.manager, self.mesh, open_asks)
+        situation = situation_lines(name, self.manager, self.mesh, open_asks,
+                                    await self._open_window_lines(name))
         context = (
             context_id_lines(name, self.manager, self.mesh)
             if (cflow_full or role_due)

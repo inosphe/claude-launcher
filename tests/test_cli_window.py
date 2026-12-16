@@ -4,7 +4,19 @@ import argparse
 import io
 import sys
 
+import pytest
+
 from claude_launcher import cli_window
+
+
+@pytest.fixture(autouse=True)
+def _no_head_read(monkeypatch):
+    """``window run`` records the commit it measures (claunch-yoqw5) by
+    reading HEAD of its cwd -- this repository here, whose history a test
+    must not read (tests/_repo_history_guard.py)."""
+    from claude_launcher import test_window
+
+    monkeypatch.setattr(test_window, "head_commit", lambda cwd: None)
 
 
 class _Client:

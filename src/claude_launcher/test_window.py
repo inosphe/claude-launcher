@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import json
 import os
 import re
 import secrets
@@ -137,6 +138,25 @@ VERDICT_EXIT = {"skip": 0, "reject": 1, "defer": 75}
 ENDING_VERDICTS = ("skip", "reject")
 
 
+class ReattachAmbiguous(WindowUnavailable):
+    """Two or more waiting requests of this session run this command in this
+    cwd (claunch-yoqw5): none was taken and nothing was queued. ``candidates``
+    are their records; ``claunch window wait <id>`` takes one."""
+
+    def __init__(self, message: str, candidates: Sequence[Mapping]) -> None:
+        super().__init__(message)
+        self.candidates = [dict(c) for c in candidates or ()]
+
+
+class WaitedRequestEnded(Exception):
+    """``claunch window wait <id>`` named a request that already ended: its
+    record, with the result, instead of a grant (claunch-yoqw5)."""
+
+    def __init__(self, record: Mapping) -> None:
+        super().__init__(f"request {record.get('request_id')} already ended")
+        self.record = dict(record)
+
+
 class HumanVerdict(WindowUnavailable):
     """A person judged this run before it started (claunch-az237.8).
 
@@ -203,6 +223,12 @@ class WindowGrant:
     #: (checkout, local measuring ref) of this request; deleted when the
     #: request is over (release, handoff), claunch-i5bqz.19
     _ref: Optional[tuple] = field(default=None, repr=False)
+    #: claunch-yoqw5: this grant took a waiting place kept for its session
+    #: (``adopted``), the commit that place was asked at, and -- for
+    #: ``claunch window wait`` -- the place's cwd and command.
+    adopted: bool = False
+    asked_commit: Optional[str] = None
+    track: Optional[dict] = None
 
     def drop_ref(self) -> None:
         """Delete this request's local measuring ref (best effort, once)."""
@@ -872,8 +898,18 @@ def _acquire(
     verdict_signal: bool = False,
     verdict_aware: bool = False,
     defer_aware: bool = False,
+    track: Optional[Mapping] = None,
+    no_lend: bool = False,
+    adopt: Optional[str] = None,
 ) -> WindowGrant:
     """Acquire a daemon grant or fail if the daemon is unavailable.
+
+    ``track`` (claunch-yoqw5) is a ``claunch window run``'s cwd, command
+    fingerprint, command and commit (:func:`run_track`): in a session the
+    request is kept in the session's open windows, and a request that
+    matches one of them whose client is gone takes its place back.
+    ``no_lend`` keeps the request off the worker pool and peers (no borrow
+    info is sent). ``adopt`` takes the named waiting request's place.
 
     ``workers`` is the xdist width the run wants (0 = the class ceiling); a
     run that will not use xdist should say 1, so the machine's worker budget
@@ -998,6 +1034,12 @@ def _acquire(
             # ... while it waits too: this client hands its place in the
             # queue to a runner (defer_waiting; claunch-az237.8.3).
             body["defer_queued"] = True
+        if track and owner:
+            body["track"] = dict(track)
+        if no_lend:
+            body["no_lend"] = True
+        if adopt:
+            body["adopt"] = str(adopt)
         if rejoin is not None:
             # The place the root handed us: its request id, and the pid it
             # now names (the root's proc.pid -- on Windows a venv launcher
@@ -1016,7 +1058,7 @@ def _acquire(
         if requested_by and not owner:
             body["requested_by"] = requested_by
         if (borrow_args is not None or borrow_command is not None) \
-                and wait > 0 and _borrow_on():
+                and wait > 0 and _borrow_on() and not no_lend and not adopt:
             if borrow_args is not None:
                 info = borrow_info(borrow_args, cwd=borrow_cwd)
             else:
@@ -1077,6 +1119,13 @@ def _acquire(
                     label=label,
                 )
             raise HumanVerdict(result["verdict"])
+        if result.get("ambiguous"):
+            raise ReattachAmbiguous(str(result.get("reason") or "ambiguous"),
+                                    result.get("candidates") or [])
+        if isinstance(result.get("done"), dict):
+            raise WaitedRequestEnded(result["done"])
+        if result.get("refused"):
+            raise WindowUnavailable(str(result.get("reason") or "refused"))
         if result.get("borrowed"):
             result = _await_borrowed(client, result, cls, owner, started, wait, priority)
             if isinstance(result, WindowGrant):
@@ -1090,13 +1139,16 @@ def _acquire(
             except (TypeError, ValueError):
                 workers = fallback
             return WindowGrant(
-                cls=cls,
+                cls=str(result.get("cls") or cls) if adopt else cls,
                 grant_id=str(result["grant_id"]),
                 advisory_n=workers,
                 source="daemon",
                 wait_seconds=round(time.monotonic() - started, 3),
                 session=owner,
                 _client=client,
+                adopted=bool(result.get("adopted")),
+                asked_commit=result.get("asked_commit") or None,
+                track=result.get("track") if isinstance(result.get("track"), dict) else None,
             )
         detail = result.get("error") or (
             "timed out" if result.get("timeout") else "not granted"
@@ -1118,6 +1170,38 @@ def _acquire(
 # Callers read the keywords acquire takes (changed_tests looks up
 # ``borrow_judge``, ``borrow_tree``): the wrapper shows _acquire's signature.
 functools.update_wrapper(acquire, _acquire, assigned=("__module__",))
+
+
+def command_fingerprint(argv: Sequence[str]) -> str:
+    """The match key of a command (claunch-yoqw5): the same argv, the same
+    fingerprint. The cwd is matched beside it, and the commit is not part."""
+    import hashlib
+
+    data = json.dumps([str(a) for a in argv], ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:16]
+
+
+def head_commit(cwd) -> Optional[str]:
+    """HEAD of ``cwd``'s checkout, or None outside git."""
+    return _git_out(Path(cwd), "rev-parse", "HEAD") or None
+
+
+def run_track(argv: Sequence[str], cwd=None) -> dict:
+    """What a ``claunch window run`` tells the daemon to keep in the
+    session's open windows (claunch-yoqw5)."""
+    import shlex
+
+    where = str(Path(cwd or os.getcwd()).resolve())
+    out = {
+        "cwd": where,
+        "fingerprint": command_fingerprint(argv),
+        "summary": shlex.join([str(a) for a in argv])[:200],
+        "argv": [str(a) for a in argv],
+    }
+    commit = head_commit(where)
+    if commit:
+        out["commit"] = commit
+    return out
 
 
 def _handed_pid(rejoin: Mapping) -> int:

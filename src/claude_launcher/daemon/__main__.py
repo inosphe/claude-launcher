@@ -809,7 +809,8 @@ async def _serve(
         log.exception("cflow2 slots: start-time move failed; old slots stay in place")
     ask_clock = cflow_clock.AskClock()
     ask_clock.start()
-    reminder_clock = session_reminder.SessionReminderService(manager, mesh_manager)
+    reminder_clock = session_reminder.SessionReminderService(
+        manager, mesh_manager, window=app["window"])
     manager.exit_hooks.append(reminder_clock.session_exited)
     reminder_clock.start()
     window_reminder_clock = window_mod.WindowReminderClock(manager, app["window"])
@@ -1179,7 +1180,10 @@ async def _serve(
     # (see restart_notice's module docstring). Where both are owed, whichever
     # lands first makes the other redundant -- and if that is this one, the
     # nudge reads the session as driven and stands down, which is right.
-    restart_notice_task = restart_notice.RestartNotice(manager)
+    # A session's open windows (claunch-yoqw5) ride its restart notice: the
+    # restart is when a `window run` client dies and its place waits.
+    restart_notice_task = restart_notice.RestartNotice(
+        manager, extra_lines=app["window"].open_window_lines_for)
     restart_notice_task.start()
     # The listening socket can die under the daemon while everything else
     # lives on (see _listener_watchdog); this is what brings it back.
