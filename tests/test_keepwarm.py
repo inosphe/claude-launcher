@@ -289,3 +289,139 @@ def test_session_def_reads_a_stored_flag_or_drops_it(raw, read):
 @pytest.mark.parametrize("raw", ["soon", [1]])
 def test_session_def_drops_an_unreadable_timer_end(raw):
     assert SessionDef.from_dict({"name": "x", "keepwarm_until": raw}).keepwarm_until is None
+
+
+# --------------------------------------------------------------------------- #
+# API: POST /window-keepwarm and /keepwarm-timer
+# --------------------------------------------------------------------------- #
+class _ApiManager:
+    """The two setters are the real ``SessionManager`` methods; only the
+    session table and persistence are stood in."""
+
+    from claude_launcher.daemon.manager import SessionManager as _M
+    set_window_keepwarm = _M.set_window_keepwarm
+    set_keepwarm_timer = _M.set_keepwarm_timer
+
+    def __init__(self, sdef):
+        self.session = SimpleNamespace(sdef=sdef, info=lambda: {"name": sdef.name})
+        self.persisted = 0
+
+    def get(self, name):
+        if name != self.session.sdef.name:
+            raise KeyError(name)
+        return self.session
+
+    def persist(self):
+        self.persisted += 1
+
+
+def _api(sdef, calls):
+    """Run ``calls(client, manager)`` against an app that serves the two
+    handlers, with a clock that records each refresh."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from claude_launcher.daemon import api
+
+    manager = _ApiManager(sdef)
+    refreshed = []
+    clock = SimpleNamespace(refresh=lambda s: refreshed.append(s.sdef.name) or {"state": "armed"},
+                            view=lambda name: None)
+    app = web.Application()
+    app["manager"] = manager
+    app["keepwarm"] = clock
+    app.router.add_post("/api/sessions/{name}/window-keepwarm", api.h_session_window_keepwarm)
+    app.router.add_post("/api/sessions/{name}/keepwarm-timer", api.h_session_keepwarm_timer)
+
+    async def run():
+        async with TestClient(TestServer(app)) as client:
+            await calls(client, manager)
+    asyncio.run(run())
+    return manager, refreshed
+
+
+async def _post(client, path, body):
+    resp = await client.post(f"/api/sessions/s/{path}", json=body)
+    return resp.status, await resp.json()
+
+
+def test_window_keepwarm_sets_clears_and_refuses():
+    async def calls(client, manager):
+        status, doc = await _post(client, "window-keepwarm", {"on": True})
+        assert status == 200 and manager.session.sdef.window_keepwarm is True
+        assert doc["keepwarm"]["window_explicit"] is True
+        assert doc["keepwarm"]["window_source"] == "session"
+        assert doc["keepwarm"]["state"] == "armed"     # the clock's fresh view
+        assert doc["keepwarm"]["timer_choices"] == list(kw.TIMER_CHOICES)
+        status, _ = await _post(client, "window-keepwarm", {"on": "off"})
+        assert status == 200 and manager.session.sdef.window_keepwarm is False
+        # null returns the session to the template/profile default
+        status, doc = await _post(client, "window-keepwarm", {"on": None})
+        assert status == 200 and manager.session.sdef.window_keepwarm is None
+        assert doc["keepwarm"]["window_explicit"] is None
+        assert doc["keepwarm"]["window_on"] is True
+        assert doc["keepwarm"]["window_source"] == "template:t1"
+        before = manager.persisted
+        for bad in ({}, {"on": "maybe"}, {"on": 3}):
+            status, _ = await _post(client, "window-keepwarm", bad)
+            assert status == 400, bad
+        assert manager.persisted == before and manager.session.sdef.window_keepwarm is None
+
+    # the default comes from the template's env in the settings snapshot
+    sdef = SessionDef(name="s", settings_snapshot={
+        "env": {kw.WINDOW_ENV: "1"}, "sources": {kw.WINDOW_ENV: "template:t1"}})
+    _, refreshed = _api(sdef, calls)
+    assert refreshed == ["s"] * 3
+
+
+def test_keepwarm_timer_starts_extends_caps_and_stops():
+    import time
+
+    async def calls(client, manager):
+        t0 = time.time()
+        status, doc = await _post(client, "keepwarm-timer", {"minutes": 30})
+        t1 = time.time()
+        until = manager.session.sdef.keepwarm_until
+        assert status == 200 and t0 + 1800 <= until <= t1 + 1800
+        assert doc["keepwarm"]["timer_until"] == until
+        # extend adds to the running timer's end, not to now
+        status, _ = await _post(client, "keepwarm-timer", {"minutes": 60, "extend": True})
+        assert status == 200
+        assert manager.session.sdef.keepwarm_until == pytest.approx(until + 3600, abs=1e-6)
+        # a plain start replaces it with now + N
+        t0 = time.time()
+        await _post(client, "keepwarm-timer", {"minutes": 30})
+        t1 = time.time()
+        assert t0 + 1800 <= manager.session.sdef.keepwarm_until <= t1 + 1800
+        # neither may reach past TIMER_MAX from now
+        for body in ({"minutes": 100000}, {"minutes": 300, "extend": True},
+                     {"minutes": 300, "extend": True}):
+            t0 = time.time()
+            status, _ = await _post(client, "keepwarm-timer", body)
+            t1 = time.time()
+            assert status == 200
+            assert t0 + kw.TIMER_MAX - 1 <= manager.session.sdef.keepwarm_until <= t1 + kw.TIMER_MAX
+        # minutes 0 stops it
+        status, doc = await _post(client, "keepwarm-timer", {"minutes": 0})
+        assert status == 200 and manager.session.sdef.keepwarm_until is None
+        before = manager.persisted
+        for bad in ({}, {"minutes": "30"}, {"minutes": True}, {"minutes": -5},
+                    {"minutes": None}):
+            status, _ = await _post(client, "keepwarm-timer", bad)
+            assert status == 400, bad
+        assert manager.persisted == before
+
+    _api(SessionDef(name="s"), calls)
+
+
+def test_keepwarm_timer_extend_without_a_running_timer_starts_from_now():
+    import time
+
+    async def calls(client, manager):
+        t0 = time.time()
+        status, _ = await _post(client, "keepwarm-timer", {"minutes": 60, "extend": True})
+        t1 = time.time()
+        assert status == 200
+        assert t0 + 3600 <= manager.session.sdef.keepwarm_until <= t1 + 3600
+
+    # a timer that already ended does not carry its end forward
+    _api(SessionDef(name="s", keepwarm_until=NOW - 3600 - 10 ** 9), calls)
