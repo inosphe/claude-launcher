@@ -312,6 +312,7 @@ def apply_env(
     *,
     borrow: Optional[Profile] = None,
     effort: Optional[str] = None,
+    include_runtime: bool = True,
 ) -> None:
     """Replace inherited adapter state with this profile's projection.
 
@@ -322,6 +323,12 @@ def apply_env(
     happened, ``CLAUNCH_PI_STREAM_USAGE=1`` tells the extension to let Pi
     request usage in the stream -- without it an OpenAI stream carries no
     token counts and the record would say ``counted: false``.
+
+    With ``include_runtime=False`` the settings-classified projection keys
+    are still written (the three env axes live in :mod:`runner`), while the
+    live base URL and shim/stream-usage flags are left out -- snapshot
+    capture uses this so it neither freezes runtime routing nor starts a
+    shim before launch.
     """
     for key in PROJECTION_ENV:
         env.pop(key, None)
@@ -330,15 +337,16 @@ def apply_env(
         return
     if projection.warning:
         log.warning("%s", projection.warning)
-    auth_source = borrow if borrow is not None else profile
-    base_url = fronted_base_url(
-        projection.base_url, providers.resolve_name(auth_source),
-        profile=profile.name, borrow=borrow,
-    )
+    base_url = None
+    if include_runtime:
+        auth_source = borrow if borrow is not None else profile
+        base_url = fronted_base_url(
+            projection.base_url, providers.resolve_name(auth_source),
+            profile=profile.name, borrow=borrow,
+        )
     env.update(
         {
             ENV_PROVIDER: PI_PROVIDER_NAME,
-            ENV_BASE_URL: base_url,
             ENV_API: projection.api,
             ENV_MODELS: json.dumps(
                 projection.models, ensure_ascii=False, separators=(",", ":")
@@ -354,8 +362,33 @@ def apply_env(
     if projection.reasoning_effort:
         env[ENV_REASONING_EFFORT] = projection.reasoning_effort
         env[ENV_REASONING_FORMAT] = projection.reasoning_format or ""
+    if not include_runtime:
+        return
+    env[ENV_BASE_URL] = base_url
     if routing.is_shim_url(base_url):
         env[ENV_STREAM_USAGE] = "1"
+
+
+def settings_env(
+    profile: Profile,
+    harness,
+    *,
+    borrow: Optional[Profile] = None,
+    effort: Optional[str] = None,
+    tools: Optional[Sequence[str]] = None,
+) -> dict:
+    """The Pi projection's settings env, without live routing keys."""
+    env: dict = {}
+    apply_env(
+        profile,
+        harness,
+        env,
+        borrow=borrow,
+        effort=effort,
+        include_runtime=False,
+    )
+    apply_tools_env(profile, harness, env, tools=tools)
+    return env
 
 
 def fronted_base_url(base_url: str, provider_name: str,

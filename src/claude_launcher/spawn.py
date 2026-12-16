@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -543,6 +544,7 @@ def check(
 
     if request.get("fork"):
         _fork_parents_conversation(child, parent, request)
+        _inherit_fork_settings_snapshot(child, parent)
 
     return child
 
@@ -821,6 +823,31 @@ def _on_disk(parent: dict) -> bool:
     return transcripts.exists(
         prof.config_dir, conversation, str(parent.get("cwd") or "")
     )
+
+
+def _inherit_fork_settings_snapshot(child: dict, parent: dict) -> None:
+    """A forked conversation on the same backend keeps the parent's settings.
+
+    A quick-fork copies the parent's conversation (and the tool calls that
+    depend on its MCP surface), so on the same profile, harness and borrow it
+    must launch with the settings env the parent froze on its first launch
+    even when template or profile env changed since. A profile- or
+    borrow-changing fork must not pair the new profile's fresh auth with the
+    old snapshot's endpoint/model settings, so it takes no snapshot and
+    captures its own on first launch. A parent without a snapshot
+    (pre-upgrade, or not yet captured) also leaves the child to capture the
+    live settings on its own first launch; auth and runtime keys are not part
+    of the snapshot.
+    """
+    if str(child.get("harness") or "") != str(parent.get("harness") or ""):
+        return
+    if not _same_profile(child, parent):
+        return
+    if str(child.get("borrow") or "") != str(parent.get("borrow") or ""):
+        return
+    snapshot = parent.get("settings_snapshot")
+    if isinstance(snapshot, dict):
+        child["settings_snapshot"] = deepcopy(snapshot)
 
 
 def _fork_parents_conversation(child: dict, parent: dict, request: dict) -> None:

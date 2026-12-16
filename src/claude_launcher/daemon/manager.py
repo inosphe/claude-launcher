@@ -472,6 +472,24 @@ _RESTART_SETTINGS: Tuple[Tuple[str, str], ...] = (
     ("disable_artifact_tool", "Artifact tool"),
 )
 
+#: Definition fields whose change re-resolves the settings env: such an edit
+#: clears the snapshot so the relaunch captures a fresh one atomically. An
+#: ``env``-only edit (ENABLE_TOOL_SEARCH, CLAUNCH_MCP_SURFACE, auto-compact) is
+#: an explicit override on top of the snapshot and must not replace it.
+_SNAPSHOT_REFRESH_FIELDS = frozenset(
+    {
+        "profile",
+        "borrow",
+        "harness",
+        "model",
+        "effort",
+        "tools",
+        "null_token",
+        "args",
+        "disable_artifact_tool",
+    }
+)
+
 
 def _setting_changes(
     old: SessionDef, new: SessionDef
@@ -1529,12 +1547,17 @@ class SessionManager:
         clock = self._restore_clock if restoring and self._loading else None
         t0 = _perf_counter()
         prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
-        if restoring:
-            # Before the spawn: the first bytes of the new program land on
-            # a blank grid with the old lines behind it.
-            session.seed_screen_from_log()
-        t1 = _perf_counter()
-        session.start(*prepared[:3])
+        try:
+            if restoring:
+                # Before the spawn: the first bytes of the new program land on
+                # a blank grid with the old lines behind it.
+                session.seed_screen_from_log()
+            t1 = _perf_counter()
+            session.start(*prepared[:3])
+        except BaseException:
+            self._rollback_settings_snapshot(session)
+            raise
+        session._settings_snapshot_rollback = None
         if clock is not None:
             clock["prepare"] += t1 - t0
             clock["spawn"] += _perf_counter() - t1
@@ -1554,10 +1577,15 @@ class SessionManager:
         # (claunch-lrt95.6). Still before the spawn, as on the loop.
         prepared = await asyncio.to_thread(
             self._prepare_launch, session, restoring=restoring, opening=opening)
-        if restoring:
-            # The replay off the loop (claunch-7l7b7), still before the spawn.
-            await session.seed_screen_from_log_async()
-        await session.start_async(*prepared[:3])
+        try:
+            if restoring:
+                # The replay off the loop (claunch-7l7b7), still before the spawn.
+                await session.seed_screen_from_log_async()
+            await session.start_async(*prepared[:3])
+        except BaseException:
+            self._rollback_settings_snapshot(session)
+            raise
+        session._settings_snapshot_rollback = None
         launched = self._launched(session, restoring, *prepared[2:],
                                   durable_done=not restoring)
         if not restoring:
@@ -1716,9 +1744,23 @@ class SessionManager:
             except Exception:  # noqa: BLE001 -- a session must not fail to start over it
                 log.warning("could not inject workspace trust for %r",
                             session.sdef.name, exc_info=True)
-        argv, env, cwd = harness_mod.build_command(
-            session.sdef, restoring=restoring, opening=opening
+        capture_snapshot = getattr(self, "_capture_settings_snapshot", None)
+        persist_snapshot = getattr(self, "_persist_settings_snapshot", None)
+        previous_sdef = (
+            capture_snapshot(session)
+            if callable(capture_snapshot) and callable(persist_snapshot)
+            else None
         )
+        try:
+            argv, env, cwd = harness_mod.build_command(
+                session.sdef, restoring=restoring, opening=opening
+            )
+        except BaseException:
+            if previous_sdef is not None:
+                session.sdef = previous_sdef
+            raise
+        if previous_sdef is not None:
+            persist_snapshot(session, previous_sdef, restoring=restoring)
         # The env and cwd the HTTP MCP transport runs this session's tool
         # calls with (daemon/mcp_endpoint.py, claunch-2tt2r.2): with no
         # ``claunch mcp`` process in between, the spawn's own values are the
@@ -1746,6 +1788,66 @@ class SessionManager:
         # has, so without it the restart silently costs every viewer their
         # wheel.
         return argv, env, cwd, codex_home, known_codex_sessions
+
+    def _capture_settings_snapshot(self, session: Session) -> Optional[SessionDef]:
+        """Resolve the settings snapshot and attach it before the first spawn.
+
+        A session with no snapshot (new, or a pre-upgrade record) resolves the
+        current template/profile/provider settings now. Returns the previous
+        definition when a snapshot was captured so a failed build can restore
+        it, or None when the session already has one. Nothing is persisted
+        here: the record is written after ``build_command`` succeeds and before
+        the process starts.
+        """
+        if session.sdef.settings_snapshot is not None:
+            return None
+        snapshot = harness_mod.settings_snapshot_for(session.sdef)
+        old = session.sdef
+        session.sdef = replace(old, settings_snapshot=snapshot)
+        return old
+
+    def _persist_settings_snapshot(
+        self, session: Session, previous: SessionDef, *, restoring: bool
+    ) -> None:
+        """Write the newly captured snapshot before the process starts.
+
+        A save failure restores the definition and fails the launch before a
+        process exists. A successful write leaves a rollback token so
+        ``launch()``/``launch_async()`` can undo the row if the spawn itself
+        then fails.
+        """
+        try:
+            _stamp, record = self._registry_record(session)
+            with self._persist_lock:
+                self._store.save([record], prune=False)
+        except Exception as exc:  # noqa: BLE001 -- launch must fail, not half-write
+            session.sdef = previous
+            raise harness_mod.HarnessError(
+                f"could not save the settings snapshot of session "
+                f"{session.sdef.name!r}: {exc}"
+            ) from exc
+        session._settings_snapshot_rollback = (previous, restoring)
+
+    def _rollback_settings_snapshot(self, session: Session) -> None:
+        """Undo the snapshot row when the process never started."""
+        pending = getattr(session, "_settings_snapshot_rollback", None)
+        if pending is None:
+            return
+        session._settings_snapshot_rollback = None
+        previous, restoring = pending
+        name = session.sdef.name
+        session.sdef = previous
+        try:
+            with self._persist_lock:
+                if restoring:
+                    _stamp, record = self._registry_record(session)
+                    self._store.save([record], prune=False)
+                else:
+                    self._store.delete([name])
+        except Exception:  # noqa: BLE001 -- best effort after a failed launch
+            log.exception(
+                "could not roll back the settings snapshot row of %r", name
+            )
 
     def _launched(
         self, session: Session, restoring: bool, cwd: str, codex_home, known_codex_sessions,
@@ -4204,7 +4306,9 @@ class SessionManager:
                     "this session's extra args already select a model; the "
                     "saved choice would not win"
                 )
-        session.sdef = replace(sdef, model=chosen or None)
+        # A model change is a session-definition edit: the next launch
+        # re-resolves and captures a fresh settings snapshot.
+        session.sdef = replace(sdef, model=chosen or None, settings_snapshot=None)
         # A person naming the model outranks what the last reading said, so
         # the unmapped-id note it may have left stops being the open question.
         session.unmapped_model_id = None
@@ -4699,6 +4803,14 @@ class SessionManager:
         session = self.get(name)
         old = session.sdef
         new = replace(old, **changes)
+        changed = new != old
+        if changed and (set(changes) & _SNAPSHOT_REFRESH_FIELDS):
+            # A session-definition edit (profile, borrow, model, harness, ...)
+            # re-resolves settings; env-only overrides (mcp_settings,
+            # auto_compact) keep the snapshot so dropping an override returns
+            # to the snapshot value, not a live template. A key that repeats
+            # the current value is not an edit.
+            new = replace(new, settings_snapshot=None)
         if new == old:
             raise ManagerError(
                 f"session {name!r} already runs exactly that definition — "
@@ -5263,6 +5375,25 @@ class SessionManager:
                 f"session {name!r} already runs with that {which} setting"
             )
         return await self.redefine(name, env=env)
+
+    async def refresh_settings_snapshot(self, name: str) -> Session:
+        """Explicitly re-resolve and re-capture a session's settings snapshot.
+
+        The settings snapshot is normally frozen after the first launch and
+        replaced only on creation, a session-definition edit, or this
+        explicit action. The relaunch goes through the ordinary capture path,
+        which saves the new snapshot before spawning and restores the old
+        record if the relaunch fails.
+        """
+        session = self.get(name)
+        old = session.sdef
+        new = replace(old, settings_snapshot=None)
+        with self._restart_exit_hooks(session):
+            if not session.exited:
+                await session.shutdown()
+            relaunched = self._recreate(name, session, new)
+        self._announce_restart(relaunched, old, new)
+        return relaunched
 
     async def migrate(
         self, name: str, new_cwd: str, project: Optional[str] = None

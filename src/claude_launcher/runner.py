@@ -12,7 +12,8 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, replace
-from typing import Optional, Sequence
+from datetime import datetime, timezone
+from typing import Iterable, Mapping, Optional, Sequence
 
 import json
 
@@ -71,6 +72,192 @@ def _managed_env_keys() -> frozenset:
     for env in providers.registry().values():
         keys.update(env)
     return frozenset(keys)
+
+
+# --------------------------------------------------------------------------- #
+# env axes: settings / auth / runtime
+# --------------------------------------------------------------------------- #
+#: The three disjoint classes of a session's environment. ``settings`` is the
+#: user's configuration and is frozen into ``SessionDef.settings_snapshot`` on
+#: the first launch; ``auth`` is resolved fresh on every launch and restore;
+#: ``runtime`` is generated per launch (identity, scratch paths, shim
+#: addresses, harness homes). This table is the single place the split is
+#: decided: :func:`env_axis` is what every reader and writer calls.
+SETTINGS = "settings"
+AUTH = "auth"
+RUNTIME = "runtime"
+
+#: The version written into a ``SessionDef.settings_snapshot``.
+SNAPSHOT_VERSION = 1
+
+#: Keys that are always runtime: daemon session identity, storage roots and
+#: harness homes. A template or profile that names one is not a setting.
+RUNTIME_ENV_KEYS = frozenset(
+    {
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "PI_CODING_AGENT_DIR",
+        "KIMI_CODE_HOME",
+        "CURSOR_CONFIG_DIR",
+        "CLAUNCH_SESSION",
+        "CLAUNCH_MCP_URL",
+        "CLAUNCH_SCRATCH",
+        "CLAUNCH_TEST_DIR",
+        "CLAUNCH_PROJECT",
+        "CLAUNCH_PI_BASE_URL",
+        "CLAUNCH_PI_STREAM_USAGE",
+        "TERM",
+    }
+)
+
+#: Credential variables: never written to a settings snapshot or a session
+#: definition's snapshot. Harness token/clear/empty env names are added by
+#: :func:`env_axis` from the harness declaration.
+AUTH_ENV_KEYS = frozenset(
+    {
+        OAUTH_TOKEN_ENV,
+        AUTH_TOKEN_ENV,
+        "ANTHROPIC_API_KEY",
+        "CLAUNCH_MCP_TOKEN",
+        "CLAUNCH_SYNC_TOKEN",
+    }
+)
+
+#: Name patterns of credential variables declared by providers or profiles.
+AUTH_ENV_SUFFIXES = (
+    "_API_KEY",
+    "_AUTH_TOKEN",
+    "_OAUTH_TOKEN",
+    "_ACCESS_TOKEN",
+    "_TOKEN",
+    "_ACCESS_KEY",
+    "_SECRET_KEY",
+    "_PRIVATE_KEY",
+    "_SECRET",
+    "_PASSWORD",
+)
+
+#: Vendor credential namespaces that are auth even when the suffix is generic
+#: (AWS_ACCESS_KEY_ID, AWS_SESSION_TOKEN, AWS_SECRET_ACCESS_KEY).
+AUTH_ENV_PREFIXES = ("AWS_",)
+
+
+def env_axis(
+    key: str,
+    *,
+    extra_auth: Iterable[str] = (),
+    extra_runtime: Iterable[str] = (),
+) -> str:
+    """Which of :data:`SETTINGS`, :data:`AUTH`, :data:`RUNTIME` ``key`` is.
+
+    The single classification used by the snapshot writer, the display views
+    and the launch path. Runtime names win over auth, which wins over the
+    default (settings).
+    """
+    name = str(key)
+    if name in RUNTIME_ENV_KEYS or name in extra_runtime:
+        return RUNTIME
+    if name in AUTH_ENV_KEYS or name in extra_auth:
+        return AUTH
+    upper = name.upper()
+    if upper.startswith(AUTH_ENV_PREFIXES):
+        return AUTH
+    for suffix in AUTH_ENV_SUFFIXES:
+        if upper.endswith(suffix):
+            return AUTH
+    return SETTINGS
+
+
+def harness_auth_keys(harness) -> frozenset:
+    """The auth keys one harness declaration owns."""
+    names = set()
+    if harness is not None:
+        for value in (
+            getattr(harness, "token_env", ""),
+            *(getattr(harness, "clear_env", ()) or ()),
+            *(getattr(harness, "empty_env", ()) or ()),
+        ):
+            if value:
+                names.add(str(value))
+    return frozenset(names)
+
+
+def settings_env_only(
+    env: Optional[Mapping[str, str]], *, extra_auth: Iterable[str] = ()
+) -> dict:
+    """``env`` with every key that is not a setting removed."""
+    return {
+        str(k): str(v)
+        for k, v in (env or {}).items()
+        if env_axis(str(k), extra_auth=extra_auth) == SETTINGS
+    }
+
+
+def make_settings_snapshot(
+    env: Optional[Mapping[str, str]],
+    sources: Optional[Mapping[str, str]] = None,
+    *,
+    captured_at: Optional[str] = None,
+    extra_auth: Iterable[str] = (),
+) -> dict:
+    """The canonical ``settings_snapshot`` record for ``env``.
+
+    Only settings-class keys are kept; ``sources`` is restricted to the keys
+    that survived. ``captured_at`` is an ISO-8601 UTC timestamp when omitted.
+    """
+    clean_env = {}
+    for key, value in (env or {}).items():
+        name = str(key)
+        if env_axis(name, extra_auth=extra_auth) != SETTINGS:
+            continue
+        clean_env[name] = str(value)
+    clean_sources = {}
+    for key in clean_env:
+        source = (sources or {}).get(key)
+        if source:
+            clean_sources[key] = str(source)
+    return {
+        "version": SNAPSHOT_VERSION,
+        "captured_at": captured_at
+        or datetime.now(timezone.utc).isoformat(),
+        "env": clean_env,
+        "sources": clean_sources,
+    }
+
+
+def clean_settings_snapshot(snapshot, *, extra_auth: Iterable[str] = ()) -> Optional[dict]:
+    """Validate a stored ``settings_snapshot`` and return its canonical form.
+
+    A value that is not a mapping, or that has no ``env`` mapping, reads as
+    absent. Auth and runtime keys a hand-edited record carries are dropped so
+    they can never reach a launch or the UI from the snapshot.
+    """
+    if not isinstance(snapshot, Mapping):
+        return None
+    raw_env = snapshot.get("env")
+    if not isinstance(raw_env, Mapping):
+        return None
+    try:
+        version = int(snapshot.get("version") or SNAPSHOT_VERSION)
+    except (TypeError, ValueError):
+        version = SNAPSHOT_VERSION
+    env = {
+        str(k): str(v)
+        for k, v in raw_env.items()
+        if v is not None and env_axis(str(k), extra_auth=extra_auth) == SETTINGS
+    }
+    raw_sources = snapshot.get("sources")
+    sources = {}
+    if isinstance(raw_sources, Mapping):
+        for key in env:
+            if key in raw_sources and raw_sources[key] is not None:
+                sources[key] = str(raw_sources[key])
+    return {
+        "version": version,
+        "captured_at": str(snapshot.get("captured_at") or ""),
+        "env": env,
+        "sources": sources,
+    }
 
 
 class RunnerError(Exception):
@@ -273,6 +460,276 @@ def claude_mcp_layers(
     }
 
 
+def _claude_gate(profile, *, borrow, provider_override):
+    """The harness declaration and policy gate both entry points share."""
+    harness = harnesses.get(harnesses.CLAUDE_HARNESS)
+    if harness is None:
+        raise RunnerError("the claude harness is not declared")
+    try:
+        if borrow is not None:
+            borrow, _report = borrowing.require_allowed(
+                profile,
+                borrow.selector,
+                entry=harness,
+                provider_override=provider_override,
+            )
+        else:
+            harness_policy.require(
+                profile,
+                harness.name,
+                provider_override=provider_override,
+            )
+    except (borrowing.BorrowError, harness_policy.HarnessPolicyError) as exc:
+        raise RunnerError(str(exc)) from exc
+    return harness, borrow
+
+
+def _claude_env_axes(
+    profile: Profile,
+    *,
+    harness,
+    with_token: bool,
+    borrow: Optional[Profile] = None,
+    provider_override: Optional[str] = None,
+    null_token: bool = False,
+    doc: Optional[dict] = None,
+) -> dict:
+    """Split the Claude launch env into settings, auth and runtime buckets.
+
+    ``settings`` and ``sources`` are exactly what a first launch freezes into
+    ``SessionDef.settings_snapshot``; ``auth`` is resolved fresh every launch
+    (provider key, OAuth token, borrow lender, key pool); ``runtime`` holds
+    layer values of daemon-owned runtime keys (which build_command overwrites
+    with the per-launch identity anyway). ``drop_oauth`` says the OAuth
+    variable must be removed from the base environment too.
+    """
+    layers = _claude_launcher_layers(
+        profile,
+        with_token=with_token,
+        borrow=borrow,
+        provider_override=provider_override,
+        doc=doc,
+    )
+    extra_auth = harness_auth_keys(harness)
+    settings: dict = {}
+    sources: dict = {}
+    auth: dict = {}
+    runtime: dict = {}
+
+    def apply(layer, source: str) -> None:
+        for key, value in (layer or {}).items():
+            name = str(key)
+            text = str(value)
+            kind = env_axis(name, extra_auth=extra_auth)
+            if kind == SETTINGS:
+                settings[name] = text
+                # The four-source vocabulary the UI has always used: values
+                # from a provider/lender/profile layer are reported as the
+                # profile source; only the template's env is "template".
+                sources[name] = "template" if source == "template" else "profile"
+            elif kind == AUTH:
+                auth[name] = text
+            else:
+                runtime[name] = text
+
+    apply(layers["template"], "template")
+    if with_token:
+        apply(layers["provider"], "profile")
+        if layers["dynamic_routing"]:
+            for key in provider_spec.CLAUDE_MODEL_KEYS:
+                settings.pop(key, None)
+                sources.pop(key, None)
+                auth.pop(key, None)
+        apply(layers["lender"], "profile")
+    apply(layers["profile"], "profile")
+    if with_token and layers["lender_models"]:
+        for key in provider_spec.CLAUDE_MODEL_KEYS:
+            settings.pop(key, None)
+            sources.pop(key, None)
+            auth.pop(key, None)
+        apply(layers["borrowed_models"], "profile")
+
+    drop_oauth = False
+    token_env = getattr(harness, "token_env", "") or ""
+    if with_token:
+        provider = layers["provider_name"]
+        auth_source = layers["auth_source"]
+        template_env = layers["template"]
+        provider_env = layers["provider"]
+        lender_env = layers["lender"]
+        profile_env = layers["profile"]
+        if not providers.uses_anthropic_oauth(provider):
+            # A provider is overriding the backend: auth comes from the
+            # profile's single set-token value (own, inherited, or borrowed),
+            # which OVERRIDES any plaintext token pinned in the config env.
+            stored = lineage.stored_auth_token(auth_source)
+            if stored:
+                if not token_env:
+                    raise RunnerError(
+                        "the claude harness has no declared token_env"
+                    )
+                auth[token_env] = stored
+            # A custom backend never uses the Anthropic OAuth var; drop any
+            # shell leftover unless the config env set it explicitly.
+            if OAUTH_TOKEN_ENV not in {
+                **template_env, **provider_env, **lender_env, **profile_env
+            }:
+                auth.pop(OAUTH_TOKEN_ENV, None)
+                drop_oauth = True
+        else:
+            # Plain Anthropic: inject the (own/inherited/borrowed) OAuth token.
+            # `--null` suppresses the lookup so the pop below clears the var.
+            token = (
+                None
+                if null_token
+                else lineage.lookup_token(borrow)
+                if borrow is not None
+                else lineage.injectable_token(profile)
+            )
+            if token:
+                auth[OAUTH_TOKEN_ENV] = token
+            else:
+                auth.pop(OAUTH_TOKEN_ENV, None)
+                drop_oauth = True
+    else:
+        auth.pop(OAUTH_TOKEN_ENV, None)
+        drop_oauth = True
+    if null_token:
+        # `--null` means *no* OAuth token, full stop — even one pinned by the
+        # profile's own env or a provider pattern loses to the explicit flag.
+        auth.pop(OAUTH_TOKEN_ENV, None)
+        drop_oauth = True
+    return {
+        "settings": settings,
+        "sources": sources,
+        "auth": auth,
+        "runtime": runtime,
+        "drop_oauth": drop_oauth,
+        "provider": layers["provider_name"],
+        "auth_source": layers["auth_source"],
+        "dynamic_routing": layers["dynamic_routing"],
+    }
+
+
+def _claude_env_from_axes(
+    profile: Profile,
+    harness,
+    axes: dict,
+    settings_env: Optional[Mapping[str, str]],
+    *,
+    with_token: bool,
+    borrow: Optional[Profile],
+    base_env: Optional[dict],
+    null_token: bool,
+) -> dict:
+    managed = _managed_env_keys()
+    env = {
+        k: v
+        for k, v in (os.environ if base_env is None else base_env).items()
+        if k not in managed
+    }
+    env.update(axes["runtime"])
+    # The effective settings layer is the snapshot on a resume/restore and
+    # the live resolution on a first launch. Auth and runtime keys never
+    # enter it, even if a template/profile put one in its env.
+    env.update(
+        settings_env_only(
+            settings_env, extra_auth=harness_auth_keys(harness)
+        )
+    )
+    env.update(axes["auth"])
+    if axes["drop_oauth"]:
+        env.pop(OAUTH_TOKEN_ENV, None)
+    if with_token:
+        # A backend that takes its routing in the request body cannot be
+        # reached by environment alone; routing.apply swings ANTHROPIC_BASE_URL
+        # to the local shim (a runtime address, never part of the snapshot).
+        routing.apply(
+            env,
+            axes["provider"],
+            profile=profile.name,
+            borrow=borrow,
+        )
+        routing.apply_session(env, env.get("CLAUNCH_SESSION"))
+    # Claude gateways authenticate with the declared bearer-token route. When
+    # it is active the packaged rule forces ANTHROPIC_API_KEY="", preventing
+    # Claude Code from also emitting a competing X-Api-Key header.
+    _finalize_declared_auth(harness, env)
+    # Profile identity is not a user override. Set it last so neither a stale
+    # shell value nor a synced ``env`` entry can escape this profile.
+    env[config.CLAUDE_CONFIG_DIR_ENV] = str(profile.config_dir)
+    return env
+
+
+def claude_settings_env(
+    profile: Profile,
+    *,
+    borrow: Optional[Profile] = None,
+    provider_override: Optional[str] = None,
+    doc: Optional[dict] = None,
+) -> tuple:
+    """``(env, sources)`` of the settings layer for a fresh Claude launch.
+
+    Called at snapshot capture time (the first launch, an explicit refresh or
+    a session-definition edit). It runs the same layer resolution as
+    :func:`child_env` and keeps only the keys :func:`env_axis` classifies as
+    settings; credential and runtime keys are left to the live auth/runtime
+    path.
+    """
+    _harness, borrow = _claude_gate(
+        profile, borrow=borrow, provider_override=provider_override
+    )
+    axes = _claude_env_axes(
+        profile,
+        harness=_harness,
+        with_token=True,
+        borrow=borrow,
+        provider_override=provider_override,
+    )
+    return dict(axes["settings"]), dict(axes["sources"])
+
+
+def claude_env_with_settings(
+    profile: Profile,
+    settings_env: Optional[Mapping[str, str]],
+    *,
+    with_token: bool,
+    borrow: Optional[Profile] = None,
+    base_env: Optional[dict] = None,
+    provider_override: Optional[str] = None,
+    null_token: bool = False,
+    doc: Optional[dict] = None,
+) -> dict:
+    """The Claude child env built from a fixed settings layer.
+
+    ``settings_env`` is the session's ``settings_snapshot.env`` on a resume or
+    restore; live template/profile settings are not read. Auth is always
+    resolved from the current provider, key pool, borrow and token store.
+    """
+    harness, borrow = _claude_gate(
+        profile, borrow=borrow, provider_override=provider_override
+    )
+    axes = _claude_env_axes(
+        profile,
+        harness=harness,
+        with_token=with_token,
+        borrow=borrow,
+        provider_override=provider_override,
+        null_token=null_token,
+        doc=doc,
+    )
+    return _claude_env_from_axes(
+        profile,
+        harness,
+        axes,
+        settings_env,
+        with_token=with_token,
+        borrow=borrow,
+        base_env=base_env,
+        null_token=null_token,
+    )
+
+
 def child_env(
     profile: Profile,
     *,
@@ -317,144 +774,27 @@ def child_env(
     is the exception — there the shim resolves models per request, so no
     launch-time id is written at all.
     """
-    harness = harnesses.get(harnesses.CLAUDE_HARNESS)
-    if harness is None:
-        raise RunnerError("the claude harness is not declared")
-    try:
-        if borrow is not None:
-            borrow, _report = borrowing.require_allowed(
-                profile,
-                borrow.selector,
-                entry=harness,
-                provider_override=provider_override,
-            )
-        else:
-            harness_policy.require(
-                profile,
-                harness.name,
-                provider_override=provider_override,
-            )
-    except (borrowing.BorrowError, harness_policy.HarnessPolicyError) as exc:
-        raise RunnerError(str(exc)) from exc
-    managed = _managed_env_keys()
-    env = {
-        k: v
-        for k, v in (os.environ if base_env is None else base_env).items()
-        if k not in managed
-    }
-    # The template's common env is the lowest layer the launcher adds: under
-    # the provider's translation (which already carries the template's spec
-    # fields beneath the provider's own) and under the profile chain.
-    layers = _claude_launcher_layers(
+    harness, borrow = _claude_gate(
+        profile, borrow=borrow, provider_override=provider_override
+    )
+    axes = _claude_env_axes(
         profile,
+        harness=harness,
         with_token=with_token,
         borrow=borrow,
         provider_override=provider_override,
+        null_token=null_token,
     )
-    template_env = layers["template"]
-    env.update(template_env)
-    provider_env: dict = layers["provider"]
-    lender_env: dict = layers["lender"]
-    borrowed_models: dict = layers["borrowed_models"]
-    if with_token:
-        env.update(provider_env)
-        if layers["dynamic_routing"]:
-            # A dynamic provider resolves models per request at the shim from
-            # the live route table; launch-time ids would only freeze the
-            # picture the table exists to move. Dropping the provider
-            # translation's model vars lets the wire carry Claude's own
-            # alias/ids, which the shim resolves through the table. Profile
-            # and user env applied below still win (explicit wins).
-            for key in provider_spec.CLAUDE_MODEL_KEYS:
-                env.pop(key, None)
-        if borrow is not None:
-            env.update(lender_env)
-    env.update(layers["profile"])
-    if layers["lender_models"]:
-        # Every model key still standing came from the running profile's own
-        # ``models:`` (through the provider translation) or from the lender's
-        # raw env, and the second source is already folded into
-        # ``borrowed_models``. Clearing them all before the lender's
-        # resolution goes on leaves no role to the running profile — the ones
-        # the lender leaves unset stay unset instead of falling back to the
-        # borrower's ids on the lender's endpoint.
-        for key in provider_spec.CLAUDE_MODEL_KEYS:
-            env.pop(key, None)
-        env.update(borrowed_models)
-    if with_token:
-        provider = layers["provider_name"]
-        auth_source = layers["auth_source"]
-        profile_env = layers["profile"]
-    else:
-        provider = None
-        auth_source = borrow if borrow is not None else profile
-        profile_env = layers["profile"]
-    if with_token:
-        if not providers.uses_anthropic_oauth(provider):
-            # A provider is overriding the backend: auth comes from the
-            # profile's single set-token value (own, inherited, or borrowed),
-            # which OVERRIDES any plaintext
-            # ANTHROPIC_AUTH_TOKEN in the config file — so backend keys can
-            # live in the per-machine 0600 token file instead of the yaml.
-            stored = lineage.stored_auth_token(auth_source)
-            if stored:
-                if not harness.token_env:
-                    raise RunnerError(
-                        "the claude harness has no declared token_env"
-                    )
-                env[harness.token_env] = stored
-            # A custom backend never uses the Anthropic OAuth var; drop any
-            # shell leftover unless the config file set it explicitly (the
-            # provider pattern pins it to "").
-            if OAUTH_TOKEN_ENV not in {
-                **template_env, **provider_env, **lender_env, **profile_env
-            }:
-                env.pop(OAUTH_TOKEN_ENV, None)
-        else:
-            # Plain Anthropic: inject the (own/inherited/borrowed) OAuth token.
-            # `--null` suppresses the lookup so the pop below clears the var.
-            token = (
-                None
-                if null_token
-                else lineage.lookup_token(borrow)
-                if borrow is not None
-                else lineage.injectable_token(profile)
-            )
-            if token:
-                env[OAUTH_TOKEN_ENV] = token
-            else:
-                # No token to inject — the profile (or borrowed profile) logs in
-                # interactively via /login. Don't set the var to None, and don't
-                # let a stale shell/profile token shadow the fresh login flow.
-                env.pop(OAUTH_TOKEN_ENV, None)
-    else:
-        # During login the profile may hold a stale token; don't let it shadow
-        # the fresh setup-token flow. Login always targets Anthropic, so no
-        # provider override is applied here.
-        env.pop(OAUTH_TOKEN_ENV, None)
-    if null_token:
-        # `--null` means *no* OAuth token, full stop — even one pinned by the
-        # profile's own env or a provider pattern loses to the explicit flag.
-        env.pop(OAUTH_TOKEN_ENV, None)
-    if with_token:
-        # A backend that takes its routing in the request body (OpenRouter's
-        # provider pinning) cannot be reached by environment alone. When the
-        # provider declares one, the base URL is swung to a local shim that
-        # merges the spec into every request — see :mod:`routing`.
-        routing.apply(env, provider, profile=profile.name, borrow=borrow)
-        # A run from inside a managed session meters (and keeps its affinity
-        # key) under that session; outside one the URL carries no name. The
-        # daemon sets its sessions' name itself, after this
-        # (``harness.build_command``), since their base env has none.
-        routing.apply_session(env, env.get("CLAUNCH_SESSION"))
-    # Claude gateways authenticate with the declared bearer-token route. When
-    # it is active the packaged rule forces ANTHROPIC_API_KEY="", preventing
-    # Claude Code from also emitting a competing X-Api-Key header.
-    _finalize_declared_auth(harness, env)
-    # Profile identity is not a user override. Set it last so neither a stale
-    # shell value nor a synced ``env`` entry can escape this profile.
-    env[config.CLAUDE_CONFIG_DIR_ENV] = str(profile.config_dir)
-    return env
+    return _claude_env_from_axes(
+        profile,
+        harness,
+        axes,
+        axes["settings"],
+        with_token=with_token,
+        borrow=borrow,
+        base_env=base_env,
+        null_token=null_token,
+    )
 
 
 def _borrowed_model_env(
@@ -659,6 +999,131 @@ def harness_child_env(
     return env
 
 
+def harness_settings_env(
+    profile: Profile,
+    harness,
+    *,
+    borrow: Optional[Profile] = None,
+    effort: Optional[str] = None,
+    tools: Optional[Sequence[str]] = None,
+    doc: Optional[dict] = None,
+) -> tuple:
+    """``(env, sources)`` of the settings layer for a non-Claude harness.
+
+    Mirrors the layer order of :func:`harness_child_env` and
+    :func:`finalize_harness_env` (declared harness env, template, profile
+    chain, provider translation env, Pi provider/tools projection), then
+    keeps the settings-classified keys. The token and harness home are
+    auth/runtime and are left to the live launch path; Pi's projected base
+    URL and stream-usage flag are runtime and stay live as well.
+    """
+    if harness.builtin:
+        return claude_settings_env(profile, borrow=borrow, doc=doc)
+    template, chain = lineage.env_layers(profile, doc)
+    extra_auth = harness_auth_keys(harness)
+    raw: dict = {}
+    raw_sources: dict = {}
+
+    def apply(layer, source: str) -> None:
+        for key, value in (layer or {}).items():
+            name = str(key)
+            if env_axis(name, extra_auth=extra_auth) != SETTINGS:
+                continue
+            raw[name] = str(value)
+            raw_sources[name] = "template" if source == "template" else "profile"
+
+    apply(harness.env, "profile")
+    apply(template, "template")
+    apply(chain, "profile")
+    auth_source = borrow if borrow is not None else profile
+    managed_token = (
+        _api_key_for(auth_source) if harness.auth == "api-key" else None
+    )
+    settings: dict = {}
+    sources: dict = {}
+    for name, value in raw.items():
+        if name.startswith(("CLAUDE_CODE_", "ANTHROPIC_")) and not (
+            harness.auth == "api-key"
+            and managed_token
+            and name == harness.token_env
+        ):
+            continue
+        if (
+            harness.auth == "api-key"
+            and name.upper().endswith("API_KEY")
+            and (not managed_token or name != harness.token_env)
+        ):
+            continue
+        settings[name] = value
+        sources[name] = raw_sources.get(name, "profile")
+    translation = harness_translation(
+        profile, harness, borrow=borrow, effort=effort
+    )
+    for key, value in (translation.env or {}).items():
+        name = str(key)
+        if env_axis(name, extra_auth=extra_auth) != SETTINGS:
+            continue
+        settings[name] = str(value)
+        sources[name] = "profile"
+    if harness.provider_adapter == pi_provider.ADAPTER:
+        try:
+            projected = pi_provider.settings_env(
+                profile, harness, borrow=borrow, effort=effort, tools=tools
+            )
+        except pi_provider.PiProviderError as exc:
+            raise RunnerError(str(exc)) from exc
+        # apply_env replaces the whole projection: a settings projection key
+        # from a lower raw layer does not survive unless the live projection
+        # sets it too.
+        for name in pi_provider.PROJECTION_ENV:
+            if env_axis(name, extra_auth=extra_auth) == SETTINGS:
+                settings.pop(name, None)
+                sources.pop(name, None)
+        for key, value in projected.items():
+            name = str(key)
+            if env_axis(name, extra_auth=extra_auth) != SETTINGS:
+                continue
+            settings[name] = str(value)
+            sources[name] = "profile"
+    return settings, sources
+
+
+def harness_env_with_snapshot(
+    profile: Optional[Profile],
+    harness,
+    env: dict,
+    snapshot_env: Optional[Mapping[str, str]],
+    *,
+    borrow: Optional[Profile] = None,
+    effort: Optional[str] = None,
+    tools: Optional[Sequence[str]] = None,
+) -> dict:
+    """Overlay a session's settings snapshot on a non-Claude live env.
+
+    The live resolution is still used for auth and runtime (fresh tokens,
+    harness homes, shim URLs). Every settings key the live layers would add
+    is removed first, so a key the snapshot omits is a default rather than a
+    live template value, and the snapshot's keys are then applied.
+    """
+    extra_auth = harness_auth_keys(harness)
+    if profile is None:
+        live_settings = settings_env_only(
+            harness.env, extra_auth=extra_auth
+        )
+    else:
+        live_settings, _sources = harness_settings_env(
+            profile, harness, borrow=borrow, effort=effort, tools=tools
+        )
+    for key in live_settings:
+        env.pop(key, None)
+    for key, value in (snapshot_env or {}).items():
+        name = str(key)
+        if env_axis(name, extra_auth=extra_auth) != SETTINGS:
+            continue
+        env[name] = str(value)
+    return env
+
+
 def harness_translation(
     profile: Profile,
     harness: harnesses.Harness,
@@ -747,6 +1212,7 @@ def finalize_harness_env(
     borrow: Optional[Profile] = None,
     tools: Optional[Sequence[str]] = None,
     effort: Optional[str] = None,
+    frozen_settings: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Enforce profile auth/storage boundaries after all environment layers.
 
@@ -758,6 +1224,10 @@ def finalize_harness_env(
 
     The daemon calls this a second time after applying per-session ``--env``;
     otherwise that dead customization path could escape the same boundary.
+    When the session has a settings snapshot, ``frozen_settings`` carries the
+    snapshot settings plus any explicit session settings overrides: live
+    settings from the provider translation are not reapplied over them, while
+    auth, runtime and storage boundaries still come from this finalize pass.
     """
     if harness.builtin:
         _finalize_declared_auth(harness, env)
@@ -786,8 +1256,16 @@ def finalize_harness_env(
     # harness_options.<harness>.env is the declared raw channel for this
     # harness: applied after the Claude-namespace filter above (so it is the
     # one way to hand such a key to another harness on purpose) and before
-    # the token route, which stays authoritative.
-    env.update(translation.env)
+    # the token route, which stays authoritative. With a frozen settings
+    # snapshot only its non-settings keys may land; settings are restored from
+    # the snapshot after the harness projection below.
+    if frozen_settings is None:
+        env.update(translation.env)
+    else:
+        extra_auth = harness_auth_keys(harness)
+        for key, value in translation.env.items():
+            if env_axis(str(key), extra_auth=extra_auth) != SETTINGS:
+                env[key] = value
     if managed_token:
         if not token_env:
             raise RunnerError(
@@ -797,11 +1275,43 @@ def finalize_harness_env(
         env[token_env] = managed_token
     _finalize_declared_auth(harness, env)
     try:
-        pi_provider.apply_env(profile, harness, env, borrow=borrow, effort=effort)
-        routing.apply_session(env, env.get("CLAUNCH_SESSION"))
-        pi_provider.apply_tools_env(profile, harness, env, tools=tools)
+        if (
+            frozen_settings is not None
+            and harness.provider_adapter == pi_provider.ADAPTER
+        ):
+            # Freeze the snapshot's projection settings while still resolving
+            # Pi's live runtime keys (base URL, shim/stream usage). Applying
+            # the projection on a copy keeps live settings out of ``env``,
+            # including keys the snapshot omits because it predates them.
+            projected = dict(env)
+            pi_provider.apply_env(
+                profile, harness, projected, borrow=borrow, effort=effort
+            )
+            routing.apply_session(projected, projected.get("CLAUNCH_SESSION"))
+            pi_provider.apply_tools_env(
+                profile, harness, projected, tools=tools
+            )
+            extra_auth = harness_auth_keys(harness)
+            for key in pi_provider.PROJECTION_ENV:
+                env.pop(key, None)
+            for key, value in projected.items():
+                if key in pi_provider.PROJECTION_ENV and (
+                    env_axis(str(key), extra_auth=extra_auth) != SETTINGS
+                ):
+                    env[str(key)] = str(value)
+        else:
+            pi_provider.apply_env(
+                profile, harness, env, borrow=borrow, effort=effort
+            )
+            routing.apply_session(env, env.get("CLAUNCH_SESSION"))
+            pi_provider.apply_tools_env(profile, harness, env, tools=tools)
     except pi_provider.PiProviderError as exc:
         raise RunnerError(str(exc)) from exc
+    if frozen_settings is not None:
+        extra_auth = harness_auth_keys(harness)
+        for key, value in frozen_settings.items():
+            if env_axis(str(key), extra_auth=extra_auth) == SETTINGS:
+                env[str(key)] = str(value)
     if harness.home_env:
         home = harness.profile_home(profile.config_dir)
         home.mkdir(parents=True, exist_ok=True)
