@@ -658,6 +658,13 @@ def _finish(spec: dict, code: int) -> int:
         print(f"cannot run: {exc}", file=sys.stderr)
         final = CANNOT_RUN
     finally:
+        # The gate runs this step with its working directory in ``wt``; the
+        # removal keeps a checkout its own process stands in (worktree_remove
+        # GUARDED), so step out first -- this process ends right after.
+        try:
+            os.chdir(spec["repo"])
+        except OSError:
+            pass
         _remove_worktree(spec["repo"], wt)
     try:
         _marker(wt).write_text(f"{final}\n", encoding="ascii")

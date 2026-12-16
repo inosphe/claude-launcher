@@ -163,6 +163,22 @@ def test_the_stale_sweep_removes_a_dead_preview_through_the_one_removal(repo, tm
     _survived(source)
 
 
+def test_the_runners_finish_step_removes_the_tree_it_stands_in(repo, tmp_path, monkeypatch):
+    """``--finish-preview`` runs with its working directory in the tree (the
+    gate's ``uv run --directory``); worktree_remove keeps a checkout its own
+    process stands in, so the step leaves the tree before removing it."""
+    wt = tmp_path / "scratch" / "preview-run"
+    wt.mkdir(parents=True)
+    assert preview_land._add_worktree(str(repo), str(wt), git(repo, "rev-parse", "HEAD")) == ""
+    monkeypatch.setattr(preview_land, "_conclude", lambda *a, **k: 1)
+    monkeypatch.chdir(wt)
+    spec = {"wt": str(wt), "repo": str(repo), "name": "cand", "tip": "t", "base_tip": "b",
+            "base_name": "master", "head": "h"}
+    assert preview_land._finish(spec, 1) == 1
+    assert not os.path.lexists(wt)
+    assert _listed(repo) == 1
+
+
 @pytest.fixture
 def diverged(tmp_path):
     origin = tmp_path / "origin.git"
