@@ -1736,6 +1736,13 @@ def build_command(
     # session's own env, so a NODE_OPTIONS or PYTHONPATH it sets is kept.
     window_enforce.apply(env)
     if prof is not None and entry is not None:
+        frozen_settings = None
+        if sdef.settings_snapshot:
+            frozen_settings = dict(sdef.settings_snapshot.get("env") or {})
+            extra_auth = runner.harness_auth_keys(entry)
+            for key, value in (sdef.env or {}).items():
+                if runner.env_axis(str(key), extra_auth=extra_auth) == runner.SETTINGS:
+                    frozen_settings[str(key)] = str(value)
         try:
             runner.finalize_harness_env(
                 prof,
@@ -1744,6 +1751,7 @@ def build_command(
                 borrow=borrow_prof,
                 tools=sdef.tools,
                 effort=sdef.effort,
+                frozen_settings=frozen_settings,
             )
         except runner.RunnerError as exc:
             raise HarnessError(str(exc)) from exc

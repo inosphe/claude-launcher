@@ -128,9 +128,17 @@ AUTH_ENV_SUFFIXES = (
     "_AUTH_TOKEN",
     "_OAUTH_TOKEN",
     "_ACCESS_TOKEN",
+    "_TOKEN",
+    "_ACCESS_KEY",
+    "_SECRET_KEY",
+    "_PRIVATE_KEY",
     "_SECRET",
     "_PASSWORD",
 )
+
+#: Vendor credential namespaces that are auth even when the suffix is generic
+#: (AWS_ACCESS_KEY_ID, AWS_SESSION_TOKEN, AWS_SECRET_ACCESS_KEY).
+AUTH_ENV_PREFIXES = ("AWS_",)
 
 
 def env_axis(
@@ -151,6 +159,8 @@ def env_axis(
     if name in AUTH_ENV_KEYS or name in extra_auth:
         return AUTH
     upper = name.upper()
+    if upper.startswith(AUTH_ENV_PREFIXES):
+        return AUTH
     for suffix in AUTH_ENV_SUFFIXES:
         if upper.endswith(suffix):
             return AUTH
@@ -1178,6 +1188,7 @@ def finalize_harness_env(
     borrow: Optional[Profile] = None,
     tools: Optional[Sequence[str]] = None,
     effort: Optional[str] = None,
+    frozen_settings: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Enforce profile auth/storage boundaries after all environment layers.
 
@@ -1189,6 +1200,10 @@ def finalize_harness_env(
 
     The daemon calls this a second time after applying per-session ``--env``;
     otherwise that dead customization path could escape the same boundary.
+    When the session has a settings snapshot, ``frozen_settings`` carries the
+    snapshot settings plus any explicit session settings overrides: live
+    settings from the provider translation are not reapplied over them, while
+    auth, runtime and storage boundaries still come from this finalize pass.
     """
     if harness.builtin:
         _finalize_declared_auth(harness, env)
@@ -1217,8 +1232,16 @@ def finalize_harness_env(
     # harness_options.<harness>.env is the declared raw channel for this
     # harness: applied after the Claude-namespace filter above (so it is the
     # one way to hand such a key to another harness on purpose) and before
-    # the token route, which stays authoritative.
-    env.update(translation.env)
+    # the token route, which stays authoritative. With a frozen settings
+    # snapshot only its non-settings keys may land; settings are restored from
+    # the snapshot after the harness projection below.
+    if frozen_settings is None:
+        env.update(translation.env)
+    else:
+        extra_auth = harness_auth_keys(harness)
+        for key, value in translation.env.items():
+            if env_axis(str(key), extra_auth=extra_auth) != SETTINGS:
+                env[key] = value
     if managed_token:
         if not token_env:
             raise RunnerError(
@@ -1233,6 +1256,11 @@ def finalize_harness_env(
         pi_provider.apply_tools_env(profile, harness, env, tools=tools)
     except pi_provider.PiProviderError as exc:
         raise RunnerError(str(exc)) from exc
+    if frozen_settings is not None:
+        extra_auth = harness_auth_keys(harness)
+        for key, value in frozen_settings.items():
+            if env_axis(str(key), extra_auth=extra_auth) == SETTINGS:
+                env[str(key)] = str(value)
     if harness.home_env:
         home = harness.profile_home(profile.config_dir)
         home.mkdir(parents=True, exist_ok=True)

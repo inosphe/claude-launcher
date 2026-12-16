@@ -1547,12 +1547,17 @@ class SessionManager:
         clock = self._restore_clock if restoring and self._loading else None
         t0 = _perf_counter()
         prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
-        if restoring:
-            # Before the spawn: the first bytes of the new program land on
-            # a blank grid with the old lines behind it.
-            session.seed_screen_from_log()
-        t1 = _perf_counter()
-        session.start(*prepared[:3])
+        try:
+            if restoring:
+                # Before the spawn: the first bytes of the new program land on
+                # a blank grid with the old lines behind it.
+                session.seed_screen_from_log()
+            t1 = _perf_counter()
+            session.start(*prepared[:3])
+        except BaseException:
+            self._rollback_settings_snapshot(session)
+            raise
+        session._settings_snapshot_rollback = None
         if clock is not None:
             clock["prepare"] += t1 - t0
             clock["spawn"] += _perf_counter() - t1
@@ -1572,10 +1577,15 @@ class SessionManager:
         # (claunch-lrt95.6). Still before the spawn, as on the loop.
         prepared = await asyncio.to_thread(
             self._prepare_launch, session, restoring=restoring, opening=opening)
-        if restoring:
-            # The replay off the loop (claunch-7l7b7), still before the spawn.
-            await session.seed_screen_from_log_async()
-        await session.start_async(*prepared[:3])
+        try:
+            if restoring:
+                # The replay off the loop (claunch-7l7b7), still before the spawn.
+                await session.seed_screen_from_log_async()
+            await session.start_async(*prepared[:3])
+        except BaseException:
+            self._rollback_settings_snapshot(session)
+            raise
+        session._settings_snapshot_rollback = None
         launched = self._launched(session, restoring, *prepared[2:],
                                   durable_done=not restoring)
         if not restoring:
@@ -1734,10 +1744,19 @@ class SessionManager:
             except Exception:  # noqa: BLE001 -- a session must not fail to start over it
                 log.warning("could not inject workspace trust for %r",
                             session.sdef.name, exc_info=True)
-        self._capture_settings_snapshot(session)
-        argv, env, cwd = harness_mod.build_command(
-            session.sdef, restoring=restoring, opening=opening
-        )
+        previous_sdef = self._capture_settings_snapshot(session)
+        try:
+            argv, env, cwd = harness_mod.build_command(
+                session.sdef, restoring=restoring, opening=opening
+            )
+        except BaseException:
+            if previous_sdef is not None:
+                session.sdef = previous_sdef
+            raise
+        if previous_sdef is not None:
+            self._persist_settings_snapshot(
+                session, previous_sdef, restoring=restoring
+            )
         # The env and cwd the HTTP MCP transport runs this session's tool
         # calls with (daemon/mcp_endpoint.py, claunch-2tt2r.2): with no
         # ``claunch mcp`` process in between, the spawn's own values are the
@@ -1766,29 +1785,65 @@ class SessionManager:
         # wheel.
         return argv, env, cwd, codex_home, known_codex_sessions
 
-    def _capture_settings_snapshot(self, session: Session) -> None:
-        """Capture and persist the settings snapshot before the first spawn.
+    def _capture_settings_snapshot(self, session: Session) -> Optional[SessionDef]:
+        """Resolve the settings snapshot and attach it before the first spawn.
 
         A session with no snapshot (new, or a pre-upgrade record) resolves the
-        current template/profile/provider settings now. The record is written
-        to the session store before the process starts; a resolution or save
-        failure fails the launch and leaves no partial snapshot behind.
+        current template/profile/provider settings now. Returns the previous
+        definition when a snapshot was captured so a failed build can restore
+        it, or None when the session already has one. Nothing is persisted
+        here: the record is written after ``build_command`` succeeds and before
+        the process starts.
         """
         if session.sdef.settings_snapshot is not None:
-            return
+            return None
         snapshot = harness_mod.settings_snapshot_for(session.sdef)
         old = session.sdef
         session.sdef = replace(old, settings_snapshot=snapshot)
+        return old
+
+    def _persist_settings_snapshot(
+        self, session: Session, previous: SessionDef, *, restoring: bool
+    ) -> None:
+        """Write the newly captured snapshot before the process starts.
+
+        A save failure restores the definition and fails the launch before a
+        process exists. A successful write leaves a rollback token so
+        ``launch()``/``launch_async()`` can undo the row if the spawn itself
+        then fails.
+        """
         try:
             _stamp, record = self._registry_record(session)
             with self._persist_lock:
                 self._store.save([record], prune=False)
         except Exception as exc:  # noqa: BLE001 -- launch must fail, not half-write
-            session.sdef = old
+            session.sdef = previous
             raise harness_mod.HarnessError(
                 f"could not save the settings snapshot of session "
                 f"{session.sdef.name!r}: {exc}"
             ) from exc
+        session._settings_snapshot_rollback = (previous, restoring)
+
+    def _rollback_settings_snapshot(self, session: Session) -> None:
+        """Undo the snapshot row when the process never started."""
+        pending = getattr(session, "_settings_snapshot_rollback", None)
+        if pending is None:
+            return
+        session._settings_snapshot_rollback = None
+        previous, restoring = pending
+        name = session.sdef.name
+        session.sdef = previous
+        try:
+            with self._persist_lock:
+                if restoring:
+                    _stamp, record = self._registry_record(session)
+                    self._store.save([record], prune=False)
+                else:
+                    self._store.delete([name])
+        except Exception:  # noqa: BLE001 -- best effort after a failed launch
+            log.exception(
+                "could not roll back the settings snapshot row of %r", name
+            )
 
     def _launched(
         self, session: Session, restoring: bool, cwd: str, codex_home, known_codex_sessions,

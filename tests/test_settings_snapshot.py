@@ -73,7 +73,13 @@ def test_env_axis_is_one_disjoint_classification():
         "CLAUNCH_MCP_TOKEN",
         "CLAUNCH_SYNC_TOKEN",
         "GEMINI_API_KEY",
+        "GITHUB_TOKEN",
+        "NPM_TOKEN",
+        "HF_TOKEN",
         "MY_SECRET",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_ACCESS_KEY_ID",
     ):
         assert runner.env_axis(key) == runner.AUTH, key
     for key in (
@@ -101,6 +107,11 @@ def test_snapshot_keeps_only_settings_and_never_credentials():
             "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-secret",
             "ANTHROPIC_AUTH_TOKEN": "backend-secret",
             "ANTHROPIC_API_KEY": "api-key-secret",
+            "GITHUB_TOKEN": "gh-secret",
+            "NPM_TOKEN": "npm-secret",
+            "HF_TOKEN": "hf-secret",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            "AWS_SESSION_TOKEN": "aws-session-token",
             "CLAUNCH_MCP_TOKEN": "mcp-token",
             "CLAUDE_CONFIG_DIR": "/profiles/work",
             "CLAUNCH_SESSION": "s1",
@@ -115,7 +126,12 @@ def test_snapshot_keeps_only_settings_and_never_credentials():
         "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     }
     assert snapshot["sources"] == {TS: "template", SE: "profile"}
-    assert "sk-ant-secret" not in json.dumps(snapshot)
+    blob = json.dumps(snapshot)
+    for secret in (
+        "sk-ant-secret", "backend-secret", "api-key-secret", "gh-secret",
+        "npm-secret", "hf-secret", "aws-secret", "aws-session-token", "mcp-token",
+    ):
+        assert secret not in blob
 
 
 def test_stored_snapshot_with_tampered_auth_or_runtime_keys_is_cleaned():
@@ -581,3 +597,109 @@ def test_quick_fork_inherits_parent_snapshot_and_keeps_tool_surface(
     unsnapped = {k: v for k, v in parent_dict.items() if k != "settings_snapshot"}
     legacy_fork = spawn.check(policy, {"fork": True}, parent=unsnapped, depth=0)
     assert "settings_snapshot" not in legacy_fork
+    # A fork onto another profile takes its new profile's settings, never a
+    # parent snapshot carrying the old profile's endpoint/model pins.
+    profile_mod.create("other")
+    moved = spawn.check(
+        replace(policy, allow_profile=True),
+        {"fork": True, "profile": "other"},
+        parent=parent_dict,
+        depth=0,
+    )
+    assert moved["profile"] == "other"
+    assert "settings_snapshot" not in moved
+
+
+def test_non_claude_snapshot_keeps_settings_after_template_and_profile_edits(
+    home, tmp_path
+):
+    """Codex/Pi translation env is not re-applied over a frozen snapshot."""
+    from claude_launcher import lineage, store
+
+    work = profile_mod.create("work")
+    lineage.set_harness(work, "codex")
+    store.set_profile_field(
+        "work", "harness_options", {"codex": {"env": {"FOO": "one", "BAR": "one"}}}
+    )
+    template.set_env({TS: "false", SE: "eco"})
+    sdef = SessionDef(name="cx", harness="codex", profile="work", cwd=str(tmp_path))
+    snapshot = harness_mod.settings_snapshot_for(sdef)
+    assert snapshot["env"]["FOO"] == "one"
+    assert snapshot["env"]["BAR"] == "one"
+    sdef = replace(sdef, settings_snapshot=snapshot)
+    _argv, env_first, _cwd = harness_mod.build_command(sdef, restoring=True)
+    assert env_first["FOO"] == "one" and env_first["BAR"] == "one"
+
+    # The profile and template change after the first launch.
+    store.set_profile_field(
+        "work", "harness_options", {"codex": {"env": {"FOO": "two", "BAR": "two", "NEW": "live"}}}
+    )
+    template.set_env({TS: "true", SE: "legacy", "TPL_NEW": "live"})
+    _argv, env_resumed, _cwd = harness_mod.build_command(sdef, restoring=True)
+    assert env_resumed["FOO"] == "one" and env_resumed["BAR"] == "one"
+    assert env_resumed[TS] == "false" and env_resumed[SE] == "eco"
+    assert "NEW" not in env_resumed and "TPL_NEW" not in env_resumed
+
+    # An explicit session env still overrides the snapshot on a non-Claude
+    # harness.
+    overridden = replace(sdef, env={"FOO": "override", TS: "true"})
+    _argv, env_override, _cwd = harness_mod.build_command(overridden, restoring=True)
+    assert env_override["FOO"] == "override"
+    assert env_override[TS] == "true"
+
+
+def test_build_command_failure_after_capture_leaves_no_store_row(
+    home, tmp_path, monkeypatch
+):
+    profile_mod.create("work")
+    template.set_env({TS: "false"})
+
+    def boom(*_args, **_kwargs):
+        raise harness_mod.HarnessError("build failed")
+
+    monkeypatch.setattr(harness_mod, "build_command", boom)
+
+    async def run():
+        mgr = _manager()
+        try:
+            with pytest.raises(Exception, match="build failed"):
+                mgr.create(_sdef(tmp_path))
+            rows = [
+                row for row in mgr._store.load_all()
+                if row.get("def", {}).get("name") == "s1"
+            ]
+            assert rows == []
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_spawn_failure_rolls_back_the_captured_snapshot_row(
+    home, tmp_path, monkeypatch
+):
+    from claude_launcher.daemon.session import Session as DaemonSession
+
+    profile_mod.create("work")
+    template.set_env({TS: "false"})
+    monkeypatch.setattr(harness_mod, "build_command", _fake_claude_build_command)
+
+    def no_start(*_args, **_kwargs):
+        raise RuntimeError("spawn failed")
+
+    monkeypatch.setattr(DaemonSession, "start", no_start)
+
+    async def run():
+        mgr = _manager()
+        try:
+            with pytest.raises(Exception, match="spawn failed"):
+                mgr.create(_sdef(tmp_path))
+            rows = [
+                row for row in mgr._store.load_all()
+                if row.get("def", {}).get("name") == "s1"
+            ]
+            assert rows == []
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
