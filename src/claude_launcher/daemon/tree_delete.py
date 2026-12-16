@@ -245,8 +245,8 @@ def back_reference(directory: str) -> str:
 def _git(cwd: str, *args: str):
     import subprocess
 
-    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=60)
+    return subprocess.run(["git", "--no-optional-locks", "-C", cwd, *args], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=60)
 
 
 def _repo_root(path: str) -> str:

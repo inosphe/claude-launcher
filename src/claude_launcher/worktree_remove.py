@@ -589,8 +589,11 @@ def owner_of(path: Path) -> str:
 
 def _status(path: Path) -> Tuple[Optional[List[str]], List[str], str]:
     """``(tracked changes, ?? paths, error)`` of the checkout at ``path``."""
-    done = worktree_mod._git(["-c", "core.longpaths=true", "status", "--porcelain=v1", "-z",
-                              "--untracked-files=all"], cwd=str(path))
+    # --no-optional-locks: a read of the changes must not rewrite the index
+    # (s1433 msg-10920cd821ca); the deletion judge asks this before deleting.
+    done = worktree_mod._git(["--no-optional-locks", "-c", "core.longpaths=true", "status",
+                              "--porcelain=v1", "-z", "--untracked-files=all"],
+                             cwd=str(path))
     if done.returncode != 0:
         return None, [], (done.stderr or done.stdout or "git status failed").strip()
     tracked: List[str] = []
