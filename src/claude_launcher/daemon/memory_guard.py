@@ -268,25 +268,33 @@ def _win_children_map() -> Dict[int, List[int]]:
     return _tree_children(_win_process_snapshot())
 
 
-def _children_map() -> Dict[int, List[int]]:
-    """``{ppid: [pid, ...]}`` of every process this platform lists."""
+def _table() -> Tuple[Dict[int, List[int]], Dict[int, Optional[int]]]:
+    """``(children map, birth time by pid)`` for every process this platform
+    lists. A birth time is whatever the platform counts in (psutil's
+    ``create_time`` seconds, the Toolhelp32 FILETIME ticks, the ``/proc``
+    starttime ticks): equal values mean the same process; None is unreadable."""
     from . import sysperf
 
-    kids: Dict[int, List[int]] = {}
     psutil = sysperf._psutil()
     if psutil is not None:
+        entries: list = []
         for proc in psutil.process_iter(["pid", "ppid"]):
             with contextlib.suppress(Exception):
-                kids.setdefault(int(proc.info["ppid"] or 0), []).append(int(proc.info["pid"]))
-        return kids
+                born = None
+                with contextlib.suppress(Exception):
+                    born = proc.create_time()
+                entries.append((int(proc.info["pid"]), int(proc.info["ppid"] or 0), born))
+        return _tree_children(entries), {pid: b for pid, _, b in entries}
     if sys.platform == "win32":
         # No psutil and no /proc: Toolhelp32 (claunch-iw67w). Without it the
         # map was empty and every "tree" was its root alone.
-        return _win_children_map()
+        entries = _win_process_snapshot()
+        return _tree_children(entries), {pid: b for pid, _, b in entries}
     try:
         names = os.listdir("/proc")
     except OSError:
-        return kids
+        return {}, {}
+    entries = []
     for name in names:
         if not name.isdigit():
             continue
@@ -295,19 +303,31 @@ def _children_map() -> Dict[int, List[int]]:
                 stat = fh.read()
         except OSError:
             continue
-        # The command name may hold spaces and parentheses; the ppid is the
-        # second field after the last ')'.
+        # The command name may hold spaces and parentheses; after the last
+        # ')' come state, ppid, ... and starttime (field 22, rest[19]).
         rest = stat[stat.rfind(")") + 2:].split()
         if len(rest) > 1 and rest[1].isdigit():
-            kids.setdefault(int(rest[1]), []).append(int(name))
-    return kids
+            born = int(rest[19]) if len(rest) > 19 and rest[19].isdigit() else None
+            entries.append((int(name), int(rest[1]), born))
+    return _tree_children(entries), {pid: b for pid, _, b in entries}
+
+
+def _children_map() -> Dict[int, List[int]]:
+    """``{ppid: [pid, ...]}`` of every process this platform lists."""
+    return _table()[0]
+
+
+def _same(born: Dict[int, Optional[int]], first: Dict[int, Optional[int]], p: int) -> bool:
+    """Is pid ``p`` in ``born`` still the process ``first`` recorded for it?
+    A pid missing from the snapshot, or with another birth time, is not."""
+    return p in born and p in first and born[p] == first[p]
 
 
 def process_tree(pid: int) -> List[int]:
     """``pid`` and every descendant, parents first."""
     if pid <= 0:
         return []
-    kids = _children_map()
+    kids = _table()[0]
     out: List[int] = []
     todo = [pid]
     seen = set()
@@ -343,38 +363,82 @@ def end_tree_report(pid: int, *, grace: float = KILL_GRACE) -> Tuple[int, List[i
     ``grace`` seconds. Reads the tree once more after the kill: a descendant
     spawned meanwhile is killed too, and what is still alive is answered as
     ``left`` -- ``(signalled, left)``. Only ``pid`` and its descendants are
-    ever included; this process is never one of them. Blocking: run it off
-    the event loop."""
+    ever included; this process is never one of them.
+
+    Each pid is remembered with its birth time from the first snapshot, and
+    the SIGKILL and the re-read act on a pid only while it is still that
+    process: Windows reuses pids quickly, and a reused root pid's new
+    children are no descendants of this tree (claunch-iw67w review). A root
+    that is gone or now another process ends the re-read: nothing new is
+    added, and only the first tree's survivors are reported. Blocking: run
+    it off the event loop."""
     if pid <= 0 or pid == os.getpid():
         return 0, []
     me = os.getpid()
-    tree = [p for p in process_tree(pid) if p != me]
+    kids, born = _table()
+    tree: List[int] = []
+    todo = [pid]
+    seen: set = set()
+    while todo:
+        cur = todo.pop(0)
+        if cur in seen or cur == me:
+            continue
+        seen.add(cur)
+        tree.append(cur)
+        todo.extend(kids.get(cur, []))
+    if not tree:
+        return 0, []
+    first: Dict[int, Optional[int]] = {p: born.get(p) for p in tree}
     sent = 0
     for p in tree:
         with contextlib.suppress(OSError):
             os.kill(p, signal.SIGTERM)
             sent += 1
     deadline = time.monotonic() + grace
-    while time.monotonic() < deadline and any(_alive(p) for p in tree):
+    while time.monotonic() < deadline:
+        _k, now = _table()
+        if not any(_same(now, first, p) and _alive(p) for p in tree):
+            break
         time.sleep(0.2)
     kill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    _k, now = _table()
     for p in tree:
-        if _alive(p):
+        if _same(now, first, p) and _alive(p):
             with contextlib.suppress(OSError):
                 os.kill(p, kill)
     # Read the tree again: descendants whose parent went down mid-kill (or
-    # that were started after the snapshot) are in this one.
-    seen = list(tree)
-    for p in process_tree(pid):
-        if p != me and p not in seen:
-            seen.append(p)
-            with contextlib.suppress(OSError):
-                os.kill(p, kill)
+    # that were started after the snapshot) are in this one -- only under a
+    # parent that is still the process first seen, and only while the root is.
+    kids2, now = _table()
+    extra: List[int] = []
+    if _same(now, first, pid):
+        root_born = first[pid]
+        todo = [pid]
+        walked: set = set()
+        while todo:
+            cur = todo.pop(0)
+            if cur in walked or not _same(now, first, cur):
+                continue
+            walked.add(cur)
+            for c in kids2.get(cur, []):
+                if c == me or c in seen:
+                    continue
+                cb = now.get(c)
+                if root_born is not None and cb is not None and cb < root_born:
+                    continue
+                seen.add(c)
+                first[c] = cb
+                extra.append(c)
+                with contextlib.suppress(OSError):
+                    os.kill(c, kill)
+                todo.append(c)
     deadline = time.monotonic() + 1.0
-    left = [p for p in seen if _alive(p)]
-    while left and time.monotonic() < deadline:
+    while True:
+        _k, now = _table()
+        left = [p for p in seen if _same(now, first, p) and _alive(p)]
+        if not left or time.monotonic() >= deadline:
+            break
         time.sleep(0.1)
-        left = [p for p in seen if _alive(p)]
     return sent, left
 
 

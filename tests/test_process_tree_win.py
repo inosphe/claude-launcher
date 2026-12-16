@@ -71,7 +71,7 @@ def test_only_descendants_of_the_root_are_ended():
         killed.append((pid, sig))
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(memory_guard, "_children_map", lambda: map_)
+        mp.setattr(memory_guard, "_table", lambda: (map_, {}))
         mp.setattr(memory_guard, "_alive", lambda pid: False)
         mp.setattr(memory_guard.os, "kill", fake_kill)
         sent, left = memory_guard.end_tree_report(10)
@@ -103,13 +103,84 @@ def test_the_parent_and_sibling_stay_alive_on_a_real_windows_tree():
 
 
 def test_left_lists_the_descendants_that_stayed_alive():
+    # 12 is still the same process when the tree is read again (same birth).
     map_ = {10: [11], 11: [12]}
+    born = {10: 100, 11: 110, 12: 120}
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(memory_guard, "_children_map", lambda: map_)
+        mp.setattr(memory_guard, "_table", lambda: (map_, born))
         mp.setattr(memory_guard, "_alive", lambda pid: pid == 12)
         mp.setattr(memory_guard.os, "kill", lambda pid, sig: None)
         sent, left = memory_guard.end_tree_report(10, grace=0)
     assert sent == 3 and left == [12]
+
+
+def _snapshots(monkeypatch, snaps):
+    """_table answers each snapshot in turn; the last one repeats."""
+    rest = list(snaps)
+    calls = []
+
+    def table():
+        calls.append(1)
+        snap = rest.pop(0) if len(rest) > 1 else rest[0]
+        return snap
+
+    monkeypatch.setattr(memory_guard, "_table", table)
+    return calls
+
+
+def test_a_reused_root_pid_is_neither_killed_nor_walked_again(monkeypatch):
+    # s1433-bl review: first snapshot R(born 100) -> C(born 110); after the
+    # SIGTERM R's pid is reused by another process (born 500) with a child
+    # U(born 510). U is no descendant of this tree, and the new R is not
+    # ended either; the re-read adds nothing.
+    r, c, u = 4000, 4001, 4002
+    first = ({4: [r], r: [c]}, {4: 90, r: 100, c: 110})
+    later = ({777: [r], r: [u]}, {777: 480, r: 500, u: 510})
+    _snapshots(monkeypatch, [first, later])
+    killed = []
+    monkeypatch.setattr(memory_guard.os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(memory_guard, "_alive", lambda pid: True)
+    sent, left = memory_guard.end_tree_report(r, grace=0)
+    assert killed == [r, c]                  # once each: no second R, never U
+    assert sent == 2 and u not in left and r not in left and c not in left
+    assert left == []
+
+
+def test_a_new_descendant_under_the_same_root_is_read_again_and_killed(monkeypatch):
+    r, c, u = 4100, 4101, 4102
+    first = ({r: [c]}, {r: 100, c: 110})
+    later = ({r: [u]}, {r: 100, u: 510})
+    _snapshots(monkeypatch, [first, later])
+    alive = {r: True, c: True, u: True}
+    killed = []
+
+    def kill(pid, sig):
+        killed.append(pid)
+        alive[pid] = False
+
+    monkeypatch.setattr(memory_guard.os, "kill", kill)
+    monkeypatch.setattr(memory_guard, "_alive", lambda pid: alive.get(pid, False))
+    _sent, left = memory_guard.end_tree_report(r, grace=0)
+    assert killed == [r, c, u] and left == []
+
+
+def test_a_reused_descendant_pid_is_not_killed_again(monkeypatch):
+    r, c = 4200, 4201
+    first = ({r: [c]}, {r: 100, c: 110})
+    later = ({r: [c]}, {r: 100, c: 900})     # c's pid now another process
+    _snapshots(monkeypatch, [first, later])
+    alive = {r: True, c: True}               # c never dies: it is someone else now
+    killed = []
+
+    def kill(pid, sig):
+        killed.append(pid)
+        if pid == r:
+            alive[r] = False                 # the root ended on SIGTERM
+
+    monkeypatch.setattr(memory_guard.os, "kill", kill)
+    monkeypatch.setattr(memory_guard, "_alive", lambda pid: alive.get(pid, False))
+    _sent, left = memory_guard.end_tree_report(r, grace=0)
+    assert killed == [r, c] and c not in left and r not in left
 
 
 # ---- the reclaim notice ---------------------------------------------------- #
