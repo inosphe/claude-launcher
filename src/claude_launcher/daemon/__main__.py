@@ -1183,7 +1183,8 @@ async def _serve(
     # A session's open windows (claunch-yoqw5) ride its restart notice: the
     # restart is when a `window run` client dies and its place waits.
     restart_notice_task = restart_notice.RestartNotice(
-        manager, extra_lines=app["window"].open_window_lines_for)
+        manager, extra_lines=app["window"].open_window_lines_for,
+        extra_told=app["window"].open_windows_told)
     restart_notice_task.start()
     # The listening socket can die under the daemon while everything else
     # lives on (see _listener_watchdog); this is what brings it back.

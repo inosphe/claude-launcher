@@ -628,6 +628,16 @@ class SessionReminderService:
             log.exception("session reminder: open windows of %r unreadable", name)
             return []
 
+    async def _open_windows_told(self, name: str, lines: List[str]) -> None:
+        """Tell the window manager which open window lines a landed reminder
+        carried: an ended record is dropped only then (claunch-yoqw5)."""
+        if self.window is None or not lines:
+            return
+        try:
+            await asyncio.to_thread(self.window.open_windows_told, name, list(lines))
+        except Exception:  # noqa: BLE001 - decoration never sinks a delivery
+            log.exception("session reminder: marking open windows of %r told failed", name)
+
     def start(self) -> None:
         if self._task is None:
             self._task = asyncio.get_running_loop().create_task(self._run())
@@ -1569,8 +1579,9 @@ class SessionReminderService:
             open_asks = len(await asyncio.to_thread(cflow_engine.open_asks, name))
         except Exception:  # noqa: BLE001 - decoration never sinks a delivery
             open_asks = 0
+        window_lines = await self._open_window_lines(name)
         situation = situation_lines(name, self.manager, self.mesh, open_asks,
-                                    await self._open_window_lines(name))
+                                    window_lines)
         context = (
             context_id_lines(name, self.manager, self.mesh)
             if (cflow_full or role_due)
@@ -1637,6 +1648,9 @@ class SessionReminderService:
             self._mark_role(name, now=at)
         if packs_due:
             self._mark_packs(name, now=at)
+        shown = set(body["situation"])
+        await self._open_windows_told(
+            name, [line for line in window_lines if line in shown])
         self._record_body(name, body)
         log.info(
             "session reminder delivered to %r (role=%s, cflow=%s, packs=%s, body=%s)",

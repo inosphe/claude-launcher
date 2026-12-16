@@ -1507,6 +1507,59 @@ def test_cflow_progress_does_not_rearm_the_role_source(proj):
     assert [name for name, _entries in due] == ["w1"]
 
 
+class _OpenWindows:
+    """The window manager's two calls a reminder makes (claunch-yoqw5)."""
+
+    def __init__(self, lines):
+        self.lines = list(lines)
+        self.told = []
+
+    def open_window_lines_for(self, name):
+        return list(self.lines)
+
+    def open_windows_told(self, name, lines):
+        self.told.append((name, list(lines)))
+        self.lines = [x for x in self.lines if x not in lines]
+        return len(lines)
+
+
+def test_an_ended_window_is_told_only_by_a_landed_reminder(proj):
+    sess = _FakeSession("w1", str(proj))
+    mgr = _KinManager({"w1": sess})
+    mesh_mgr = _FakeMeshMgr(_FakeMesh("m", 0), role="worker")
+    ended = "open window: 0123456789ab 'pytest' done (cancelled) -- told once"
+    window = _OpenWindows([ended])
+    service = session_reminder.SessionReminderService(mgr, mesh_mgr, window=window)
+    cfg = {"role_reminder": True, "role_reminder_interval": 600.0}
+    assert service.scan_roles(1000.0, cfg) == []
+    due = service.scan_roles(1601.0, cfg)
+    assert due
+
+    # Nothing due to say (render() is ""): no delivery, the line stays.
+    asyncio.run(service._deliver_session("w1", now=1601.0))
+    assert window.told == [] and window.lines == [ended]
+
+    async def refuse(_text):
+        return False
+
+    sess.deliver = refuse
+    asyncio.run(
+        service._deliver_session("w1", roles=due[0][1], role_due=True, now=1601.0)
+    )
+    assert window.told == [] and window.lines == [ended]
+
+    async def accept(text):
+        sess.delivered.append(text)
+        return True
+
+    sess.deliver = accept
+    asyncio.run(
+        service._deliver_session("w1", roles=due[0][1], role_due=True, now=1602.0)
+    )
+    assert ended in sess.delivered[-1]
+    assert window.told == [("w1", [ended])] and window.lines == []
+
+
 def test_role_change_is_due_without_waiting_for_the_old_interval(proj):
     sess = _FakeSession("w1", str(proj))
     mgr = _KinManager({"w1": sess})

@@ -77,11 +77,11 @@ def _sessions(*names):
     return mgr
 
 
-async def _queue_detached(w, session, track, *, pid=None):
+async def _queue_detached(w, session, track, *, pid=None, request_id=None):
     """A tracked waiter whose long-poll then broke (the handler cancelled)."""
     task = asyncio.create_task(w.acquire(
         "sweep", session=session, pid=pid or os.getpid(), wait=60, bound=True,
-        request_id=None, track=track))
+        request_id=request_id, track=track))
     await asyncio.sleep(0.05)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -269,7 +269,7 @@ def test_a_live_clients_place_is_never_taken(tmp_path):
 
 def test_a_kept_place_outlives_the_grace_and_goes_with_its_session(tmp_path, monkeypatch):
     async def run():
-        mgr = _sessions("a", "b")
+        mgr = _sessions("a", "b", "c")
         w = _make(tmp_path, manager=mgr)
         held = await w.acquire("sweep", session="a", pid=os.getpid())
         # Its client exited without the long-poll saying so: a dead pid.
@@ -277,8 +277,18 @@ def test_a_kept_place_outlives_the_grace_and_goes_with_its_session(tmp_path, mon
             "sweep", session="b", pid=_dead_pid(), wait=60, bound=True, track=_track()))
         await asyncio.sleep(0.05)
         task.cancel()
+        # An untracked waiter of another session, detached the same way and
+        # kept by its request id only: the control that shows the reap below
+        # really ran past the grace.
+        loose = await _queue_detached(w, "c", None, request_id="0123456789ab")
+        assert loose == "0123456789ab"
         monkeypatch.setattr(window_mod, "REATTACH_GRACE", 0.0)
         await asyncio.sleep(0.01)
+        # An acquire runs the reap; the grace is past for both waiters.
+        await w.acquire("targeted", session="a", pid=os.getpid(), wait=0)
+        assert [q["session"] for q in w.status()["queue"]
+                if q["session"] in ("b", "c")] == ["b"]
+        assert loose not in [q["grant_id"] for q in w.status()["queue"]]
         w.release(held["grant_id"])            # grants nobody: no client
         assert w.status()["holders"] == []
         [kept] = w.status()["queue"]
@@ -326,10 +336,15 @@ def test_open_window_lines_tell_an_ended_window_once(tmp_path):
         rid = await _queue_detached(w, "b", _track())
         [line] = w.open_window_lines_for("b")
         assert rid in line and "waiting" in line and f"claunch window wait {rid}" in line
-        assert w.open_window_lines_for("b") == [line]   # a waiting one stays
+        assert w.open_windows_told("b", [line]) == 0    # a waiting one stays
+        assert w.open_window_lines_for("b") == [line]
         w.cancel(rid)
         [ended] = w.open_window_lines_for("b")
         assert rid in ended and "done" in ended and "cancelled" in ended
+        # Reading is not telling: a held or skipped delivery keeps the line.
+        assert w.open_window_lines_for("b") == [ended]
+        assert w.open_windows_told("b", ["some other line"]) == 0
+        assert w.open_windows_told("b", [ended]) == 1
         assert w.open_window_lines_for("b") == []
         w.release(held["grant_id"])
 
@@ -382,6 +397,38 @@ def test_the_restart_notice_carries_open_window_lines(home, monkeypatch):
     asyncio.run(drain())
     [text] = session.delivered
     assert text.endswith("session: s45\nopen window: x for s45\n---")
+
+
+class _HeldOnce(_NoticeSession):
+    """A composer with an unsent line first: the first delivery is held."""
+
+    async def deliver(self, text):
+        self.delivered.append(text)
+        return len(self.delivered) > 1
+
+
+def test_a_held_restart_notice_still_carries_the_ended_window(home, monkeypatch, tmp_path):
+    monkeypatch.setattr(restart_notice, "INPUT_SETTLE", 0.0)
+
+    async def run():
+        w = _make(tmp_path, manager=_sessions("a", "s45"))
+        held = await w.acquire("sweep", session="a", pid=os.getpid())
+        rid = await _queue_detached(w, "s45", _track())
+        w.cancel(rid)
+        w.release(held["grant_id"])
+        session = _HeldOnce("s45")
+        debt = {"session": "s45", "kind": "requested", "created_at": "t",
+                "text": "---\n# claunch: daemon restart\nsession: s45\n---"}
+        notice = restart_notice.RestartNotice(
+            SimpleNamespace(get=lambda name: session), [debt], poll=0.01, window=5.0,
+            extra_lines=w.open_window_lines_for, extra_told=w.open_windows_told)
+        notice.start()
+        await asyncio.wait_for(notice._task, 5)
+        first, landed = session.delivered
+        assert rid in first and rid in landed     # the retry still carries it
+        assert w.open_window_lines_for("s45") == []   # told once it landed
+
+    asyncio.run(run())
 
 
 # --------------------------------------------------------------------------- #

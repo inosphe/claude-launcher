@@ -472,11 +472,15 @@ class RestartNotice:
         poll: float = POLL,
         window: float = WINDOW,
         extra_lines: Optional[Callable[[str], List[str]]] = None,
+        extra_told: Optional[Callable[[str, List[str]], object]] = None,
     ) -> None:
         self.manager = manager
         #: Lines read at delivery time and put before the notice's closing
         #: ``---``: a session's open windows (claunch-yoqw5).
         self.extra_lines = extra_lines
+        #: Called with the lines a landed delivery carried, so an ended
+        #: window is dropped only once it was really told.
+        self.extra_told = extra_told
         self.poll = poll
         self.window = window
         #: name -> monotonic time the TUI was first seen holding the keyboard.
@@ -565,7 +569,8 @@ class RestartNotice:
 
         if not self._ready(session, name):
             return False
-        text = with_lines(debt.get("text") or "", await self._extra(name))
+        extra = await self._extra(name)
+        text = with_lines(debt.get("text") or "", extra)
         with delivery_wake("notice"):
             delivered = await session.deliver(text)
         if not delivered:
@@ -573,6 +578,7 @@ class RestartNotice:
             # is not taking the keyboard yet. Both pass.
             return False
         settle(debt)
+        await self._told(name, extra)
         self.delivered.append(name)
         return True
 
@@ -584,6 +590,14 @@ class RestartNotice:
         except Exception:  # noqa: BLE001 - decoration never sinks the notice
             log.exception("restart notice: extra lines for %r unreadable", name)
             return []
+
+    async def _told(self, name: str, lines: List[str]) -> None:
+        if self.extra_told is None or not lines:
+            return
+        try:
+            await asyncio.to_thread(self.extra_told, name, lines)
+        except Exception:  # noqa: BLE001 - decoration never sinks the notice
+            log.exception("restart notice: marking lines told for %r failed", name)
 
     def _ready(self, session, name: str) -> bool:
         """Whether the TUI can take a paste — and nothing more than that.

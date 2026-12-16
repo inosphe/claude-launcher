@@ -1497,20 +1497,31 @@ class WindowManager:
     def open_window_lines_for(self, session: str) -> List[str]:
         """The lines a reminder or a restart notice carries for ``session``.
 
-        An ended record is told once: it is dropped from the list as its line
-        is made. Waiting and running records stay until they end."""
+        A read: an ended record stays until ``open_windows_told`` hears that
+        a delivery carrying its line landed, so a held or skipped delivery
+        does not lose it."""
+        return open_window_lines(self._open.get(str(session or "")) or [])
+
+    @_shared
+    def open_windows_told(self, session: str, lines: List[str]) -> int:
+        """Drop the ended records whose line a landed delivery carried.
+
+        An ended record is told once. Waiting and running records stay until
+        they end. Returns how many records were dropped."""
         rows = self._open.get(str(session or "")) or []
-        if not rows:
-            return []
-        lines = open_window_lines(rows)
-        kept = [r for r in rows if r.get("state") != OPEN_DONE]
-        if len(kept) != len(rows):
-            if kept:
-                self._open[str(session)] = kept
-            else:
-                self._open.pop(str(session), None)
-            self._save()
-        return lines
+        told = set(str(x) for x in lines or ())
+        if not rows or not told:
+            return 0
+        kept = [r for r in rows
+                if r.get("state") != OPEN_DONE or open_window_line(r) not in told]
+        if len(kept) == len(rows):
+            return 0
+        if kept:
+            self._open[str(session)] = kept
+        else:
+            self._open.pop(str(session), None)
+        self._save()
+        return len(rows) - len(kept)
 
     def _candidates(self, session: str, track: dict) -> List[dict]:
         """Waiters a new request of this session, cwd and command takes the
