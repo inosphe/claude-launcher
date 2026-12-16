@@ -18,7 +18,8 @@ m-4b5f63a9; spec m-150dcc52). The rules this file keeps:
    walk enters only an entry classified ``dir``.
 3. No ``shutil.rmtree``, ``Remove-Item -Recurse``, ``rd /s``, ``git clean``
    or ``git worktree remove`` (with or without ``--force``): git is asked only
-   to list (``status``, ``worktree list``, ``rev-parse``). The registration
+   to list (``status``, ``worktree list``, ``rev-parse``, and for a nested
+   clone ``rev-list`` -- :func:`clone_verdict`, claunch-t9ska.19). The registration
    of the removed checkout goes with its own admin entry only
    (:func:`_unregister`): ``git worktree prune`` would unregister *every*
    worktree whose directory is out of sight at that moment -- another
@@ -52,7 +53,9 @@ import errno
 import hashlib
 import json
 import os
+import re
 import stat
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -174,6 +177,148 @@ def linked_checkout(directory: str) -> bool:
         return True  # cannot tell: a candidate, which is kept, never deleted
 
 
+#: A directory name pytest makes inside a basetemp (claunch-t9ska.19): an
+#: xdist worker's ``popen-gw<N>``, or ``test_<name><N>``, the directory
+#: pytest's ``tmp_path`` fixture makes directly under a basetemp. An
+#: unanchored git clone below a path component matching this is a test
+#: fixture and goes with the tree; a name that does not match is kept.
+#: One pattern; pinned by ``tests/test_nested_clones.py``.
+PYTEST_ARTIFACT_DIR = re.compile(r"^(?:popen-gw\d+|test_.*\d+)$")
+
+#: A remote URL with a scheme (``ssh://``, ``https://``, ``git://``) or an
+#: scp-like ``user@host:path``: outside whatever tree is being deleted.
+_NETWORK_REMOTE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://|^[\w.-]+@[\w.-]+:")
+
+#: Seconds one git question about a nested clone may take.
+CLONE_GIT_TIMEOUT = 60
+
+#: Why a nested git clone was kept (the ``code`` of a ``kept_clones`` row,
+#: :func:`clone_verdict`): no remote outside the tree and not in a test
+#: basetemp (``unanchored_clone``); anchored, but with uncommitted files
+#: (:data:`CHANGES`), a stash (``stash``), commits reachable from no
+#: remote-tracking ref (``unpushed``), or unreadable to git (``unreadable``).
+UNANCHORED_CLONE, STASH, UNPUSHED_CLONE, UNREADABLE_CLONE = (
+    "unanchored_clone", "stash", "unpushed", "unreadable")
+
+
+def _remote_urls(git_dir: str) -> Optional[List[str]]:
+    """The URLs of the clone's ``[remote ...]`` sections, or ``None`` when
+    its config cannot be read. ``[submodule ...]`` URLs are not remotes."""
+    try:
+        with open(os.path.join(git_dir, "config"), "r", encoding="utf-8",
+                  errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    urls: List[str] = []
+    in_remote = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_remote = s == "[remote]" or s.startswith("[remote ")
+            continue
+        if in_remote:
+            key, sep, val = s.partition("=")
+            if sep and key.strip().lower() == "url" and val.strip():
+                urls.append(val.strip())
+    return urls
+
+
+def _remote_is_outside(url: str, clone_dir: str, top_written: str) -> bool:
+    """Whether a clone's remote URL names something outside the tree being
+    deleted: a network URL (other than ``file://``) is outside; a local
+    path -- ``file://`` or a plain path, relative taken from the clone --
+    is outside when it is not under ``top_written``. Compared as written, no
+    link resolved (invariant 1): a junction inside the tree that leads out
+    reads as inside."""
+    u = url.strip().strip('"')
+    if not u:
+        return False
+    if u.lower().startswith("file://"):
+        target = u[len("file://"):]
+        if re.match(r"^/[A-Za-z]:", target):
+            target = target[1:]
+    elif _NETWORK_REMOTE.match(u):
+        return True
+    else:
+        target = u if os.path.isabs(u) else os.path.join(clone_dir, u)
+    return not _under(target, top_written)
+
+
+def _pytest_artifact(clone_dir: str, top_written: str) -> bool:
+    """Whether ``clone_dir`` sits under a directory name pytest makes
+    (:data:`PYTEST_ARTIFACT_DIR`) below ``top_written``, as written."""
+    rel = os.path.relpath(_as_written(clone_dir), top_written)
+    if rel in (os.curdir, os.pardir) or rel.startswith(os.pardir + os.sep):
+        return False
+    return any(PYTEST_ARTIFACT_DIR.match(part) for part in rel.split(os.sep))
+
+
+def _clone_git(clone_dir: str, *args: str):
+    """One read-only git question about ``clone_dir`` (listing only, as the
+    module docstring allows: ``status``, ``rev-parse``, ``rev-list``)."""
+    return subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+                           "-C", clone_dir, *args], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=CLONE_GIT_TIMEOUT)
+
+
+def clone_verdict(clone_dir: str, top) -> Tuple[str, str]:
+    """Whether the git clone at ``clone_dir`` -- a directory under ``top``
+    whose ``.git`` is a directory -- goes with the tree, and if not, the
+    code and why (claunch-t9ska.19).
+
+    ``("", "")`` when it may go. **Anchored** (a remote outside the tree,
+    :func:`_remote_is_outside`) goes by git whatever its path shape: it
+    stays with modified or untracked files (:data:`CHANGES`), a stash
+    (``stash``), a commit reachable from no remote-tracking ref
+    (``unpushed``), or when git cannot answer (``unreadable``).
+    **Unanchored** (no remote, or only remotes inside the tree) goes when it
+    is below a pytest basetemp directory (:func:`_pytest_artifact`), and
+    elsewhere only when it is empty -- no commit and no change; otherwise it
+    stays as ``unanchored_clone``. A judgement that cannot be made keeps
+    the clone."""
+    top_written = _as_written(top)
+    urls = _remote_urls(os.path.join(clone_dir, ".git"))
+    if urls is None:
+        return UNREADABLE_CLONE, "its .git/config cannot be read"
+    if any(_remote_is_outside(u, clone_dir, top_written) for u in urls):
+        try:
+            st = _clone_git(clone_dir, "status", "--porcelain")
+            if st.returncode != 0:
+                return UNREADABLE_CLONE, "git status failed: " + (st.stderr or "").strip()[:200]
+            if (st.stdout or "").strip():
+                return CHANGES, "modified or untracked files"
+            stash = _clone_git(clone_dir, "rev-parse", "--verify", "--quiet", "refs/stash")
+            if stash.returncode == 0 and (stash.stdout or "").strip():
+                return STASH, "has a stash"
+            ahead = _clone_git(clone_dir, "rev-list", "--all", "--not", "--remotes")
+            if ahead.returncode != 0:
+                return UNREADABLE_CLONE, "git rev-list failed: " + (ahead.stderr or "").strip()[:200]
+            if (ahead.stdout or "").strip():
+                return UNPUSHED_CLONE, "has commits reachable from no remote-tracking ref"
+            return "", ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            return UNREADABLE_CLONE, f"git could not be run: {exc}"
+    if _pytest_artifact(clone_dir, top_written):
+        return "", ""
+    try:
+        st = _clone_git(clone_dir, "status", "--porcelain")
+        if st.returncode != 0:
+            return UNANCHORED_CLONE, ("no remote outside the tree and git status failed: "
+                                      + (st.stderr or "").strip()[:200])
+        if (st.stdout or "").strip():
+            return UNANCHORED_CLONE, "no remote outside the tree; has untracked or modified files"
+        anyref = _clone_git(clone_dir, "rev-list", "--all", "--max-count=1")
+        if anyref.returncode != 0:
+            return UNANCHORED_CLONE, ("no remote outside the tree and git rev-list failed: "
+                                      + (anyref.stderr or "").strip()[:200])
+        if (anyref.stdout or "").strip():
+            return UNANCHORED_CLONE, "no remote outside the tree; has commits"
+        return "", ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return UNANCHORED_CLONE, f"no remote outside the tree; git could not be run: {exc}"
+
+
 class _Walk:
     """One deletion pass over entries of a checkout: what it removed, which
     links it removed, what it could not.
@@ -182,14 +327,21 @@ class _Walk:
     (:func:`linked_checkout`) is never entered: it goes to ``left`` and
     ``nested``, whatever depth a caller searched to before deleting (the
     last line of defence, claunch-t9ska.12). Its files and its git
-    registration stay; :func:`remove` is the way to take it."""
+    registration stay; :func:`remove` is the way to take it.
 
-    def __init__(self, boundary_real: str, remove_links: bool) -> None:
+    A directory below the top whose ``.git`` is a directory is a nested git
+    clone: :func:`clone_verdict` says whether it goes with the tree. A kept
+    one is not entered; it goes to ``left`` and ``kept_clones`` with its
+    files (claunch-t9ska.19)."""
+
+    def __init__(self, boundary_real: str, remove_links: bool, top: str = "") -> None:
         self.boundary = boundary_real
         self.remove_links = remove_links
+        self.top = _as_written(top) if top else ""
         self.links: List[str] = []
         self.left: List[str] = []
         self.nested: List[str] = []
+        self.kept_clones: List[dict] = []
         self.held = False
 
     def _fail(self, path: str, exc: OSError) -> None:
@@ -253,6 +405,14 @@ class _Walk:
                 self.left.append(_plain(directory))
                 self.nested.append(_plain(directory))
                 continue
+            if self.top and links.classify(os.path.join(directory, ".git")) == links.DIR:
+                code, why = clone_verdict(_plain(directory), self.top)
+                if code:
+                    plain = _plain(directory)
+                    self.left.append(plain)
+                    self.kept_clones.append({"path": plain, "state": KEPT, "code": code,
+                                             "reason": why, "kind": "clone"})
+                    continue
             stack.append((directory, True))
             try:
                 names = os.listdir(directory)
@@ -631,10 +791,10 @@ def _delete_checkout(path: Path) -> Tuple[List[str], List[str], str]:
     top = _ext(str(path))
     boundary = _real(top)
     dotgit = os.path.join(top, ".git")
-    walk = _Walk(boundary, REMOVE_LINKS)
+    walk = _Walk(boundary, REMOVE_LINKS, _plain(top))
     removed_links: List[str] = []
     for attempt in (0, 1):
-        walk = _Walk(boundary, REMOVE_LINKS)
+        walk = _Walk(boundary, REMOVE_LINKS, _plain(top))
         try:
             for name in os.listdir(top):
                 if name != ".git":
@@ -667,7 +827,7 @@ def delete_entries(checkout, rels: List[str]) -> dict:
     below a link is skipped (writing or deleting there reaches the target).
     Answers ``{"removed", "skipped", "left", "links"}``."""
     top = _ext(str(checkout))
-    walk = _Walk(_real(top), REMOVE_LINKS)
+    walk = _Walk(_real(top), REMOVE_LINKS, _plain(top))
     removed: List[str] = []
     skipped: List[str] = []
     for rel in rels:
@@ -696,31 +856,39 @@ def delete_directory(path) -> dict:
     outside ``path``. Refuses a link at ``path`` itself and a directory that
     still holds a ``.git`` (another repository's checkout); a linked
     worktree below it is left whole (:class:`_Walk`, ``nested``). Answers
-    ``{"removed": bool, "left", "links", "nested", "reason"}``."""
+    ``{"removed": bool, "left", "links", "nested", "kept_clones", "reason"}``;
+    a nested git clone with work the tree may not take is left whole
+    (:func:`clone_verdict`, ``kept_clones``)."""
     top = _ext(str(path))
     kind = links.classify(top)
     if kind == links.MISSING:
-        return {"removed": True, "left": [], "links": [], "reason": ""}
+        return {"removed": True, "left": [], "links": [], "nested": [], "kept_clones": [],
+                "reason": ""}
     if kind != links.DIR:
-        return {"removed": False, "left": [_plain(top)], "links": [],
-                "reason": "the path is a link or not a directory"}
+        return {"removed": False, "left": [_plain(top)], "links": [], "nested": [],
+                "kept_clones": [], "reason": "the path is a link or not a directory"}
     if links.classify(os.path.join(top, ".git")) != links.MISSING:
-        return {"removed": False, "left": [_plain(top)], "links": [],
-                "reason": "it holds a .git: a checkout, not a leftover"}
-    walk = _Walk(_real(top), REMOVE_LINKS)
+        return {"removed": False, "left": [_plain(top)], "links": [], "nested": [],
+                "kept_clones": [], "reason": "it holds a .git: a checkout, not a leftover"}
+    walk = _Walk(_real(top), REMOVE_LINKS, _plain(top))
     try:
         walk._tree(top)  # the top itself is the boundary; entry() checks its parent
     except _Outside as exc:
         return {"removed": False, "left": walk.left, "links": walk.links,
-                "nested": walk.nested,
+                "nested": walk.nested, "kept_clones": walk.kept_clones,
                 "reason": f"stopped: {exc} resolves outside the directory"}
+    reasons = []
     if walk.nested:
-        reason = (f"holds {len(walk.nested)} linked worktree(s), left with their files and "
-                  f"registration (first: {walk.nested[0]}); remove them as worktrees first")
-    else:
-        reason = "" if not walk.left else f"{len(walk.left)} path(s) left"
+        reasons.append(f"holds {len(walk.nested)} linked worktree(s), left with their files "
+                       f"and registration (first: {walk.nested[0]}); remove them as worktrees first")
+    if walk.kept_clones:
+        first = walk.kept_clones[0]
+        reasons.append(f"holds {len(walk.kept_clones)} git clone(s) kept with the work in "
+                       f"them (first: {first['path']}: {first['code']})")
+    if not reasons:
+        reasons.append("" if not walk.left else f"{len(walk.left)} path(s) left")
     return {"removed": not walk.left, "left": walk.left, "links": walk.links,
-            "nested": walk.nested, "reason": reason}
+            "nested": walk.nested, "kept_clones": walk.kept_clones, "reason": "; ".join(reasons)}
 
 
 #: Seconds a temporary checkout of an ended process is left before

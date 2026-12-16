@@ -4531,14 +4531,17 @@ class SessionManager:
         # A registered worktree in the tree (a scope checkout under scratch)
         # is taken through worktree_remove first, where it lies: moving the
         # tree aside would part it from its git registration
-        # (claunch-t9ska.17). The bounded look is what the loop can afford.
-        if tree_delete.exists(taken) and tree_delete.may_hold_worktree(taken):
+        # (claunch-t9ska.17), and a nested git clone with work the tree may
+        # not take keeps the directory whole (claunch-t9ska.19). The bounded
+        # looks are what the loop can afford.
+        if tree_delete.exists(taken) and (tree_delete.may_hold_worktree(taken)
+                                          or tree_delete.may_hold_clone(taken)):
             cleaned = self._archive_with_worktrees(name, taken)
         else:
             cleaned = _take_session_dir(name, taken)
         if cleaned is False:
             log.warning(
-                "archive of %s left part of %s in place (open file or "
+                "archive of %s left part of %s in place (kept, or an open file or "
                 "permissions); a later archive tries again", name, taken,
             )
         if first_filing:
@@ -4550,15 +4553,26 @@ class SessionManager:
 
     def _take_session_tree(self, name: str, taken: Path, how: str) -> bool:
         """Remove ``taken`` where it lies, its registered worktrees first
-        (:func:`tree_delete.remove_worktrees`); a worktree that stays keeps
-        the whole directory, reported. Returns whether it is gone."""
+        (:func:`tree_delete.remove_worktrees`); a worktree or nested git
+        clone that stays keeps the whole directory, reported. Returns
+        whether it is gone."""
         if not tree_delete.exists(taken):
             return True
         kept = tree_delete.remove_worktrees(taken, name)
         if kept:
             self._report_kept_tree(name, how, kept)
             return False
-        _remove_tree(taken, how)
+        # The read-only look first, as on the loop path: a tree whose clones
+        # keep it stays whole (its notice mark among the files).
+        clones = tree_delete.kept_clones(taken)
+        if clones:
+            self._report_kept_tree(name, how, clones)
+            return False
+        done = tree_delete.remove_tree(taken, what=how)
+        clones = done.get("kept_clones") or []
+        if clones:
+            self._report_kept_tree(name, how, clones)
+            return False
         return not tree_delete.exists(taken)
 
     def _archive_with_worktrees(self, name: str, taken: Path):
@@ -4578,19 +4592,26 @@ class SessionManager:
             current = self._sessions.get(name)
             return current is record and bool(getattr(current, "archived_at", None))
 
-        def job() -> list:
+        def job() -> tuple:
             # Asked again here: a respawn between the filing and this thread
             # owns the directory now, worktrees included.
-            return tree_delete.remove_worktrees(taken, name) if still_filed() else []
+            if not still_filed():
+                return [], []
+            kept = tree_delete.remove_worktrees(taken, name)
+            if kept:
+                return kept, []
+            # Nested git clones with work the tree may not take (t9ska.19):
+            # the directory stays whole, reported, as for a kept worktree.
+            return [], tree_delete.kept_clones(taken)
 
         def finish(fut) -> None:
             try:
-                kept = fut.result()
+                kept, clones = fut.result()
             except Exception:  # noqa: BLE001 -- the tree stays, as a refused rename
                 log.exception("archive of %s: taking its worktrees failed", name)
                 return
-            if kept:
-                self._report_kept_tree(name, "archive", kept)
+            if kept or clones:
+                self._report_kept_tree(name, "archive", kept + clones)
                 return
             if not still_filed():
                 log.info("archive of %s: the session came back; its directory stays", name)
@@ -4604,14 +4625,14 @@ class SessionManager:
         return "deferred"
 
     def _report_kept_tree(self, name: str, how: str, kept: list) -> None:
-        """Log, record and hand to :attr:`kept_tree_hooks` the worktrees that
-        kept ``name``'s directory in place."""
-        log.warning("%s of %s: %d worktree(s) stayed, the session directory with them: %s",
+        """Log, record and hand to :attr:`kept_tree_hooks` the worktrees and
+        nested git clones that kept ``name``'s directory in place."""
+        log.warning("%s of %s: %d item(s) stayed, the session directory with them: %s",
                     how, name, len(kept), [(r["path"], r["code"]) for r in kept[:5]])
         session = self._sessions.get(name)
         if session is not None:
             self.events.record(session, "session_tree_kept",
-                               "세션 디렉터리에 남은 worktree", how=how, kept=kept)
+                               "세션 디렉터리에 남은 항목", how=how, kept=kept)
         # One notice per set of kept paths: the directory stays with them, so
         # the mark beside it makes a second archive of the same tree quiet.
         if not tree_delete.first_notice(paths.session_dir(name), kept):

@@ -641,8 +641,11 @@ def test_a_submodule_in_a_plain_clone_is_no_worktree_and_goes_with_the_tree(home
          "commit", "-q", "-m", "s")
     mgr = _manager()
     _dead(mgr, "sz")
-    clone = _scratch("sz") / "clone"
-    clone.mkdir()
+    # under a pytest basetemp-shaped path: the clone itself is not what this
+    # test is about, and a plain unanchored clone outside one now stays
+    # (claunch-t9ska.19)
+    clone = _scratch("sz") / "pt" / "popen-gw0" / "test_x0" / "clone"
+    clone.mkdir(parents=True)
     _git(clone, "init", "-q", "-b", "master")
     _git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
          str(sub_src), "sub")
@@ -655,6 +658,108 @@ def test_a_submodule_in_a_plain_clone_is_no_worktree_and_goes_with_the_tree(home
     assert not paths.session_dir("sz").exists()
     assert seen == []
     assert (sub_src / "s.txt").exists()
+
+
+# -- nested git clones inside a session tree (claunch-t9ska.19) -------------
+
+def _nested_clone(repo: Path, at: Path, *, origin: bool = True, commit: bool = False) -> Path:
+    """A git clone of ``repo`` at ``at`` (origin: the repository, outside the
+    session tree); ``origin=False`` drops it (unanchored, what ``git init``
+    makes); ``commit`` adds a local commit."""
+    at.parent.mkdir(parents=True, exist_ok=True)
+    _git(at.parent, "clone", "-q", str(repo), str(at))
+    _git(at, "config", "user.email", "t@example.invalid")
+    _git(at, "config", "user.name", "t")
+    if not origin:
+        _git(at, "remote", "remove", "origin")
+    if commit:
+        (at / "w.txt").write_text("w\n", encoding="utf-8")
+        _git(at, "add", "w.txt")
+        _git(at, "commit", "-q", "-m", "w")
+    return at
+
+
+def test_archive_keeps_a_session_tree_with_an_unanchored_clone_and_reports_it(home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    clone = _nested_clone(repo, _scratch("sz") / "work" / "mine", origin=False, commit=True)
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert (clone / "w.txt").read_text(encoding="utf-8") == "w\n"
+    assert paths.session_dir("sz").exists(), "the directory stays whole"
+    [(name, how, kept)] = seen
+    assert (name, how) == ("sz", "archive")
+    assert [(Path(r["path"]).name, r["code"]) for r in kept] == [("mine", "unanchored_clone")]
+    events = [e for e in mgr.events.rows(mgr._sessions["sz"]) if e["kind"] == "session_tree_kept"]
+    assert events and events[-1]["details"]["kept"][0]["code"] == "unanchored_clone"
+    mgr.archive("sz")
+    assert len(seen) == 1, "a second archive of the same kept set is quiet"
+
+
+def test_archive_removes_a_session_tree_whose_only_nested_clones_are_test_fixtures(
+        home, tmp_path):
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    clone = _nested_clone(repo, _scratch("sz") / "pt2" / "popen-gw3" / "test_a_case0" / "repo",
+                          origin=False, commit=True)
+    assert "[remote " not in (clone / ".git" / "config").read_text(encoding="utf-8")
+    seen = _kept_spy(mgr)
+
+    mgr.archive("sz")
+
+    assert not paths.session_dir("sz").exists() and seen == []
+
+
+def test_on_the_loop_archive_reports_a_kept_clone_and_leaves_the_directory(home, tmp_path):
+    import asyncio
+
+    from claude_launcher.daemon import paths
+
+    repo = _repo_with_remote(tmp_path)
+    mgr = _manager()
+    _dead(mgr, "sz")
+    clone = _nested_clone(repo, _scratch("sz") / "work" / "mine", origin=False, commit=True)
+    seen = _kept_spy(mgr)
+
+    async def run():
+        mgr.archive("sz")
+        for _ in range(500):
+            await asyncio.sleep(0.01)
+            if seen:
+                break
+
+    asyncio.run(run())
+    assert paths.session_dir("sz").exists()
+    assert (clone / "w.txt").read_text(encoding="utf-8") == "w\n"
+    assert seen and seen[0][2][0]["code"] == "unanchored_clone"
+    assert _trash_entries() == []
+    event = [e for e in mgr.events.rows(mgr._sessions["sz"]) if e["kind"] == "archive"]
+    assert event[-1]["details"]["cleaned"] == "deferred"
+
+
+def test_the_trash_sweep_leaves_a_tree_holding_a_kept_clone(home, tmp_path):
+    from claude_launcher.daemon import paths
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    repo = _repo_with_remote(tmp_path)
+    trash = paths.sessions_trash_root()
+    moved = trash / "old.1.2"
+    clone = _nested_clone(repo, moved / "scratch" / "work" / "mine", origin=False, commit=True)
+    plain = trash / "plain.1.3"
+    plain.mkdir(parents=True)
+
+    removed = sweep_sessions_trash(pid=999999)
+
+    assert [p.name for p in removed] == ["plain.1.3"]
+    assert (clone / "w.txt").read_text(encoding="utf-8") == "w\n"
 
 
 def test_a_gitdir_file_naming_no_repository_goes_with_the_tree(home, tmp_path):
