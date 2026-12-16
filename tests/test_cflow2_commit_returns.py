@@ -141,7 +141,11 @@ def test_an_ambiguous_prefix_is_refused(repo):
         assert written == sha
         _git(repo, "update-ref", f"refs/heads/ambiguous-{i}", sha)
     _start(repo)
-    with pytest.raises(runtime.FlowError, match="ambiguous"):
+    # Match the field value's verdict, not the path: the pytest tmp directory
+    # name carries this test's name, so a bare "ambiguous" also matches
+    # "not a commit in .../test_an_ambiguous_prefix_is0/repo".
+    with pytest.raises(runtime.FlowError,
+                       match=rf"'tip': '{pair}' is ambiguous --"):
         _report(repo, "pr-open", {"tip": pair, "note": "n"})
 
 
