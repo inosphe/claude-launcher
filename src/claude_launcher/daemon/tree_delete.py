@@ -27,8 +27,10 @@ log = logging.getLogger(__name__)
 def remove_tree(path, *, what: str = "") -> dict:
     """Delete ``path`` and everything under it, links as themselves.
 
-    Answers ``{"removed": bool, "left": [...], "links": [...], "reason"}``
-    (``links``: the links removed). Never raises for what will not go: the
+    Answers ``{"removed": bool, "left": [...], "links": [...], "kept_clones":
+    [...], "reason"}`` (``links``: the links removed; ``kept_clones``:
+    nested git clones left whole with their work, claunch-t9ska.19). Never
+    raises for what will not go: the
     leftovers are logged under ``what`` and reported, as ``rmtree(...,
     ignore_errors=True)`` callers expected."""
     from .. import worktree_remove
@@ -36,18 +38,21 @@ def remove_tree(path, *, what: str = "") -> dict:
     path = os.fspath(path)
     kind = links.classify(path)
     if kind == links.MISSING:
-        return {"removed": True, "left": [], "links": [], "reason": ""}
+        return {"removed": True, "left": [], "links": [], "kept_clones": [], "reason": ""}
     try:
         if kind in (links.DIR_LINK, links.FILE_LINK):
             links.remove_link(path)
-            done = {"removed": True, "left": [], "links": [path], "reason": ""}
+            done = {"removed": True, "left": [], "links": [path], "kept_clones": [],
+                    "reason": ""}
         elif kind == links.FILE:
             os.unlink(path)
-            done = {"removed": True, "left": [], "links": [], "reason": ""}
+            done = {"removed": True, "left": [], "links": [], "kept_clones": [], "reason": ""}
         else:
             done = worktree_remove.delete_directory(path)
+            done.setdefault("kept_clones", [])
     except OSError as exc:
-        done = {"removed": False, "left": [path], "links": [], "reason": str(exc)}
+        done = {"removed": False, "left": [path], "links": [], "kept_clones": [],
+                "reason": str(exc)}
     if done["links"]:
         log.info("%s: removed %d link(s) under %s as links, targets kept: %s",
                  what or "delete", len(done["links"]), path, done["links"][:5])
@@ -117,6 +122,70 @@ def may_hold_worktree(top) -> bool:
     # "may hold one" -- the careful path keeps what a wrong "no" would move
     # (s1433-bl @6493a5686).
     return True
+
+
+def may_hold_clone(top) -> bool:
+    """Whether ``top`` may hold a nested git clone -- a directory below it
+    whose ``.git`` is a directory: a bounded look like
+    :func:`may_hold_worktree` (at most :data:`SHALLOW_DEPTH` levels,
+    :data:`SHALLOW_ENTRIES` entries), links not followed. ``True`` also at
+    either bound, with directories left unread: the caller then takes the
+    careful path (claunch-t9ska.19)."""
+    seen = 0
+    level = [os.fspath(top)]
+    for _depth in range(SHALLOW_DEPTH + 1):
+        nxt = []
+        for directory in level:
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            for name in names:
+                seen += 1
+                if seen > SHALLOW_ENTRIES:
+                    return True
+                path = os.path.join(directory, name)
+                if links.classify(path) != links.DIR:
+                    continue
+                if name == ".git":
+                    return True
+                nxt.append(path)
+        level = nxt
+        if not level:
+            return False
+    return True
+
+
+def kept_clones(top) -> list:
+    """Nested git clones under ``top`` the deletion walk would keep
+    (``worktree_remove.clone_verdict``): a read-only look, links not
+    followed, not descending into a linked worktree or a kept clone. Rows
+    ``{"path", "state": "kept", "code", "reason", "kind": "clone"}``,
+    sorted by path. :func:`remove_tree` answers the same rows in
+    ``kept_clones`` when it deletes."""
+    from .. import worktree_remove
+
+    found = []
+    stack = [os.fspath(top)]
+    while stack:
+        directory = stack.pop()
+        if links.classify(os.path.join(directory, ".git")) == links.DIR:
+            code, why = worktree_remove.clone_verdict(directory, top)
+            if code:
+                found.append({"path": directory, "state": "kept", "code": code,
+                              "reason": why, "kind": "clone"})
+                continue
+        if worktree_remove.linked_checkout(directory):
+            continue
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(directory, name)
+            if name != ".git" and links.classify(path) == links.DIR:
+                stack.append(path)
+    return sorted(found, key=lambda row: row["path"])
 
 
 def find_worktrees(top) -> list:
@@ -267,16 +336,39 @@ def first_notice(top, kept: list) -> bool:
 
 
 def notice_text(name: str, how: str, kept: list) -> str:
-    """The notice for a person: which worktrees kept ``name``'s directory
-    and why, at most five listed."""
+    """The notice for a person: which worktrees and nested git clones kept
+    ``name``'s directory and why, at most five listed. The first line counts
+    the kept rows by reason (code); a clone is listed by its path alone
+    (claunch-t9ska.19)."""
+    clones = [r for r in kept if r.get("kind") == "clone"]
+    trees = [r for r in kept if r.get("kind") != "clone"]
+    what = []
+    if trees:
+        what.append(f"{len(trees)} registered worktree(s)")
+    if clones:
+        what.append(f"{len(clones)} git clone(s) with work kept")
+    counts: dict = {}
+    for row in kept:
+        code = str(row.get("code") or "kept")
+        counts[code] = counts.get(code, 0) + 1
+    breakdown = ", ".join(f"{code} {n}"
+                          for code, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    # The first line carries the count per reason so the card alone tells a
+    # person what needs looking at (s1433 msg-3afc62305d94).
     lines = [f"claunch daemon: {how} of {name} left its session directory in place -- "
-             f"{len(kept)} registered worktree(s) in it stayed:"]
-    for row in kept[:5]:
+             f"{len(kept)} kept — {breakdown}"
+             + (f" ({' and '.join(what)} stayed):" if what else ":")]
+    shown = 0
+    for row in trees[:5]:
         lines.append(f"- {row['path']} ({row['code']}: {row['reason']})")
-    if len(kept) > 5:
-        lines.append(f"- ... and {len(kept) - 5} more")
-    lines.append("Check them (`claunch worktree remove <path>` once settled); "
-                 "a later archive tries again.")
+        shown += 1
+    for row in clones[:max(0, 5 - shown)]:
+        lines.append(f"- {row['path']}")
+        shown += 1
+    if len(kept) > shown:
+        lines.append(f"- ... and {len(kept) - shown} more")
+    lines.append("Check them (a kept worktree goes with `claunch worktree remove <path>` "
+                 "once settled); a later archive tries again.")
     return "\n".join(lines)
 
 
