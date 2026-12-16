@@ -564,6 +564,32 @@ nodes:
            「unlock 으로 범위나 선행을 옮긴다」다. 같은 범위를 바퀴마다 다시 묻지 않는다.
            state 의 prereq.state 가 ok 가 아니면(unknown · ledger_error · 읽기 실패) 이 판정이
            없는 것이고, 그 이유를 summary 에 한 줄 적는다.
+         · 범위 사이 선행 기록(claunch-1spa0): frame 이 있는 범위가 다른 범위를 기다려야 하면
+           `claunch beads dep add` 로 보드에만 걸지 않는다 — gds6 는 자기 선행으로 설계의
+           planned_scope 를 만들고 보드 의존을 읽지 않는다. `claunch milestone dep add <범위>
+           <선행 이슈>... --spec ${data.inputs.spec} --reason "<왜 기다리는가>" --json` 을 부른다.
+           - exit 0: 보드와 gds6 에 함께 기록했다(SCHEDULER ACTION, approved by dep-record — 재량
+             상한에 세지 않는다).
+           - exit 1: gds6 가 거절했다(code unknown_prereq·order·cycle 등). 아무것도 쓰지 않았다.
+             선행이 다른 마일스톤에 있거나 순환이므로 사람의 결정이다 — hold 카드로 묻는다(선택지:
+             선행 범위를 이 마일스톤으로 가져온다 / 이 범위를 선행의 마일스톤으로 옮긴다 /
+             의존을 두지 않는다).
+           - exit 3: 보드에는 기록했고 gds6 는 열린 전달 실행 때문에 대기다(PREREQ GDS6
+             PENDING). 그 실행이 포기한 회차면 `unlock abandon` 이 닫으면서 같은 기록을 다시
+             시도한다(출력의 `pending prerequisites` 줄 — 실패해도 abandon 은 끝났고, 실패 사유를
+             사용자에게 알린다). 사람이 닫는 실행이면 닫힌 뒤 같은 dep add 를 다시 부른다.
+           - exit 2: gds6 연결 불가, 아무것도 쓰지 않았다 — 다음 바퀴에 다시 부른다.
+           「한 판 확인」 chore 와 frame 없는 선행 이슈(범위 밖 전제)의 dep add 는 지금처럼
+           `claunch beads dep add` 다.
+         · 선행 불일치(워커가 `선행 불일치 <범위> — …` 를 보냈다: design exit 11, 범위의
+           PREREQ MISMATCH 코멘트): 출력의 「할 일」대로 고친다 — 보드에만 있는 선행은 위
+           dep add 로 gds6 에 기록하고, gds6 에만 있는 선행은 맞으면 보드에 `claunch beads dep add`,
+           틀렸으면 사람에게 묻는다. 「gds6 기록 대기」 줄이 있으면 위 exit 3 처리를 따른다.
+           고친 뒤 워커에게 design 을 다시 부르라고 보낸다.
+         · 이 마일스톤 밖의 열린 선행을 기다리는 범위(state 의 blocked_kinds 에서 kind
+           blocked_outside_milestone): assign 이 거절하고 범위에 ASSIGN REFUSED 코멘트를 남긴다.
+           어느 마일스톤에 둘지는 사람의 결정이다 — prereq_later_milestone 과 같이 hold 카드로
+           한 번 묻는다(text 그대로, 선택지는 거절 문구의 세 가지).
          · 설계 포기 보고(워커가 gds6 의 설계가 선행 상태 없음으로 포기됐다고 보냈다, 또는 Fleet
            창이 그렇게 보인다 — claunch-6m94o): `claunch milestone unlock candidates <범위>
            --spec ${data.inputs.spec} --json` 로 선행 범위 후보를 읽고, `unlock abandon <범위>

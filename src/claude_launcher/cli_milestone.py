@@ -734,8 +734,75 @@ def _cmd_unlock(args) -> int:
     for d in b.get("dependents") or []:
         lines.append(f"waited on it: {d.get('scope') or d.get('frame')}"
                      + (" (held)" if d.get("held") else ""))
+    rec = out.get("prereqs")
+    if rec:
+        # claunch-1spa0 C2: the prerequisites a closed run held back. The
+        # abandon is done either way; a failure here is reported, not undone.
+        if rec.get("gds6") == "failed":
+            err(f"warning: {args.scope}: 대기 중이던 gds6 선행 기록 실패 — {rec.get('error')} "
+                "(abandon 은 끝났다; 사유를 확인하고 `claunch milestone dep add` 를 다시 부른다)")
+        lines.append(f"pending prerequisites: gds6 {rec.get('gds6')}"
+                     + (f" (open runs {', '.join(rec.get('open_runs') or [])})"
+                        if rec.get("gds6") == "pending" else ""))
     _emit(args, {"ok": True, **out}, "\n".join(lines))
     return 0
+
+
+def _cmd_dep(args) -> int:
+    """``milestone dep add`` (claunch-1spa0 C2): exit 0 recorded, 1 refused,
+    2 unreachable, 3 gds6 waits on an open run, 64 usage."""
+    from . import milestone_gds6, milestone_unlock as mu, planner_scheduler as ps
+    from .planner_http import Refused, Unreachable
+    err = lambda line: print(line, file=sys.stderr)  # noqa: E731
+
+    def fail(result: str, msg: str, **extra) -> int:
+        if args.json:
+            print(json.dumps({"ok": False, "result": result, "error": msg, **extra},
+                             ensure_ascii=False, indent=2))
+        err(f"{result}: {msg}")
+        return mu.DEP_EXIT[result]
+    if not args.reason:
+        return fail("usage", "dep add: --reason is required (who reads the audit asks why)")
+    try:
+        board = _board(args)
+        planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+        conn = milestone_gds6.connection(planner)
+    except (milestone.MilestoneError, milestone_gds6.Usage) as exc:
+        return fail("usage", str(exc))
+    try:
+        out = mu.record_prereqs(board, args.spec, args.scope, args.blockers,
+                                reason=args.reason, conn=conn, caller=ps.caller_name(),
+                                request_id=args.request_id)
+    except mu.DepRefused as exc:
+        return fail("refused", str(exc), code=exc.code)
+    except mu.BoardIncomplete as exc:
+        if not args.json:
+            print(f"gds6 written {exc.action_id}, board not -- run these "
+                  f"'claunch beads' calls in order:")
+            print("\n".join(f"  {p}" for p in exc.pending))
+            print("audit comment text:\n" + exc.audit)
+        return fail("refused", str(exc), gds6_written=True, action_id=exc.action_id,
+                    pending=exc.pending, done=exc.done, audit=exc.audit)
+    except Unreachable as exc:
+        return fail("unreachable", f"{exc or 'no answer'} — nothing written")
+    except Refused as exc:
+        return fail("refused", str(exc), code=ps.code_of(exc), body=exc.body)
+    except ValueError as exc:
+        return fail("usage", str(exc))
+    except milestone.MilestoneError as exc:
+        return fail("refused", str(exc))
+    line = (f"{args.scope}: board +{len(out['added'])} dep(s)"
+            + (f" ({', '.join(out['added'])})" if out["added"] else "")
+            + f"; gds6 {out['gds6']}")
+    if out["gds6"] == "recorded":
+        line += f" ({(out['answer'] or {}).get('action_id')}: after {' '.join(out['frames'])})"
+    if out["plain"]:
+        line += f"; no planner frame, board only: {' '.join(out['plain'])}"
+    if out["gds6"] == "pending":
+        line += (f"\n{milestone.PREREQ_GDS6_PENDING}: open runs "
+                 f"{', '.join(out['open_runs']) or '-'} — run this again once they are closed")
+    _emit(args, {"ok": True, **out}, line)
+    return mu.DEP_EXIT["pending"] if out["gds6"] == "pending" else 0
 
 
 def _cmd_reconcile(args) -> int:
@@ -1314,6 +1381,21 @@ def register(sub) -> None:
              "1 a board write failed, 2 gds6 unreachable, 64 usage")
     s.add_argument("--dry-run", action="store_true",
                    help="read and answer what would change; nothing is written")
+    s = verb("dep", _cmd_dep,
+             "record that a scope waits on other issues, on the board and in gds6 "
+             "(claunch-1spa0): the blockers with a planner frame go to gds6's move-after "
+             "(dry run first) so the design's planned_scope has them. exit 0 recorded, "
+             "1 refused (gds6's 400 unknown_prereq/order/cycle: nothing written anywhere), "
+             "2 unreachable (nothing written), 3 the board took them and gds6 waits on an "
+             "open run (PREREQ GDS6 PENDING; run it again once the run is closed), 64 usage")
+    s.add_argument("op", choices=("add",))
+    s.add_argument("scope", help="the scope that waits")
+    s.add_argument("blockers", nargs="+", help="the issues it waits on")
+    s.add_argument("--reason", default="",
+                   help="why the scope waits on them (required, 1..500 characters; the "
+                        "audit comment and gds6's action record carry it)")
+    s.add_argument("--request-id", default="",
+                   help="idempotency key: the same value answers gds6's first answer")
     s = verb("unlock", _cmd_unlock,
              "resolve a locked scope through gds6's scheduler actions (claunch-6m94o): "
              "abandon (close its given-up design run), move-after, defer, revert, and "

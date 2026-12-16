@@ -1142,6 +1142,56 @@ def _prereq_text(prereqs: List[dict]) -> str:
         for p in prereqs)
 
 
+#: ``blocked_kinds`` kind of a scope that waits on an open issue outside this
+#: milestone's scopes (claunch-1spa0 C3).
+BLOCKED_OUTSIDE = "blocked_outside_milestone"
+#: The scope comment an assign refused for it writes.
+BLOCKED_OUTSIDE_NOTE = "ASSIGN REFUSED"
+
+
+def _outside_blockers(board, scopes: List[str], kids: List[dict]) -> Dict[str, List[dict]]:
+    """``{scope: [{issue, spec, frame, status}]}``: the open issues each of
+    ``scopes`` waits on (blocks) that are not children of the milestone epic.
+    A scope with none is absent. ``spec`` and ``frame`` come from the
+    prerequisite's ``spec:<spec>:<frame>`` ref (empty when it has none)."""
+    if not scopes:
+        return {}
+    inside = {str(r.get("id")) for r in kids}
+    _prefetch(board, scopes)
+    want: Dict[str, List[str]] = {}
+    for sid in scopes:
+        try:
+            want[sid] = [b for b in _blocks_of(board.show(sid)) if b not in inside]
+        except MilestoneError:
+            continue
+    _prefetch(board, [b for bs in want.values() for b in bs])
+    out: Dict[str, List[dict]] = {}
+    for sid, bs in want.items():
+        rows = []
+        for b in bs:
+            try:
+                brow = board.show(b)
+            except MilestoneError:
+                continue
+            if brow.get("status") == "closed":
+                continue
+            parts = str(brow.get("external_ref") or "").split(":", 2)
+            spec = parts[1] if len(parts) == 3 and parts[0] == "spec" else ""
+            rows.append({"issue": b, "spec": spec, "frame": _any_frame(brow),
+                         "status": str(brow.get("status") or "")})
+        if rows:
+            out[sid] = rows
+    return out
+
+
+def _outside_text(prereqs: List[dict]) -> str:
+    """One line naming the outside prerequisites a blocked scope waits on."""
+    return "선행이 이 마일스톤의 범위가 아니다: " + ", ".join(
+        p["issue"] + (f"@{p['spec']}" if p.get("spec") else "")
+        + (f" ({p['frame']})" if p.get("frame") else "") + f" [{p['status']}]"
+        for p in prereqs)
+
+
 #: The scope comment :func:`prereq_mismatch` writes when a design is held for
 #: it (claunch-1spa0).
 PREREQ_MISMATCH = "PREREQ MISMATCH"
@@ -1149,6 +1199,26 @@ PREREQ_MISMATCH = "PREREQ MISMATCH"
 #: made. Not one of gds6-worker's codes, nor 8/9/10 (spec conflict, refused
 #: by permissions, decision conflict).
 EXIT_PREREQ_MISMATCH = 11
+#: The scope comments of ``claunch milestone dep add`` (claunch-1spa0 C2):
+#: the board took the prerequisites and gds6 refused them for now (409
+#: open_runs), then gds6 took them. Each carries a ``- blockers:`` line.
+PREREQ_GDS6_PENDING = "PREREQ GDS6 PENDING"
+PREREQ_GDS6_RECORDED = "PREREQ GDS6 RECORDED"
+
+
+def pending_prereqs(texts: List[str]) -> List[str]:
+    """The prerequisites of the last :data:`PREREQ_GDS6_PENDING` comment in
+    ``texts`` that no later :data:`PREREQ_GDS6_RECORDED` answered: ``[]``
+    when nothing waits."""
+    out: List[str] = []
+    for t in texts:
+        if t.startswith(PREREQ_GDS6_PENDING) or t.startswith(PREREQ_GDS6_RECORDED):
+            ids = _fields(t).get("blockers", "").split()
+            out = ids if t.startswith(PREREQ_GDS6_PENDING) else [
+                i for i in out if i not in ids]
+    return out
+
+
 #: gds6 prerequisite kinds a spec export writes as ``blocked_by`` (gds6
 #: milestone.ts buildMilestoneSpec: manual ``after`` and the ledger's computed
 #: ones). ``stands_on`` is in ``preds`` but not in the export, so a board that
@@ -1200,10 +1270,12 @@ def prereq_mismatch(board, name: str, frame: str, *, read=None) -> dict:
     and the design goes on (``unset``, ``no_scope``, ``unknown``,
     ``ledger_error``, ``unreachable``, ``auth``, ``refused``) -- a gds6 that
     does not answer must not stop the milestone. ``board_only``/``gds6_only``
-    rows are ``{frame, issue}``. ``read(planner)`` replaces
+    rows are ``{frame, issue}``. ``pending`` lists the prerequisites ``dep
+    add`` recorded on the board while gds6 refused them for an open run
+    (:data:`PREREQ_GDS6_PENDING`). ``read(planner)`` replaces
     :func:`_read_preds` in tests. Reads only."""
     out: dict = {"state": "unset", "error": "", "scope": "", "board_only": [],
-                 "gds6_only": [], "notes": []}
+                 "gds6_only": [], "notes": [], "pending": []}
     board = _snapshot(board)
     try:
         epic = find_epic(board, name)
@@ -1240,7 +1312,10 @@ def prereq_mismatch(board, name: str, frame: str, *, read=None) -> dict:
     preds = [p for p in srow.get("preds") or [] if isinstance(p, dict) and p.get("frame")]
     gds6_all = {str(p["frame"]) for p in preds}
     gds6_exported = {str(p["frame"]) for p in preds if p.get("kind") in _EXPORTED_KINDS}
-    blockers = _blocks_of(board.show(sid))
+    shown = board.show(sid)
+    blockers = _blocks_of(shown)
+    out["pending"] = pending_prereqs([str(c.get("text") or "")
+                                      for c in shown.get("comments") or []])
     _prefetch(board, [b for b in blockers if b not in {str(r["id"]) for r in kids}])
     kid_rows = {str(r["id"]): r for r in kids}
     board_frames: Dict[str, str] = {}
@@ -1277,13 +1352,18 @@ def mismatch_text(name: str, got: dict) -> str:
     if got.get("board_only"):
         lines.append("보드에만 있는 선행: " + ", ".join(
             f"{r['issue']}({r['frame']})" for r in got["board_only"]))
-        lines.append(f"  할 일(둘 중 하나): gds6 에 선행을 기록한다 — `claunch milestone unlock "
-                     f"move-after {sid} --spec {name} --after "
-                     + " ".join(r["frame"] for r in got["board_only"])
-                     + " --reason ...` (dry-run 이 order·unknown_prereq·cycle 이면 사람의 "
-                     "결정, 409 open_runs 면 열린 실행이 닫힌 뒤) 또는 gds6 화면에서 선행을 "
-                     f"더한다. 아니면 그 의존이 틀렸으면 보드에서 뺀다: `claunch beads dep "
-                     f"remove {sid} <선행 이슈>`.")
+        lines.append(f"  할 일(둘 중 하나): gds6 에 선행을 기록한다 — `claunch milestone dep add "
+                     f"{sid} " + " ".join(r["issue"] for r in got["board_only"])
+                     + f" --spec {name} --reason ...` (gds6 가 order·unknown_prereq·cycle 로 "
+                     "거절하면 사람의 결정이다). 아니면 그 의존이 틀렸으면 보드에서 뺀다: "
+                     f"`claunch beads dep remove {sid} <선행 이슈>`.")
+        waiting = [r["issue"] for r in got["board_only"] if r["issue"] in (got.get("pending") or [])]
+        if waiting:
+            lines.append(f"  gds6 기록 대기({PREREQ_GDS6_PENDING}): " + ", ".join(waiting)
+                         + " — 보드에는 기록했고 gds6 는 열린 전달 실행 때문에 거절했다. 실행이 "
+                         f"닫히면 `claunch milestone dep add {sid} " + " ".join(waiting)
+                         + f" --spec {name} --reason ...` 를 다시 부른다(`unlock abandon` 이 "
+                         "실행을 닫으면 그 자리에서 다시 시도한다).")
     if got.get("gds6_only"):
         lines.append("gds6 에만 있는 선행: " + ", ".join(
             f"{r['issue']}({r['frame']})" for r in got["gds6_only"]))
@@ -1416,6 +1496,19 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
                                   "text": _prereq_text(list(prereqs))}
         out["ready"] = [i for i in out["ready"] if i not in blocked_kinds]
         out["blocked"] += [i for i in blocked_kinds if i not in out["blocked"]]
+    # Why a blocked scope waits when its open prerequisite is not one of this
+    # milestone's scopes (claunch-1spa0 C3). The board's ready query already
+    # leaves it out; this only names the reason, so the scheduler and the
+    # assign refusal say what a person does instead of "not ready". Which
+    # milestone a prerequisite may sit in is gds6's judgement (order_broken
+    # above, move-after's 400 order); none is made here. Readers that decide
+    # no assignment (PREREQ_NOT_READ) skip the extra reads.
+    if prereq is not PREREQ_NOT_READ:
+        waiting = [i for i in out["blocked"] if i not in blocked_kinds
+                   and i not in out["held"]]
+        for sid, prereqs in _outside_blockers(board, waiting, kids).items():
+            blocked_kinds[sid] = {"kind": BLOCKED_OUTSIDE, "prereqs": prereqs,
+                                  "text": _outside_text(prereqs)}
     # The clerk's records gate assignment (claunch-bf53p): a ready scope whose
     # record is not a pass at the plan revision and design there now leaves
     # ``ready`` for ``clerk_wait``. A read that failed holds nothing.
@@ -1817,6 +1910,20 @@ def assign(board, name: str, scope: str, worker: str, *,
         raise MilestoneError(
             f"{scope}: {why['text']}. 배정하지 않는다(선행이나 이 범위를 옮기는 것은 "
             "사람의 결정이다 — gds6 배치를 고치거나 unlock 으로 옮긴다)")
+    if why and why.get("kind") == BLOCKED_OUTSIDE:
+        text = (f"{BLOCKED_OUTSIDE_NOTE}: {scope} — {why['text']}. 배정하지 않는다. 할 일(사람의 "
+                "결정): 선행 범위를 이 마일스톤으로 가져오거나(gds6 배치·`claunch milestone "
+                "unlock move-after <선행 범위> --milestone <이 마일스톤>`) 이 범위를 선행의 "
+                "마일스톤으로 옮긴다(`unlock move-after "
+                f"{scope} --milestone <선행의 마일스톤>`). 의존이 틀렸으면 보드에서 뺀다: "
+                f"`claunch beads dep remove {scope} <선행 이슈>`.")
+        try:
+            last = [c for c in _comments(board, scope) if c.startswith(BLOCKED_OUTSIDE_NOTE)]
+            if not last or last[-1] != text:
+                board.comment(scope, text)
+        except MilestoneError:
+            pass  # the refusal below still says it
+        raise MilestoneError(text)
     if scope not in st["ready"]:
         raise MilestoneError(f"{scope}: not ready (status {row.get('status')}, "
                              f"assignee {row.get('assignee') or '-'})")

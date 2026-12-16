@@ -418,8 +418,193 @@ def act(board, name: str, op: str, scope: str, *, reason: str, conn: dict,
     if info.get("worker"):
         out_board["notified"] = _notify(notify, info["worker"], scope, plan,
                                         str(real.get("action_id") or ""))
-    return {"scope": scope, "op": op, "answer": real, "milestone_changed": changed,
-            "board": out_board, "written": True}
+    out = {"scope": scope, "op": op, "answer": real, "milestone_changed": changed,
+           "board": out_board, "written": True}
+    if op == "abandon":
+        # The run is closed: prerequisites gds6 refused for it may go in now
+        # (claunch-1spa0 C2). The abandon stands whatever this answers.
+        rec = retry_pending(board, name, scope, reason=reason, conn=conn, caller=caller,
+                            client=client, opener=opener)
+        if rec is not None:
+            out["prereqs"] = rec
+    return out
+
+
+#: ``approved by`` of a prerequisite ``dep add`` recorded (claunch-1spa0 C2):
+#: not :data:`DISCRETION`, so it counts toward no discretion limit; the
+#: audit's ``caller`` and reason say who and why.
+DEP_RECORD = "dep-record"
+#: Exit codes of ``claunch milestone dep add``: 3 the board took the
+#: prerequisites and gds6 waits on an open run.
+DEP_EXIT = {"ok": 0, "refused": 1, "unreachable": 2, "pending": 3, "usage": 64}
+
+
+class DepRefused(MilestoneError):
+    """gds6 refused the prerequisites (400 unknown_prereq / order / cycle, a
+    move out of the milestone, an ended bundle): nothing was written,
+    neither on gds6 nor on the board. ``code`` is gds6's."""
+
+    def __init__(self, message: str, code: str = ""):
+        super().__init__(message)
+        self.code = code
+
+
+def _open_runs(exc) -> List[str]:
+    body = exc.body if isinstance(getattr(exc, "body", None), dict) else {}
+    out = []
+    for r in body.get("open_runs") or []:
+        out.append(str(r.get("run_id") or r.get("id") or r) if isinstance(r, dict) else str(r))
+    return [r for r in out if r]
+
+
+def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason: str,
+                   conn: dict, caller: str = "", request_id: str = "",
+                   client=planner_scheduler, opener=None) -> dict:
+    """``scope`` waits on ``blockers`` on the board and, for those with a
+    planner frame, in gds6 too (claunch-1spa0 C2). gds6 builds a design's
+    ``planned_scope`` from its own prerequisites, so one recorded on the
+    board alone leaves the design blind to it (sz-m1 ww7).
+
+    The frames go to gds6's move-after (merged into the scope's manual
+    ``after``), dry run first. gds6's refusal (400 unknown_prereq: the
+    prerequisite is in no milestone; 400 order: it is in a later one; 400
+    cycle), a dry run that moves the scope out of its milestone or finds its
+    bundle ended raises :class:`DepRefused` with nothing written anywhere --
+    which milestone a prerequisite may sit in is gds6's judgement alone. A 409
+    open_runs writes the board's dependencies, records
+    :data:`milestone.PREREQ_GDS6_PENDING` on the scope and answers ``gds6:
+    pending`` (run it again once the run is closed; C1 holds the design
+    meanwhile). Otherwise the real call, the board's dependencies and the
+    audit comment (``approved by`` :data:`DEP_RECORD`, so no discretion limit
+    counts it). An unreachable gds6 raises before anything is written.
+
+    Answers ``{scope, gds6: none|recorded|pending, added, frames, plain,
+    open_runs, answer}``."""
+    from .planner_http import Refused
+    board = milestone._snapshot(board)
+    reason = planner_scheduler.check_reason(reason)
+    caller = caller or planner_scheduler.caller_name()
+    tgt = target(board, name, scope)
+    row = tgt["row"]
+    if row.get("status") == "closed":
+        raise MilestoneError(f"{scope}: closed")
+    blockers = list(dict.fromkeys(str(b) for b in blockers if b))
+    if not blockers:
+        raise MilestoneError("dep add: name the issues the scope waits on")
+    if scope in blockers:
+        raise MilestoneError(f"{scope}: a scope does not wait on itself")
+    frames: Dict[str, str] = {}
+    plain: List[str] = []
+    milestone._prefetch(board, blockers)
+    for b in blockers:
+        brow = board.show(b)
+        f = milestone._frame_of(brow, name) or milestone._any_frame(brow)
+        if f and tgt["frame"]:
+            frames.setdefault(f, b)
+        else:
+            plain.append(b)
+    # A list row carries no edges (bd 1.3.4, claunch-apctp): show the scope.
+    have = set(_ids(board.show(scope)))
+    added = [b for b in blockers if b not in have]
+    out = {"scope": scope, "gds6": "none", "added": added, "frames": sorted(frames),
+           "plain": plain, "open_runs": [], "answer": None}
+    blocker_line = "- blockers: " + " ".join(frames.values())
+
+    def board_deps() -> list:
+        return [(f"dep add {scope} {b} -t blocks", lambda b=b: board.dep_add(scope, b))
+                for b in added]
+
+    def board_only(steps: list) -> None:
+        # No gds6 write precedes these: a failure is the board's alone.
+        for i, (label, run) in enumerate(steps):
+            try:
+                run()
+            except MilestoneError as exc:
+                raise MilestoneError(f"{exc} — not done: "
+                                     + "; ".join(lbl for lbl, _ in steps[i:])) from None
+
+    if not frames:
+        board_only(board_deps())
+        return out
+    rid = request_id or planner_scheduler.new_request_id(caller)
+    kw = {"caller": caller, "reason": reason}
+    if opener is not None:
+        kw["opener"] = opener
+    after = sorted(frames)
+
+    def send(**k):
+        return client.move_after(conn, tgt["frame"], after, **k, **kw)
+
+    def pending(exc) -> dict:
+        runs = _open_runs(exc)
+        text = "\n".join([
+            f"{milestone.PREREQ_GDS6_PENDING}: {scope} — 보드에는 선행 의존을 기록했고 gds6 는 "
+            f"열린 전달 실행({', '.join(runs) or '-'}) 때문에 거절했다(409 open_runs). 그 "
+            "사이 설계는 선행 대조(PREREQ MISMATCH)에서 막힌다. 실행이 닫히면 다시: "
+            f"`claunch milestone dep add {scope} {' '.join(frames.values())} --spec {name} "
+            "--reason ...`",
+            f"- caller: {caller}",
+            f"- reason: {reason}",
+            f"- frames: {' '.join(after)}",
+            blocker_line,
+        ])
+        board_only(board_deps() + [(f"comments add {scope} <pending>",
+                                    lambda: board.comment(scope, text))])
+        out.update(gds6="pending", open_runs=runs)
+        return out
+
+    try:
+        dry = send(request_id=f"{rid}:dry", dry_run=True)
+    except Refused as exc:
+        code = planner_scheduler.code_of(exc)
+        if exc.status == 409 and code == "open_runs":
+            return pending(exc)
+        raise DepRefused(f"gds6 refused the prerequisites ({exc.status} {code or '-'}): "
+                         f"{exc} — nothing written (board nor gds6)", code) from None
+    if milestone_changed(dry):
+        raise DepRefused("gds6's dry run moves the scope to another milestone — dep add "
+                         "only records prerequisites; nothing written", "milestone_changed")
+    if dry.get("source_ended"):
+        raise DepRefused(f"the scope's bundle has ended ({_line(dry.get('source_ended'))}) — "
+                         "nothing written", "ended")
+    try:
+        real = send(request_id=rid)
+    except Refused as exc:
+        if exc.status == 409 and planner_scheduler.code_of(exc) == "open_runs":
+            return pending(exc)   # a run opened between the dry run and the call
+        raise
+    effects = [f"dep+{b}" for b in added]
+    audit = audit_text(real, reason=reason, caller=caller, approved_by=DEP_RECORD,
+                       effects=effects)
+    steps = [(f"comments add {scope} <audit>", lambda: board.comment(scope, audit))]
+    steps += board_deps()
+    waited = milestone.pending_prereqs(milestone._comments(board, scope))
+    if waited:
+        done = "\n".join([f"{milestone.PREREQ_GDS6_RECORDED}: {scope} — gds6 가 선행을 받았다"
+                          f"({real.get('action_id') or '-'}).", blocker_line])
+        steps.append((f"comments add {scope} <recorded>", lambda: board.comment(scope, done)))
+    _apply(steps, real, audit, {"action": NONE, "effects": effects})
+    out.update(gds6="recorded", answer=real)
+    return out
+
+
+def retry_pending(board, name: str, scope: str, *, reason: str, conn: dict,
+                  caller: str = "", client=planner_scheduler, opener=None) -> Optional[dict]:
+    """After ``unlock abandon`` closed a scope's run: record the
+    prerequisites a :data:`milestone.PREREQ_GDS6_PENDING` left waiting, if
+    any (None when none wait). Never raises -- the abandon stands whatever
+    happens here; a failure is ``{error, code}`` in the answer, to report."""
+    try:
+        raw = board._board if isinstance(board, milestone._Snapshot) else board
+        waited = milestone.pending_prereqs(milestone._comments(raw, scope))
+        if not waited:
+            return None
+        return record_prereqs(raw, name, scope, waited, conn=conn, caller=caller,
+                              reason=f"unlock abandon 뒤 대기 중이던 선행 기록 — {reason}"[:500],
+                              client=client, opener=opener)
+    except Exception as exc:   # noqa: BLE001 -- the abandon is done; report, never undo
+        return {"scope": scope, "gds6": "failed", "error": str(exc),
+                "code": getattr(exc, "code", "") or ""}
 
 
 class BoardIncomplete(MilestoneError):

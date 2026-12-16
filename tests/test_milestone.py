@@ -829,7 +829,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
                      "decision", "hold", "adopt", "outside", "confirm", "worktree", "planner",
                      "build", "land", "freeze", "base", "gds6", "publish", "check",
-                     "request", "unlock", "workers", "reconcile", "verify",
+                     "request", "unlock", "dep", "workers", "reconcile", "verify",
                      "scope-checkout", "scope-prune"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 

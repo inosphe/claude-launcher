@@ -161,7 +161,7 @@ def test_the_gate_holds_the_design_and_says_what_to_do(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert out.startswith(f"{milestone.PREREQ_MISMATCH}: s1")
     assert "보드에만 있는 선행: s2(s2)" in out
-    assert "unlock move-after s1" in out and "--after s2" in out
+    assert f"claunch milestone dep add s1 s2 --spec {NAME} --reason" in out
     assert "gds6 에만 있는 선행: s3(s3)" in out
     assert "claunch beads dep add s1 <선행 이슈> -t blocks" in out
     # recorded on the scope, once per distinct text
@@ -186,3 +186,71 @@ def test_the_design_verb_sends_nothing_to_gds6_on_a_mismatch(monkeypatch, capsys
     # agreeing prerequisites: the call goes out as before
     _serve(monkeypatch, _answer([_pred("s2")]))
     assert args.func(args) == 0 and len(sent) == 1
+
+
+# --------------------------------------------------------------------------- #
+# C3: a scope blocked by an open issue outside the milestone says so
+# --------------------------------------------------------------------------- #
+
+def _outside(b, sid="s1", status="open"):
+    b.add("o1", parent=None, ref="spec:other-m2:fx", status=status)
+    b.rows[sid]["blocked_by"] = ["o1"]
+
+
+def test_a_scope_waiting_outside_the_milestone_names_its_prerequisite(monkeypatch):
+    b = _board()
+    _outside(b)
+    _serve(monkeypatch, _answer([]))
+    st = milestone.state(b, NAME, concurrency=3)
+    assert "s1" in st["blocked"] and "s1" not in st["ready"]
+    why = st["blocked_kinds"]["s1"]
+    assert why["kind"] == milestone.BLOCKED_OUTSIDE
+    assert why["prereqs"] == [{"issue": "o1", "spec": "other-m2", "frame": "fx",
+                               "status": "open"}]
+    assert why["text"] == "선행이 이 마일스톤의 범위가 아니다: o1@other-m2 (fx) [open]"
+    assert b.writes() == []
+
+
+def test_assign_refuses_it_with_the_reason_and_the_moves(monkeypatch):
+    b = _board()
+    _outside(b)
+    _serve(monkeypatch, _answer([]))
+    with pytest.raises(milestone.MilestoneError) as exc:
+        milestone.assign(b, NAME, "s1", "w1", concurrency=3)
+    text = str(exc.value)
+    assert text.startswith(f"{milestone.BLOCKED_OUTSIDE_NOTE}: s1 — 선행이 이 마일스톤의")
+    assert "unlock move-after s1 --milestone" in text
+    assert "claunch beads dep remove s1 <선행 이슈>" in text
+    assert b.rows["s1"]["comments"] == [text]
+    assert b.rows["s1"]["assignee"] is None
+    with pytest.raises(milestone.MilestoneError):
+        milestone.assign(b, NAME, "s1", "w1", concurrency=3)
+    assert b.rows["s1"]["comments"] == [text]          # once per distinct text
+
+
+def test_a_closed_outside_prerequisite_blocks_nothing(monkeypatch):
+    b = _board()
+    _outside(b, status="closed")
+    _serve(monkeypatch, _answer([]))
+    st = milestone.state(b, NAME, concurrency=3)
+    assert "s1" in st["ready"] and "s1" not in st["blocked_kinds"]
+
+
+def test_a_prerequisite_inside_the_milestone_gets_no_reason(monkeypatch):
+    b = _board(s1=["s2"])
+    _serve(monkeypatch, _answer([]))
+    st = milestone.state(b, NAME, concurrency=3)
+    assert "s1" in st["blocked"] and "s1" not in st["blocked_kinds"]
+    with pytest.raises(milestone.MilestoneError, match="s1: not ready"):
+        milestone.assign(b, NAME, "s1", "w1", concurrency=3)
+
+
+def test_readers_that_decide_no_assignment_skip_the_outside_read(monkeypatch):
+    b = _board()
+    _outside(b)
+    _serve(monkeypatch, _answer([]))
+    shown = []
+    real = b.show
+    b.show = lambda iid: shown.append(iid) or real(iid)
+    st = milestone.state(b, NAME, concurrency=3, prereq=milestone.PREREQ_NOT_READ)
+    assert "s1" not in st["blocked_kinds"] and "o1" not in shown
