@@ -331,6 +331,16 @@ def evaluate(
         view["state"] = "stopped"
         view["reason"] = "cache estimated expired: last model activity is older than the TTL"
         return view
+    if (last_activity is not None and last_ping is not None
+            and last_ping > last_activity and now - last_ping >= interval
+            and now - last_activity > ttl_s):
+        # The last ping was delivered a whole interval ago and no model
+        # activity followed it: the input did not start a turn, so the cache
+        # was not refreshed. Counting that ping as activity would keep
+        # re-arming the anchor and the emergency stop would never fire.
+        view["state"] = "stopped"
+        view["reason"] = "cache estimated expired: the last ping got no model activity"
+        return view
     view["state"] = "on"
     if anchor is not None:
         view["next_ping_at"] = anchor + interval

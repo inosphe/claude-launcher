@@ -153,9 +153,18 @@ def test_timer_keeps_warm_until_it_ends_and_uses_the_1h_interval():
 def test_cache_estimated_expired_stops_keep_warm():
     view = _eval(timer_until=NOW + 600, last_activity=NOW - 301)
     assert view["state"] == "stopped" and not view["due"]
-    # A recent ping still counts as activity that kept the cache.
+    # A recent ping still counts as activity that kept the cache while its
+    # answer may not be in the transcript yet.
+    view = _eval(timer_until=NOW + 600, last_activity=NOW - 320, last_ping=NOW - 20)
+    assert view["state"] == "on" and not view["due"]
+    # A ping one interval old with no model activity after it did not start a
+    # turn: keep-warm stops instead of pinging again forever.
     view = _eval(timer_until=NOW + 600, last_activity=NOW - 5000, last_ping=NOW - 280)
-    assert view["state"] == "on" and view["due"]
+    assert view["state"] == "stopped" and not view["due"]
+    assert "no model activity" in view["reason"]
+    # The answered ping (activity after it) keeps it on.
+    view = _eval(timer_until=NOW + 600, last_activity=NOW - 275, last_ping=NOW - 280)
+    assert view["state"] == "on"
 
 
 def test_unknown_activity_waits_one_interval_from_arming():

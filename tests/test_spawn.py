@@ -1770,3 +1770,11 @@ def test_child_window_keepwarm_travels_only_when_asked():
     assert child["window_keepwarm"] is True
     child = spawn.check(_policy(), {"window_keepwarm": False}, parent=PARENT, depth=0)
     assert child["window_keepwarm"] is False
+    # A string "off"/"false" stays off (bool("false") would be True).
+    for text in ("off", "false", "0"):
+        child = spawn.check(_policy(), {"window_keepwarm": text}, parent=PARENT, depth=0)
+        assert child["window_keepwarm"] is False, text
+    child = spawn.check(_policy(), {"window_keepwarm": "on"}, parent=PARENT, depth=0)
+    assert child["window_keepwarm"] is True
+    with pytest.raises(ValueError, match="window_keepwarm"):
+        spawn.check(_policy(), {"window_keepwarm": "maybe"}, parent=PARENT, depth=0)
