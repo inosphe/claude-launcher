@@ -65,7 +65,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from .. import parent_ref, store
 from ..cflow import engine as cflow_engine, landing as cflow_landing, model as cflow_model, state as cflow_state
 from ..cflow2 import runtime as cflow2_runtime, store as cflow2_store
-from . import actors, briefing, instance_manifest, landing_route, pools, restart_notice, session_fault, session_procs, status_checks
+from . import actors, briefing, instance_manifest, landing_route, pools, restart_hold, restart_notice, session_fault, session_procs, status_checks
 from . import paths as daemon_paths
 from . import reminder_cadence
 from .session import STATUS_BUSY, STATUS_IDLE, delivery_wake
@@ -2160,6 +2160,8 @@ class RestartClock:
         self.boot_id = boot_id
         self.poll = poll
         self._task: Optional[asyncio.Task] = None
+        #: Restarts waiting on a restart hold, each in its own task.
+        self._held: set = set()
 
     def start(self) -> None:
         if self._task is None:
@@ -2167,6 +2169,8 @@ class RestartClock:
 
     async def shutdown(self) -> None:
         task, self._task = self._task, None
+        for held in list(self._held):
+            held.cancel()
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2181,19 +2185,46 @@ class RestartClock:
                     await self._deliver(cwd, scope, restart_started_block(action))
                     if action["kind"] != "run":
                         continue
-                    result = await asyncio.to_thread(self._execute, cwd, action, scope)
-                    recorded = await asyncio.to_thread(
-                        cflow_engine.complete_restart,
-                        cwd=cwd, scope=scope, step_id=action["step"],
-                        visit=action["visit"], exit_code=result["exit_code"],
-                        output=result["output"],
-                    )
-                    if recorded:
-                        await self._deliver(cwd, scope, restart_finished_block(recorded))
+                    # A restart hold (claunch-uvm1o) parks the restart in its
+                    # own task, so the wait holds up neither this loop nor a
+                    # worker thread; without one it runs inline, as before.
+                    if restart_hold.hold_until() is not None:
+                        task = asyncio.get_running_loop().create_task(
+                            self._perform(cwd, scope, action))
+                        self._held.add(task)
+                        task.add_done_callback(self._held.discard)
+                        continue
+                    await self._perform(cwd, scope, action)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("cflow restart clock tick failed")
+
+    async def _perform(self, cwd: str, scope: str, action: dict) -> None:
+        """Run one claimed restart once no hold stands, and record it."""
+        key = f"v1:{cwd}:{scope}:{action.get('step')}:{action.get('visit')}"
+
+        async def execute() -> dict:
+            return await asyncio.to_thread(self._execute, cwd, action, scope)
+
+        def told(until: float) -> None:
+            asyncio.get_running_loop().create_task(
+                self._deliver(cwd, scope, restart_hold.hold_block(action, until)))
+
+        try:
+            result = await restart_hold.run_after_hold(key, execute, on_hold=told)
+            recorded = await asyncio.to_thread(
+                cflow_engine.complete_restart,
+                cwd=cwd, scope=scope, step_id=action["step"],
+                visit=action["visit"], exit_code=result["exit_code"],
+                output=result["output"],
+            )
+            if recorded:
+                await self._deliver(cwd, scope, restart_finished_block(recorded))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("cflow restart %s/%s failed", cwd, scope)
 
     def scan(self) -> List[Tuple[str, str, dict]]:
         actions: List[Tuple[str, str, dict]] = []

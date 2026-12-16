@@ -2993,9 +2993,24 @@ class Cflow2Clock:
             loop.create_task(self._restart_task(cwd, scope, action))
 
     async def _restart_task(self, cwd: str, scope: str, action: Dict[str, Any]) -> None:
+        """Run one claimed restart once no restart hold stands
+        (:mod:`.restart_hold`, claunch-uvm1o). The wait is on the event loop,
+        not in a worker thread, so a held restart holds nothing else up."""
+        from . import restart_hold
+
+        key = f"v2:{cwd}:{scope}:{action.get('node') or action.get('step')}:{action.get('token')}"
+        driver = str(action.get("driver") or _name(scope))
+
+        def told(until: float) -> None:
+            self._deliver(cwd, driver, restart_hold.hold_block(action, until))
+
+        async def execute() -> Dict[str, Any]:
+            return await asyncio.to_thread(self.run_restart_command, cwd, scope, action)
+
         try:
-            for c, name, text in await asyncio.to_thread(self.perform_restart, cwd, scope,
-                                                         action):
+            result = await restart_hold.run_after_hold(key, execute, on_hold=told)
+            for c, name, text in await asyncio.to_thread(self.record_restart, cwd, scope,
+                                                         action, result):
                 self._deliver(c, name, text)
         except Exception:  # noqa: BLE001 - one restart must not stop the clock
             log.exception("cflow2 restart %s/%s failed", cwd, scope)
@@ -3004,6 +3019,12 @@ class Cflow2Clock:
         """Run one claimed restart and record it. Blocking. The command runs
         with the driver's ``CLAUNCH_SESSION`` and the RestartClock marker so
         a managed run's restart goes through the web UI's approval gate."""
+        return self.record_restart(cwd, scope, action,
+                                   self.run_restart_command(cwd, scope, action))
+
+    def run_restart_command(self, cwd: str, scope: str,
+                            action: Dict[str, Any]) -> Dict[str, Any]:
+        """The command half of :meth:`perform_restart`: its result, unrecorded."""
         session = str(action.get("driver") or _name(scope))
         runner = self.restart_runner
         if runner is None:
@@ -3017,6 +3038,11 @@ class Cflow2Clock:
             # until a daemon restart marks it interrupted
             log.exception("cflow2 restart runner raised %s/%s", cwd, scope)
             result = {"exit_code": None, "output": f"restart runner raised: {exc!r}"}
+        return result
+
+    def record_restart(self, cwd: str, scope: str, action: Dict[str, Any],
+                       result: Dict[str, Any]) -> List[Notice]:
+        """The record half of :meth:`perform_restart`."""
         done = runtime.complete_restart(str(action.get("instance")), str(action.get("token")),
                                         result.get("exit_code"), str(result.get("output") or ""),
                                         cwd=cwd, scope=scope)

@@ -705,6 +705,11 @@ DAEMON_DEFAULTS = {
     # daemon/restart_gate.py). Seconds. Read when the daemon constructs its
     # gate, i.e. at daemon start, like 'shell' below.
     "restart_approval_timeout": 300.0,
+    # How far ahead a restart hold (``claunch daemon restart-hold --until``,
+    # daemon/restart_hold.py, claunch-uvm1o) may reach, in minutes: from now,
+    # and from the first hold of a series that holds keep extending. Read on
+    # every hold and every judgement; 1 to 1440, anything else reads as 120.
+    "restart_hold_max": 120.0,
     # How long a leader's request to move a child session's cflow run waits
     # on the web UI's approval before it counts as approved and the move is
     # applied (see daemon/goto_gate.py). Seconds; same start-time wiring as

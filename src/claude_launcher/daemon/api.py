@@ -143,7 +143,7 @@ from . import flow_nudge
 from . import spawn_gate
 from . import spawn_delegation
 from . import reposync_agent, reposync_pause
-from . import host_code, list_profile, pi_continue, profiling, restart_gate
+from . import host_code, list_profile, pi_continue, profiling, restart_gate, restart_hold
 from . import restart_notice
 from .harness import PI_HARNESS, HarnessError, SessionDef, carries_opening, check_kind
 from . import score_goal
@@ -697,7 +697,7 @@ async def error_middleware(request: web.Request, handler):
             resp.headers["Retry-After"] = str(int(exc.retry_after))
         return resp
     except (SessionGone, MeshConflict, LockBusy, KeyboardHeld, restart_gate.GateBusy,
-            goto_gate.GateBusy, resume_gate.GateBusy) as exc:
+            restart_gate.GateHeld, goto_gate.GateBusy, resume_gate.GateBusy) as exc:
         # LockBusy is transient by construction (the other writer is mid-
         # transition), so it gets a retryable status, not a flat 400.
         # KeyboardHeld is transient in the same way, and for the most human
@@ -1772,6 +1772,12 @@ def build_app(
     r.add_post("/api/daemon/restart-request/approve", h_restart_request_approve)
     r.add_post("/api/daemon/restart-request/reject", h_restart_request_reject)
     r.add_post("/api/daemon/restart-request/extend", h_restart_request_extend)
+    # The restart hold (claunch-uvm1o): the record, putting one up, releasing
+    # one's own, and the card's person-only "restart now".
+    r.add_get("/api/daemon/restart-hold", h_restart_hold_get)
+    r.add_post("/api/daemon/restart-hold", h_restart_hold_put)
+    r.add_delete("/api/daemon/restart-hold", h_restart_hold_delete)
+    r.add_post("/api/daemon/restart-hold/override", h_restart_hold_override)
     r.add_get("/api/profiles", h_profiles)
     # The key pool a session's launch reads (claunch-wllke.1): the modal's
     # list. Masks only — see h_profile_keys.
@@ -4840,6 +4846,73 @@ async def h_restart_request_extend(request: web.Request) -> web.Response:
     if record is None:
         return json_error(409, "no pending restart request")
     return json_response({"ok": True, "extended": True, "request": record})
+
+
+# --------------------------------------------------------------------- #
+# restart hold (claunch-uvm1o)
+# --------------------------------------------------------------------- #
+async def h_restart_hold_get(request: web.Request) -> web.Response:
+    """The restart hold as it stands: polled by the dashboard's hold card
+    (the notification channel) and read by ``claunch daemon restart-hold``."""
+    return json_response({"hold": await asyncio.to_thread(restart_hold.status)})
+
+
+async def h_restart_hold_put(request: web.Request) -> web.Response:
+    """Put up one hold: ``{until, reason, session?}``. ``until`` is what the
+    CLI's ``--until`` takes (``+90m``, an ISO time). An agent holds in its own
+    name; the answer carries the end the cap actually allows."""
+    body = await _json_body(request)
+    if not isinstance(body, dict):
+        return json_error(400, "body must be a JSON object")
+    actor = actors.from_request(request)
+    session = str(body.get("session") or "").strip()
+    if actor.get("kind") == actors.AGENT:
+        name = str(actor.get("name") or "")
+        if session and name and session != name:
+            return json_error(403, f"{name} cannot put up a hold in {session}'s name")
+        session = session or name
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return json_error(400, "reason must be a string")
+    try:
+        until = restart_hold.parse_until(str(body.get("until") or ""))
+        doc = await asyncio.to_thread(restart_hold.add, until, reason or "", session)
+    except restart_hold.HoldRefused as exc:
+        return json_error(exc.status, str(exc))
+    return json_response({"ok": True, "hold": doc})
+
+
+async def h_restart_hold_delete(request: web.Request) -> web.Response:
+    """``--release``: an agent removes its own holds and nobody else's; a
+    person (no agent declared) removes every hold."""
+    actor = actors.from_request(request)
+    mine: Optional[str] = None
+    if actor.get("kind") == actors.AGENT:
+        mine = str(actor.get("name") or "")
+        if not mine:
+            return json_error(403, "an agent must name itself to release a hold")
+    removed = await asyncio.to_thread(restart_hold.release, mine)
+    if not removed and mine is not None and await asyncio.to_thread(restart_hold.holders):
+        return json_error(
+            403, f"{mine} holds nothing here: only the session that put a hold up, "
+                 "or a person, may release it")
+    return json_response({"ok": True, "released": removed,
+                          "hold": await asyncio.to_thread(restart_hold.status)})
+
+
+async def h_restart_hold_override(request: web.Request) -> web.Response:
+    """The hold card's "무시하고 지금 재기동": a person's restart. The
+    dashboard's login cookie only -- a bearer token is how a shell and an
+    agent call the API, and no agent path past a hold exists (the same rule
+    as the PR merge, h_pr_merge). Every hold and deferral goes, and the
+    restart goes out exactly as the web Restart button's does."""
+    if request.get(actors.AUTH_VIA_KEY) != actors.AUTH_COOKIE:
+        return json_error(403, "the restart hold is overridden from the dashboard only: "
+                               "a person presses the card's button")
+    resp = await h_daemon_restart(request)
+    if resp.status == 200:
+        await asyncio.to_thread(restart_hold.override)
+    return resp
 
 
 class _EffortSource:

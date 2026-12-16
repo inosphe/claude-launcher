@@ -125,6 +125,24 @@ class GateBusy(Exception):
     """A restart request is already pending; the gate takes one at a time."""
 
 
+class GateHeld(Exception):
+    """A restart hold stands (:mod:`restart_hold`, claunch-uvm1o): an agent's
+    restart request is refused until it ends. A person's own restart (the
+    shell, the web button, the hold card's "restart now") is not gated."""
+
+    status = 409
+
+
+def _hold_until() -> Optional[float]:
+    """The standing hold's end, or None; an unreadable hold is none."""
+    try:
+        from . import restart_hold
+
+        return restart_hold.hold_until()
+    except Exception:  # noqa: BLE001 -- a hold that cannot be read holds nothing
+        return None
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -221,6 +239,15 @@ class RestartGate:
             raise GateBusy(
                 f"a restart request from {self.record.get('session') or '?'} is "
                 f"already pending"
+            )
+        held = _hold_until()
+        if held is not None:
+            from . import restart_hold
+
+            raise GateHeld(
+                f"a restart hold stands until {restart_hold.iso(held)} "
+                f"(claunch daemon restart-hold); the restart is refused until "
+                f"it ends. A workflow restart waits for it by itself"
             )
         now = _now()
         self.record = {
@@ -365,6 +392,18 @@ class RestartGate:
         the handle, so in practice this is the only caller that can arrive
         here)."""
         if self.record is not None and self.record["id"] == request_id:
+            # A hold put up after the request was filed (claunch-uvm1o): the
+            # clock does not approve past it. It looks again when the hold
+            # ends; a person may still answer the card meanwhile.
+            held = _hold_until()
+            if held is not None and self.record.get("status") == "pending":
+                wait = max(1.0, held - _now().timestamp() + 1.0)
+                self._clear_timer()
+                self.record["held_until"] = datetime.fromtimestamp(
+                    held, timezone.utc).isoformat(timespec="milliseconds")
+                self._timer = asyncio.get_running_loop().call_later(
+                    wait, self._on_timeout, request_id)
+                return
             try:
                 self.approve(decided_by="timeout")
             except (StaleHost, ConfigMissing) as exc:
