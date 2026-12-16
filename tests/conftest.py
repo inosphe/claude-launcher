@@ -518,6 +518,13 @@ def home(tmp_path, monkeypatch):
     # absolute path: left set from the developer's shell, a test's checkouts
     # would land in that real directory (claunch-t9ska.3).
     monkeypatch.delenv("CLAUNCH_WORKTREE_DIR", raising=False)
+    # mcp_surface.resolve_surface reads these two from the environment: a
+    # session with tool search off (or an explicit eco surface) exports them,
+    # and pytest started from that session would see the MCP server offer the
+    # eco surface instead of the full toolsets (claunch-5yxha). A test that
+    # wants a surface sets them itself.
+    monkeypatch.delenv("ENABLE_TOOL_SEARCH", raising=False)
+    monkeypatch.delenv("CLAUNCH_MCP_SURFACE", raising=False)
     # Harness availability is remembered per process (a miss for 30 s). A test
     # that asked about `pi` earlier in the same xdist worker leaves a miss that
     # hides the `shutil.which` patch of a later one (claunch-qpl.1.1).
