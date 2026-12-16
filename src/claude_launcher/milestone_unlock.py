@@ -490,7 +490,7 @@ def _open_runs(exc) -> List[str]:
 
 def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason: str,
                    conn: dict, caller: str = "", request_id: str = "",
-                   client=planner_scheduler, opener=None) -> dict:
+                   client=planner_scheduler, opener=None, guard=None) -> dict:
     """``scope`` waits on ``blockers`` on the board and, for those with a
     planner frame, in gds6 too (claunch-1spa0 C2). gds6 builds a design's
     ``planned_scope`` from its own prerequisites, so one recorded on the
@@ -519,6 +519,11 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
     refusal (400 bad_*, 404 not_in_milestone) writes nothing. A frameless
     scope of this milestone (``frameless``) raises :class:`DepRefused`
     (``scope_without_frame``) with nothing written.
+
+    ``guard(dry)``, when given, reads the move-after dry run's answer before
+    any write and may raise :class:`DepRefused` to write nothing (``dep
+    sync`` skips a scope gds6 would pull forward, claunch-6dyse); ``dep
+    add`` passes none.
 
     Answers ``{scope, gds6: none|recorded|unchanged|pending, added, frames,
     plain, external, open_runs, answer}``; ``external`` rows are ``{issue,
@@ -668,6 +673,8 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
     if dry.get("source_ended"):
         raise DepRefused(f"the scope's bundle has ended ({_line(dry.get('source_ended'))}) — "
                          "nothing written", "ended")
+    if guard is not None:
+        guard(dry)
     try:
         real = send(request_id=rid)
     except Refused as exc:
