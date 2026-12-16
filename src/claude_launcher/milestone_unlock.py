@@ -353,7 +353,7 @@ def act(board, name: str, op: str, scope: str, *, reason: str, conn: dict,
     if op not in OPS:
         raise MilestoneError(f"unlock: unknown op {op!r} ({', '.join(OPS)})")
     reason = planner_scheduler.check_reason(reason)
-    caller = caller or planner_scheduler.caller_name()
+    caller = caller or planner_scheduler.caller_name(conn.get("session") or "")
     tgt = target(board, name, scope)
     row = tgt["row"]
     if row.get("status") == "closed":
@@ -526,7 +526,7 @@ def record_prereqs(board, name: str, scope: str, blockers: List[str], *, reason:
     from .planner_http import Refused
     board = milestone._snapshot(board)
     reason = planner_scheduler.check_reason(reason)
-    caller = caller or planner_scheduler.caller_name()
+    caller = caller or planner_scheduler.caller_name(conn.get("session") or "")
     tgt = target(board, name, scope)
     row = tgt["row"]
     if row.get("status") == "closed":
@@ -1191,7 +1191,7 @@ def revert(board, name: str, action_id: str, *, reason: str, conn: dict,
     (no assignee restored) and its ``moved`` label comes off."""
     board = milestone._snapshot(board)
     reason = planner_scheduler.check_reason(reason)
-    caller = caller or planner_scheduler.caller_name()
+    caller = caller or planner_scheduler.caller_name(conn.get("session") or "")
     scope, rec = _find(board, name, action_id)
     if rec["reverted"]:
         raise MilestoneError(f"{action_id}: already reverted")

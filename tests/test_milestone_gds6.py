@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.server
 import json
 import threading
+import urllib.error
 
 import pytest
 
@@ -1621,3 +1622,171 @@ def test_resources_sends_the_same_bearer_header_as_the_other_ops(monkeypatch):
     assert code == 0
     assert seen.reqs[0].get_header("Authorization") == "Bearer tok-1"
     assert seen.reqs[0].full_url.endswith("/w/ws%20one/api/resource-needs/unsecured")
+
+
+# ------------------------------------------- resources --ensure (claunch-0136j)
+# The fake answers in the shapes of gds6 7521e10e: POST /api/catalog/ensure
+# (server.ts; fresh 200, started/joined 202, skipped 200) and GET
+# /api/catalog/status (last, measuring, last_error).
+
+def _unsecured(n):
+    return {**RESOURCES, "counts": {**RESOURCES["counts"], "unsecured": n}}
+
+
+JOB = {"started_at": "2026-12-16T05:00:00.000Z", "triggers": ["scheduler"], "measure": "full"}
+LAST = {"catalog_id": "c2", "finished_at": "2026-12-16T05:20:00.000Z",
+        "measured_ref": "milestone/M1", "measured_sha": "c" * 40}
+
+
+def _ensure(fake, **opts):
+    return _go("resources", _planner(fake.url), ensure=True, **opts)
+
+
+def test_ensure_fresh_measures_nothing_and_says_so(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (200, {"ok": True, "state": "fresh", "measuring": None,
+                                                  "last_error": None}))
+    code, out, err = _ensure(fake, json=True)
+    rec = json.loads(out[0])
+    assert (code, err) == (0, [])
+    assert rec["state"] == "fresh" and rec["fresh"] is True and rec["result"] == "fresh"
+    assert rec["unsecured"] == {"before": 2, "after": None}
+    assert [p for p in fake.paths() if p[0] == "POST"] == [("POST", "/api/catalog/ensure")]
+    assert fake.seen[1][2] == {"trigger": "scheduler"}
+
+
+def test_ensure_without_waiting_leaves_the_result_unconfirmed(fake):
+    """s1433: a run that did not wait prints 'started, result unconfirmed' and
+    no after value -- the count before is never shown as the count after."""
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (202, {"ok": True, "state": "started", "measuring": JOB,
+                                                  "last_error": None}))
+    code, out, err = _ensure(fake)
+    assert (code, err) == (0, [])
+    assert out[-1] == milestone_gds6.ENSURE_UNCONFIRMED == "실측 시작됨 — 결과 미확인"
+    assert not any("→" in line for line in out)
+    code, out, _ = _ensure(fake, json=True)
+    rec = json.loads(out[0])
+    assert rec["result"] == "unconfirmed" and rec["waited"] is False
+    assert rec["unsecured"] == {"before": 2, "after": None}
+    assert rec["finished_at"] is None and rec["measured_sha"] is None
+    assert ("GET", "/api/catalog/status") not in fake.paths()
+
+
+def test_ensure_waits_for_the_measurement_and_reports_before_and_after(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(5)), (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (202, {"ok": True, "state": "joined", "measuring": JOB,
+                                                  "last_error": None}))
+    fake.on("GET", "/api/catalog/status",
+            (200, {"ok": True, "measuring": JOB, "last": None, "last_error": None}),
+            (200, {"ok": True, "measuring": None, "last": LAST, "last_error": None}))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0)
+    assert (code, err) == (0, [])
+    text = "\n".join(out)
+    assert "합류(joined)" in text and "2026-12-16T05:20:00.000Z" in text
+    assert "milestone/M1@" + "c" * 12 in text and "미확보 5 → 2" in text
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(5)), (200, _unsecured(2)))
+    fake.on("GET", "/api/catalog/status",
+            (200, {"ok": True, "measuring": None, "last": LAST, "last_error": None}))
+    rec = json.loads(_ensure(fake, ensure_wait=60, poll=0, json=True)[1][0])
+    assert rec["result"] == "measured" and rec["unsecured"] == {"before": 5, "after": 2}
+    assert rec["measured_sha"] == "c" * 40 and rec["catalog_id"] == "c2"
+
+
+def test_ensure_a_wait_that_runs_out_is_exit_5_and_unconfirmed(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (202, {"ok": True, "state": "started", "measuring": JOB}))
+    fake.on("GET", "/api/catalog/status", (200, {"ok": True, "measuring": JOB, "last": LAST}))
+    # The clock is resources_ensure's own argument: patching time.monotonic
+    # would move every timeout in the process, the HTTP calls' included.
+    ticks = iter(range(0, 1000, 10))
+    out, err, slept = [], [], []
+    conn = milestone_gds6.connection(_planner(fake.url))
+    code = milestone_gds6.resources_ensure(conn, out.append, err.append, as_json=True,
+                                           wait_timeout=25, poll=1, clock=lambda: next(ticks),
+                                           sleep=slept.append)
+    assert slept and set(slept) == {1}
+    rec = json.loads(out[0])
+    assert code == planner_http.EXIT["timeout"] == 5
+    assert rec["result"] == "timeout" and rec["unsecured"]["after"] is None
+    assert rec["finished_at"] is None   # the last measurement is an older one
+
+
+def test_ensure_a_measurement_that_failed_is_exit_1_with_the_reason(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (202, {"ok": True, "state": "started", "measuring": JOB}))
+    fake.on("GET", "/api/catalog/status", (200, {
+        "ok": True, "measuring": None, "last": LAST,
+        "last_error": {"at": "2026-12-16T05:03:00.000Z", "triggers": ["scheduler"],
+                       "message": "commandlet exited 3"}}))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0)
+    assert code == 1 and "commandlet exited 3" in err[0]
+
+
+def test_ensure_skipped_is_exit_1_with_gds6s_reason(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (200, {"ok": True, "state": "skipped",
+                                                  "reason": "no engine root"}))
+    code, out, err = _ensure(fake)
+    assert code == 1 and "no engine root" in err[0]
+
+
+def test_ensure_tells_4xx_5xx_and_no_answer_apart(fake):
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (403, {"error": "no"}))
+    assert _ensure(fake)[0] == 1
+    fake.on("POST", "/api/catalog/ensure", (500, {"error": "boom"}))
+    code, out, err = _ensure(fake, json=True)
+    assert code == milestone_gds6.EXIT_SERVER_ERROR == 12
+    assert "boom" in err[0] and json.loads(out[0])["result"] == "server_error"
+    assert _go("resources", _planner("http://127.0.0.1:1"), ensure=True)[0] == 2
+
+
+def test_ensure_exit_12_is_no_other_milestone_commands_code():
+    from claude_launcher import milestone
+    others = set(planner_http.EXIT.values()) | {
+        milestone_gds6.EXIT_SPEC_CONFLICT, 9, milestone_gds6.EXIT_DECISION_CONFLICT,
+        milestone.EXIT_PREREQ_MISMATCH}
+    assert milestone_gds6.EXIT_SERVER_ERROR not in others
+
+
+def test_ensure_an_older_gds6_without_the_unsecured_list_still_measures(fake):
+    fake.on("POST", "/api/catalog/ensure", (200, {"ok": True, "state": "fresh"}))
+    code, out, _ = _ensure(fake, json=True)
+    assert code == 0 and json.loads(out[0])["unsecured"] == {"before": None, "after": None}
+
+
+def test_ensure_carries_the_sessions_header_equal_to_the_scheduler_caller(monkeypatch):
+    """The px83d gateway: a session's --ensure sends X-Gds6-Session equal to
+    the caller string the scheduler writes with; a person's shell sends none."""
+    seen = []
+
+    def opener(req, timeout):
+        seen.append((req.get_method(), req.full_url,
+                     req.get_header(planner_http.SESSION_HEADER.capitalize())))
+        raise urllib.error.URLError("stop here")
+    for session in ("s9", ""):
+        out, err = [], []
+        milestone_gds6.run("resources", _planner("http://gds6.invalid"), {"ensure": True},
+                           out.append, err.append, opener=opener, session=session)
+    assert seen[0][2] == planner_scheduler.caller_name("s9") == "claunch:s9"
+    assert seen[-1][2] is None
+
+
+def test_ensure_has_no_forced_measurement():
+    """forced (measure even when current) is a person's button in gds6."""
+    from claude_launcher import cli
+    parser = cli.build_parser()
+    ok = parser.parse_args(["milestone", "gds6", "resources", "--spec", "s", "--ensure", "--wait", "1800"])
+    assert (ok.ensure, ok.ensure_wait) == (True, 1800.0)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["milestone", "gds6", "resources", "--spec", "s", "--ensure", "--force"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["milestone", "gds6", "resources", "--spec", "s", "--ensure", "--forced"])
+    with pytest.raises(ValueError):
+        milestone_gds6.call("http://127.0.0.1:1", "w", "POST", "/api/catalog")
+
+
+def test_ensure_and_wait_belong_to_resources(fake):
+    assert _go("status", _planner(fake.url), run="r", ensure=True)[0] == 64
+    assert _go("resources", _planner(fake.url), ensure_wait=5)[0] == 64
