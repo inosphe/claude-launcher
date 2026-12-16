@@ -29,6 +29,7 @@ when the stamp the last setup left no longer holds.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import subprocess
@@ -90,6 +91,9 @@ class Slot:
 
 # ---- the slot's checkout ---------------------------------------------------- #
 
+log = logging.getLogger(__name__)
+
+
 def _common_dir(path: Path) -> Optional[Path]:
     try:
         out = reposync.git(str(path), "rev-parse", "--git-common-dir")
@@ -119,8 +123,12 @@ def _remove_tree(path: Path) -> bool:
 
     for _ in range(25 if os.name == "nt" else 1):
         done = worktree_remove.delete_directory(path)
-        if done.get("nested") and _remove_slot_checkout(path, done["nested"]):
+        if done.get("nested"):
+            if not _remove_slot_checkout(path, done["nested"]):
+                return False  # a worktree stays inside: refused, not held
             done = worktree_remove.delete_directory(path)
+            if done.get("nested"):
+                return False
         if not os.path.lexists(path):
             return True
         if links.classify(path) != links.DIR or links.classify(path / ".git") != links.MISSING:
@@ -138,13 +146,21 @@ def _remove_slot_checkout(slot_dir: Path, nested: List[str]) -> bool:
 
     checkout = slot_dir / CHECKOUT
     want = os.path.normcase(os.path.abspath(str(checkout)))
-    if want not in {os.path.normcase(os.path.abspath(p)) for p in nested}:
+    others = [p for p in nested if os.path.normcase(os.path.abspath(p)) != want]
+    if others:
+        log.warning("%s stays: it holds a worktree that is not the slot's checkout: %s",
+                    slot_dir, ", ".join(others))
         return False
     common = _common_dir(checkout)
     if common is None or common.name != ".git":
+        log.warning("%s stays: its checkout names no repository to remove it from", slot_dir)
         return False
     done = worktree_remove.remove(str(common.parent), checkout, explicit=True, force=True)
-    return done["state"] == worktree_remove.REMOVED
+    if done["state"] != worktree_remove.REMOVED:
+        log.warning("%s stays: its checkout was %s (%s): %s", slot_dir, done["state"],
+                    done["code"], done["reason"])
+        return False
+    return True
 
 
 def _remove_foreign(checkout: Path) -> bool:

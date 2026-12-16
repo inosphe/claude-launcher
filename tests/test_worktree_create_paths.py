@@ -148,6 +148,30 @@ def test_test_exec_checkout_and_workdir_go_and_the_junction_target_stays(repo, s
     _survived(source)
 
 
+def test_a_slot_whose_checkout_is_kept_stays_with_its_files(repo, tmp_path, caplog):
+    """The slot's checkout taken as a worktree is kept (here: another
+    session owns it): the walk that follows still never enters it, so its
+    unsaved file and registration stay, and the log says why
+    (claunch-t9ska.12, s1433 msg-cd3c0b8b2799)."""
+    import logging
+
+    slot = tmp_path / "slots" / "ws" / "1"
+    checkout = slot / worker_slots.CHECKOUT
+    test_exec.add_detached(str(repo), checkout, git("rev-parse", "HEAD", cwd=repo))
+    admin = worktree_remove._admin(checkout)
+    (admin / worktree_remove.SCOPE_OWNER).write_text(json.dumps({"session": "someone-else"}),
+                                                    encoding="utf-8")
+    (checkout / "unsaved.txt").write_text("not committed\n", encoding="utf-8")
+    (slot / "lease.json").write_text("{}", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="claude_launcher.worker_slots"):
+        assert worker_slots._remove_tree(slot) is False
+    assert (checkout / "unsaved.txt").read_text(encoding="utf-8") == "not committed\n"
+    assert os.path.normcase(str(checkout)) in os.path.normcase(
+        git("worktree", "list", cwd=repo))
+    assert any("owner" in r.getMessage() and "someone-else" in r.getMessage()
+               for r in caplog.records), [r.getMessage() for r in caplog.records]
+
+
 def test_a_worker_slot_goes_and_the_junction_target_stays(repo, source, tmp_path):
     slot = tmp_path / "slots" / "ws" / "1"
     checkout = slot / worker_slots.CHECKOUT

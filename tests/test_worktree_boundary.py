@@ -160,6 +160,39 @@ def test_a_legacy_scratch_scope_checkout_goes_by_its_registration(repo, tmp_path
     assert not wt.exists() and not _is_listed(repo, wt)
 
 
+@pytest.mark.parametrize("adopted", [True, False, None])
+def test_only_an_adopted_record_is_judged_by_registration(repo, tmp_path, adopted):
+    """milestone._claim_scope's record for a reused legacy checkout says
+    ``adopted``: judged by registration and removed. The same record
+    without that mark is a creation record, and outside the root it stays
+    (s1433 msg-cd3c0b8b2799)."""
+    wt = _plain_worktree(repo, tmp_path / "scratch" / "scope-z")
+    record = {"mode": "", "purpose": "scope", "owner": "w1", "scope": "z"}
+    if adopted is not None:
+        record["adopted"] = adopted
+    worktree._write_record(wt, record)
+    done = worktree_remove.remove(repo, wt, explicit=True, force=True)
+    if adopted:
+        assert done["state"] == "removed", done
+        assert done["judged_by"] == worktree_remove.BY_REGISTRATION
+        assert not _is_listed(repo, wt)
+    else:
+        assert done["state"] == "kept" and done["code"] == worktree_remove.OUTSIDE_ROOT, done
+        assert done["judged_by"] == worktree_remove.BY_RECORD
+        assert wt.is_dir() and _is_listed(repo, wt)
+
+
+def test_reusing_a_legacy_scope_checkout_keeps_it_removable(repo, tmp_path):
+    """The real writer: milestone._claim_scope on a checkout with no record."""
+    from claude_launcher import milestone
+
+    wt = _plain_worktree(repo, tmp_path / "scratch" / "scope-q")
+    milestone._claim_scope(str(wt), "q", "w1")
+    assert worktree._read_record(wt).get("adopted") is True
+    done = worktree_remove.remove(repo, wt)
+    assert done["state"] == "removed" and done["judged_by"] == "registration", done
+
+
 @pytest.mark.parametrize("where", ["delayed-sweep-0123/2/checkout", "merge-train/t-1/wt"])
 def test_unrecorded_checkouts_outside_the_root_are_still_cleaned(repo, tmp_path, where):
     """The 169 unrecorded checkouts outside the root this machine lists
