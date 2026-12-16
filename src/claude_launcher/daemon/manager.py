@@ -1744,7 +1744,13 @@ class SessionManager:
             except Exception:  # noqa: BLE001 -- a session must not fail to start over it
                 log.warning("could not inject workspace trust for %r",
                             session.sdef.name, exc_info=True)
-        previous_sdef = self._capture_settings_snapshot(session)
+        capture_snapshot = getattr(self, "_capture_settings_snapshot", None)
+        persist_snapshot = getattr(self, "_persist_settings_snapshot", None)
+        previous_sdef = (
+            capture_snapshot(session)
+            if callable(capture_snapshot) and callable(persist_snapshot)
+            else None
+        )
         try:
             argv, env, cwd = harness_mod.build_command(
                 session.sdef, restoring=restoring, opening=opening
@@ -1754,9 +1760,7 @@ class SessionManager:
                 session.sdef = previous_sdef
             raise
         if previous_sdef is not None:
-            self._persist_settings_snapshot(
-                session, previous_sdef, restoring=restoring
-            )
+            persist_snapshot(session, previous_sdef, restoring=restoring)
         # The env and cwd the HTTP MCP transport runs this session's tool
         # calls with (daemon/mcp_endpoint.py, claunch-2tt2r.2): with no
         # ``claunch mcp`` process in between, the spawn's own values are the
@@ -4799,11 +4803,13 @@ class SessionManager:
         session = self.get(name)
         old = session.sdef
         new = replace(old, **changes)
-        if set(changes) & _SNAPSHOT_REFRESH_FIELDS:
+        changed = new != old
+        if changed and (set(changes) & _SNAPSHOT_REFRESH_FIELDS):
             # A session-definition edit (profile, borrow, model, harness, ...)
             # re-resolves settings; env-only overrides (mcp_settings,
             # auto_compact) keep the snapshot so dropping an override returns
-            # to the snapshot value, not a live template.
+            # to the snapshot value, not a live template. A key that repeats
+            # the current value is not an edit.
             new = replace(new, settings_snapshot=None)
         if new == old:
             raise ManagerError(

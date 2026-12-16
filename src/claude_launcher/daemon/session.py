@@ -4148,6 +4148,10 @@ class Session(_StateNotified):
     def info(self) -> dict:
         return {
             **self.sdef.to_dict(),
+            # Always present (None before the first launch's capture), so a
+            # session row has the same keys before and after its snapshot is
+            # written by a background launch.
+            "settings_snapshot": self.sdef.settings_snapshot,
             # Which key of the profile's pool this session's process is on
             # (see the attribute). Separate from ``key_id``, which is the pin
             # the operator chose: a session can run on a strategy-picked key
@@ -4473,6 +4477,7 @@ class DeadSession(_StateNotified):
     def info(self) -> dict:
         return {
             **self.sdef.to_dict(),
+            "settings_snapshot": self.sdef.settings_snapshot,
             "status": STATUS_EXITED,
             "pid": self.pid,
             "exit_code": self.exit_code,
