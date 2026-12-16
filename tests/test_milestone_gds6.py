@@ -1790,3 +1790,122 @@ def test_ensure_has_no_forced_measurement():
 def test_ensure_and_wait_belong_to_resources(fake):
     assert _go("status", _planner(fake.url), run="r", ensure=True)[0] == 64
     assert _go("resources", _planner(fake.url), ensure_wait=5)[0] == 64
+
+
+# ------------------------- --ensure: timestamps and 4xx counts (claunch-v8hpq)
+
+def _status_with(last_error, last=LAST):
+    return (200, {"ok": True, "measuring": None, "last": last, "last_error": last_error})
+
+
+def _ensure_started(fake, started_at="2026-12-16T05:00:00.000Z", **job_extra):
+    job = {"triggers": ["scheduler"], "measure": "full", **job_extra}
+    if started_at is not None:
+        job["started_at"] = started_at
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (202, {"ok": True, "state": "started", "measuring": job}))
+
+
+@pytest.mark.parametrize("started, at", [
+    # the same instant in different spellings: still this run's failure
+    ("2026-12-16T05:00:00.000Z", "2026-12-16T05:00:00Z"),
+    ("2026-12-16T05:00:00.000Z", "2026-12-16T05:00:00+00:00"),
+    ("2026-12-16T05:00:00Z", "2026-12-16T05:00:00.000Z"),
+    ("2026-12-16T05:00:00+00:00", "2026-12-16T05:00:00.1Z"),
+    ("2026-12-16T05:00:00", "2026-12-16T05:00:00Z"),          # no zone reads as UTC
+    ("2026-12-16T05:00:00Z", "2026-12-16T14:00:00+09:00"),    # another offset, same instant
+])
+def test_ensure_compares_the_error_time_as_an_instant_not_a_string(fake, started, at):
+    _ensure_started(fake, started)
+    fake.on("GET", "/api/catalog/status", _status_with({"at": at, "message": "이번 실패"}))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0, json=True)
+    rec = json.loads(out[0])
+    assert code == 1 and rec["result"] == "failed" and "이번 실패" in err[0]
+
+
+@pytest.mark.parametrize("started, at", [
+    ("2026-12-16T05:00:00.000Z", "2026-12-16T04:59:59Z"),
+    ("2026-12-16T05:00:00Z", "2026-12-16T05:00:00+09:00"),
+])
+def test_ensure_an_older_error_is_ignored_when_both_times_parse(fake, started, at):
+    # an older error in another spelling: with a string compare the +09:00
+    # one (04:00Z) or the earlier bare one could sort the other way
+    _ensure_started(fake, started)
+    fake.on("GET", "/api/catalog/status", _status_with({"at": at, "message": "지난 실패"}))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0, json=True)
+    rec = json.loads(out[0])
+    assert code == 0 and rec["result"] == "measured" and rec["last_error"] is None
+
+
+@pytest.mark.parametrize("started, at", [
+    (None, "2026-12-16T05:03:00.000Z"),                  # no started_at at all
+    ("", "2026-12-16T05:03:00.000Z"),
+    ("not a time", "2026-12-16T05:03:00.000Z"),
+    ("2026-12-16T05:00:00.000Z", None),                  # error has no at
+    ("2026-12-16T05:00:00.000Z", "yesterday"),
+])
+def test_ensure_a_failure_it_cannot_place_in_time_is_unconfirmed(fake, started, at):
+    # Not this run's failure, and not a confirmed measurement either: result
+    # unconfirmed, exit like a run that did not wait, the error kept as it
+    # is, and no after count read (claunch-v8hpq, s1433 decision).
+    _ensure_started(fake, started)
+    failure = {"at": at, "message": "오류 원문", "triggers": ["scheduler"]}
+    fake.on("GET", "/api/catalog/status", _status_with(failure))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0, json=True)
+    rec = json.loads(out[0])
+    assert code == 0 and rec["result"] == "unconfirmed"
+    assert rec["last_error"] == failure
+    assert rec["last_error_attribution"] == "unknown"
+    assert rec["unsecured"] == {"before": 2, "after": None}
+    assert "오류 원문" in err[0] and "알 수 없음" in err[0]
+    assert str(at) in err[0] if at else True
+    assert fake.paths().count(("GET", "/api/resource-needs/unsecured")) == 1   # after not read
+    # the human output says the same
+    _ensure_started(fake, started)
+    fake.on("GET", "/api/catalog/status", _status_with(failure))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0)
+    assert code == 0
+    text = "\n".join(out + err)
+    assert milestone_gds6.ENSURE_UNCONFIRMED in text and "오류 원문" in text and "→" not in text
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 422])
+def test_ensure_a_4xx_reading_the_unsecured_count_leaves_it_unknown_and_measures(fake, status):
+    # the after read succeeds (2): only the before read was refused
+    fake.on("GET", "/api/resource-needs/unsecured", (status, {"error": "no"}), (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (202, {"ok": True, "state": "started", "measuring": JOB}))
+    fake.on("GET", "/api/catalog/status", _status_with(None))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0, json=True)
+    rec = json.loads(out[0])
+    assert code == 0 and rec["result"] == "measured"
+    assert rec["unsecured"] == {"before": None, "after": 2, "before_note": f"HTTP {status}"}
+    assert ("POST", "/api/catalog/ensure") in fake.paths()
+    fake.on("GET", "/api/resource-needs/unsecured", (status, {"error": "no"}), (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (202, {"ok": True, "state": "started", "measuring": JOB}))
+    fake.on("GET", "/api/catalog/status", _status_with(None))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0)
+    assert code == 0 and f"미확보 알 수 없음(HTTP {status}) → 2" in "\n".join(out)
+
+
+def test_ensure_a_4xx_reading_the_after_count_is_noted_too(fake):
+    _ensure_started(fake)
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)), (403, {"error": "no"}))
+    fake.on("GET", "/api/catalog/status", _status_with(None))
+    code, out, err = _ensure(fake, ensure_wait=60, poll=0, json=True)
+    rec = json.loads(out[0])
+    assert code == 0 and rec["result"] == "measured"
+    assert rec["unsecured"] == {"before": 2, "after": None, "after_note": "HTTP 403"}
+
+
+@pytest.mark.parametrize("status, want", [(400, 1), (403, 1), (404, 1), (500, 12)])
+def test_ensure_a_4xx_of_the_ensure_post_itself_still_decides_the_exit(fake, status, want):
+    # (c): the count read is optional; the ensure POST is not -- its 4xx is
+    # not swallowed (and 5xx is still 12).
+    fake.on("GET", "/api/resource-needs/unsecured", (200, _unsecured(2)))
+    fake.on("POST", "/api/catalog/ensure", (status, {"error": "refused"}))
+    code, out, err = _ensure(fake, json=True)
+    assert code == want
+    if want == 12:
+        assert json.loads(out[0])["result"] == "server_error"
+    else:
+        assert "gds6 서버가 거절했다" in err[0]
