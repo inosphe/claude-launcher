@@ -403,6 +403,85 @@ def test_cli_board_show_asks_bd_for_dependents_and_comments(monkeypatch):
                       "--include-comments"]]
 
 
+# ----------------------------------------- a failed claunch beads says why (claunch-khksb)
+
+def _beads_proc(rc, stdout="", stderr=""):
+    return subprocess.CompletedProcess(["claunch", "beads"], rc, stdout=stdout, stderr=stderr)
+
+
+def _beads_fails(monkeypatch, *procs):
+    """CliBoard.run over stand-in subprocess answers, one per call."""
+    answers = iter(procs)
+    seen = []
+
+    def run(args, **kw):
+        seen.append((args, kw))
+        return next(answers)
+    monkeypatch.setattr(milestone.subprocess, "run", run)
+    return milestone.CliBoard("/nowhere"), seen
+
+
+def test_a_beads_failure_with_no_output_still_names_the_exit_code(monkeypatch):
+    """The integrate incident (claunch-khksb): 'claunch beads list failed: '
+    with nothing after the colon, the process killed with empty output."""
+    board, seen = _beads_fails(monkeypatch, _beads_proc(1))
+    with pytest.raises(milestone.MilestoneError) as exc:
+        board.list_label("milestone")
+    assert str(exc.value) == "claunch beads list failed (exit 1)"
+    assert seen[0][0][3:] == ["beads", "list", "--all", "--limit", "0", "--label", "milestone", "--json"]
+
+
+def test_a_beads_failure_carries_the_stderr_tail_and_the_exit_code(monkeypatch):
+    board, _ = _beads_fails(monkeypatch, _beads_proc(2, stdout="on stdout", stderr="line one\nboom line"))
+    with pytest.raises(milestone.MilestoneError) as exc:
+        board.run(["show", "x"])
+    assert str(exc.value) == "claunch beads show failed (exit 2): line one\nboom line"
+
+
+def test_a_beads_failure_with_empty_stderr_falls_back_to_stdout(monkeypatch):
+    board, _ = _beads_fails(monkeypatch, _beads_proc(1, stdout="progress\nthe last line", stderr="  \n"))
+    with pytest.raises(milestone.MilestoneError) as exc:
+        board.run(["list"])
+    assert str(exc.value) == "claunch beads list failed (exit 1): progress\nthe last line"
+
+
+def test_a_beads_failure_killed_by_a_signal_names_it(monkeypatch):
+    board, _ = _beads_fails(monkeypatch, _beads_proc(-15))
+    with pytest.raises(milestone.MilestoneError) as exc:
+        board.run(["list"])
+    assert str(exc.value) == "claunch beads list failed (exit -15, signal 15)"
+
+
+def test_a_beads_failure_on_a_windows_status_code_prints_it_in_hex(monkeypatch):
+    board, _ = _beads_fails(monkeypatch, _beads_proc(0xC000013A))
+    with pytest.raises(milestone.MilestoneError) as exc:
+        board.run(["list"])
+    assert "(exit 0xC000013A)" in str(exc.value)
+
+
+def test_a_beads_failure_keeps_only_a_bounded_tail_of_the_output(monkeypatch):
+    lines = [f"line {i} " + "x" * 400 for i in range(12)]
+    board, _ = _beads_fails(monkeypatch, _beads_proc(1, stderr="\n".join(lines)))
+    with pytest.raises(milestone.MilestoneError) as exc:
+        board.run(["list"])
+    msg = str(exc.value)
+    detail = msg.split(": ", 1)[1]
+    assert len(msg) <= len("claunch beads list failed (exit 1): ") + milestone.BEADS_FAILURE_CHARS
+    got = detail.splitlines()
+    assert len(got) == milestone.BEADS_FAILURE_LINES
+    assert all(len(line) <= milestone.BEADS_FAILURE_LINE_CHARS for line in got)
+    assert got[-1].startswith("line 11 ") and "line 6 " not in detail
+
+
+def test_a_beads_failure_keeps_the_end_when_the_tail_is_longer_than_the_cap(monkeypatch):
+    stderr = "\n".join(["z" * 300] * 4 + ["y" * 190 + "THE END"])
+    board, _ = _beads_fails(monkeypatch, _beads_proc(1, stderr=stderr))
+    with pytest.raises(milestone.MilestoneError) as exc:
+        board.run(["list"])
+    detail = str(exc.value).split(": ", 1)[1]
+    assert len(detail) == milestone.BEADS_FAILURE_CHARS and detail.endswith("THE END")
+
+
 # --------------------------------------------------------------------------- #
 # assignment (⑥ the check is never assigned)
 # --------------------------------------------------------------------------- #

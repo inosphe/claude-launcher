@@ -444,6 +444,44 @@ def _prefetch(board, issues) -> None:
         fn(issues)
 
 
+#: How much of a failed ``claunch beads`` output an error message carries
+#: (claunch-khksb): the message travels into board comments and thread
+#: notices, so each line and the whole detail are bounded.
+BEADS_FAILURE_LINES = 5
+BEADS_FAILURE_LINE_CHARS = 200
+BEADS_FAILURE_CHARS = 1000
+
+
+def _beads_detail(text: str) -> str:
+    """The tail of a failed ``claunch beads`` output for its error message:
+    the last :data:`BEADS_FAILURE_LINES` lines, each clipped to
+    :data:`BEADS_FAILURE_LINE_CHARS`, the whole clipped to
+    :data:`BEADS_FAILURE_CHARS` from the end (the end says why it died)."""
+    kept = []
+    for line in (text or "").strip().splitlines()[-BEADS_FAILURE_LINES:]:
+        kept.append(line if len(line) <= BEADS_FAILURE_LINE_CHARS
+                    else line[:BEADS_FAILURE_LINE_CHARS - 1] + "…")
+    return "\n".join(kept)[-BEADS_FAILURE_CHARS:]
+
+
+def _beads_failure(sub: str, proc) -> str:
+    """Why a ``claunch beads`` call failed (claunch-khksb): always the exit
+    code -- a process killed under memory pressure leaves stderr and stdout
+    empty, and ``failed: `` alone said nothing. ``rc < 0`` is the POSIX
+    signal that killed it; a Windows NTSTATUS code (0xC000013A and the like)
+    is printed in hex. The detail is the stderr tail, or the stdout tail
+    when stderr is empty, or nothing when both are."""
+    rc = proc.returncode
+    if rc < 0:
+        code = f"exit {rc}, signal {-rc}"
+    elif rc >= 0xC0000000:
+        code = f"exit 0x{rc:08X}"
+    else:
+        code = f"exit {rc}"
+    detail = _beads_detail(proc.stderr) or _beads_detail(proc.stdout)
+    return f"claunch beads {sub} failed ({code})" + (f": {detail}" if detail else "")
+
+
 class CliBoard:
     """The board through ``claunch beads`` in ``cwd`` (the repository whose
     board holds the milestone; a worktree resolves to its root's board)."""
@@ -469,8 +507,7 @@ class CliBoard:
             cwd=self.cwd, capture_output=True, text=True, encoding="utf-8",
             errors="replace", check=False)
         if proc.returncode != 0:
-            raise MilestoneError(f"claunch beads {args[0]} failed: "
-                                 f"{(proc.stderr or proc.stdout).strip()}")
+            raise MilestoneError(_beads_failure(args[0], proc))
         try:
             return json.loads(proc.stdout) if proc.stdout.strip() else None
         except ValueError:
