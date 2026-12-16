@@ -3025,6 +3025,30 @@ ended). A live client's place is never taken. The session's reminder and the
 restart notice carry an `open window:` line per record; an ended record is
 told once, then dropped (claunch-yoqw5).
 
+`claunch window run --detach -- <command>` hands the run to the daemon and
+prints its id (`wd-` and 12 hex digits) at once (claunch-0wuyj). On Windows
+a session's own children cannot leave the session's kill-on-close job, so a
+plain `window run` ends when the harness exits or the daemon restarts; the
+daemon starts the detached run's task process outside every session job
+instead. The task process waits for the window, runs the command and keeps
+its record in the session's directory (`sessions/<session>/window-tasks/`:
+`<id>.json`, the command's output in `<id>.out`, at most 64 MiB with the
+front cut, and `<id>.lock`, held while the task lives). `claunch window wait
+<id>` follows a live run's output to its end and exits with its code, or
+prints a finished run's; a dead run exits 70. With no daemon answering,
+`--detach` and the run's own calls to the daemon (the window, the result, the
+release) are tried again for `daemon.window_detach_retry` seconds (180) and
+`--detach` exits 69 when none takes the run. The same session, cwd and
+command while a run is live answer that run instead of starting another
+(two: exit 87). A session kill, archive or remove ends the run's whole tree
+(the task's named job on Windows, its process group and process walk
+elsewhere); the run's job carries the session's hard memory limit, and the
+session memory watch counts the run in the session's tree and ends the run as
+a whole when it picks a process inside it. Variables whose name looks like a
+secret (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, ...) reach the command and no
+file. A task process that finds itself in a kill-on-close job it did not make
+refuses to run and files the run as `not_durable`.
+
 A run can prepare its tree before it asks for the window (claunch-fdb2r,
 `daemon.window_setup`, off by default; the Settings page has the switch,
 `GET/PUT /api/window-setup-setting`). `claunch window run` and

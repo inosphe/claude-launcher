@@ -3272,6 +3272,10 @@ class SessionManager:
         where every caller gets it, instead of at each route.
         """
         session = self.get(name)
+        # A kill ends the session's detached window runs too (claunch-0wuyj),
+        # also when its harness had already exited: they outlive the harness
+        # by design, and the kill is the person saying they are not wanted.
+        self._end_detached_runs(name, by=by, reason="session kill")
         if not session.exited and unlaunched(session):
             return self._end_unlaunched(session, by=by)
         if not session.exited:
@@ -3282,6 +3286,27 @@ class SessionManager:
                                **_known(by=by))
             self.persist()
         return session
+
+    @staticmethod
+    def _end_detached_runs(name: str, *, by: Optional[dict] = None, reason: str,
+                           wait: bool = False) -> None:
+        """End ``name``'s live detached window runs (claunch-0wuyj), on a
+        thread unless ``wait`` -- an archive or remove must have them gone
+        before the session directory that holds their files goes."""
+        from . import window_tasks
+
+        tasks = window_tasks.current()
+        if tasks is None:
+            return
+        who = str((by or {}).get("name") or (by or {}).get("kind") or "daemon")
+        try:
+            if wait:
+                if tasks.live(name):
+                    tasks.end_session(name, by=who, reason=reason)
+            else:
+                tasks.end_session_soon(name, by=who, reason=reason)
+        except Exception:  # noqa: BLE001
+            log.exception("could not end the detached runs of %s", name)
 
     def _end_unlaunched(self, session: Session, *, by: Optional[dict]) -> DeadSession:
         """Kill of a staged record whose program never started and never
@@ -4025,6 +4050,7 @@ class SessionManager:
         # Forgetting a held record is its real ending: settle what it owed.
         self.unhold(name)
         self.settle_pause(name)
+        self._end_detached_runs(name, reason="session remove", wait=True)
         dropped: List[AnySession] = []
         if children == "remove":
             below = self.descendants(name)
@@ -4635,6 +4661,7 @@ class SessionManager:
         # Filing a held record away is its real ending: settle what it owed.
         self.unhold(name)
         self.settle_pause(name)
+        self._end_detached_runs(name, reason="session archive", wait=True)
         first_filing = not session.archived_at
         if first_filing:
             session.archived_at = datetime.now(timezone.utc).isoformat(

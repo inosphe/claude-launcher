@@ -315,6 +315,26 @@ class WindowGrant:
         self.drop_ref()
         return None
 
+    def _post_release(self) -> None:
+        """POST the release; a detached run (claunch-0wuyj) asks again of a
+        daemon that came back, whose port and token may be new."""
+        body = {"grant_id": self.grant_id, "owner_pid": os.getpid()}
+        budget = _daemon_retry()
+        deadline = time.monotonic() + budget
+        client = self._client
+        while True:
+            try:
+                client.post("/api/window/release", body, timeout=5.0)
+                return
+            except (daemon_client.DaemonClientError, OSError):
+                if time.monotonic() >= deadline:
+                    raise
+            fresh = _await_daemon(max(0.0, deadline - time.monotonic()),
+                                  "release the test window")
+            if fresh is None:
+                raise daemon_client.DaemonClientError("no daemon answered the release")
+            client = self._client = fresh
+
     def release(self) -> None:
         self.drop_ref()
         if self._released or not self._owns:
@@ -322,11 +342,7 @@ class WindowGrant:
         self._released = True
         try:
             if self._client is not None and self.grant_id:
-                self._client.post(
-                    "/api/window/release",
-                    {"grant_id": self.grant_id, "owner_pid": os.getpid()},
-                    timeout=5.0,
-                )
+                self._post_release()
         except (daemon_client.DaemonClientError, OSError) as exc:
             print(f"WARNING: test window release failed: {exc}", file=sys.stderr)
         finally:
@@ -1010,6 +1026,10 @@ def _acquire(
         label = str(rejoin.get("label") or label)
     started = time.monotonic()
     client = daemon_client.connect()
+    if client is None and _daemon_retry() > 0:
+        # A detached run (claunch-0wuyj) outlives a daemon restart: no daemon
+        # answering is a gap to wait out, not a refusal.
+        client = _await_daemon(_daemon_retry(), "ask for the test window")
     if client is not None:
         body = {
             "class": cls,
@@ -1201,6 +1221,11 @@ def run_track(argv: Sequence[str], cwd=None) -> dict:
     commit = head_commit(where)
     if commit:
         out["commit"] = commit
+    task = os.environ.get("CLAUNCH_WINDOW_TASK", "").strip()
+    if task:
+        # Run for a detached run (claunch-0wuyj): the open window line names
+        # the id ``window wait`` follows it by.
+        out["task"] = task
     return out
 
 
@@ -1227,6 +1252,7 @@ def _post_acquire(client, body: dict, wait: float, started: float):
     that does not wait (``wait`` 0) is not repeated.
     """
     rejoin_until: Optional[float] = None
+    grace = max(REJOIN_GRACE, _daemon_retry())
     while True:
         sent = time.monotonic()
         try:
@@ -1241,11 +1267,11 @@ def _post_acquire(client, body: dict, wait: float, started: float):
             if rejoin_until is None or now - sent > 2 * REJOIN_POLL:
                 # A first break, or one after a connection that held: a new
                 # grace period.
-                rejoin_until = now + REJOIN_GRACE
+                rejoin_until = now + grace
                 print(
                     f"lost the daemon while waiting for the test window ({exc}); "
                     f"asking again with the same request for up to "
-                    f"{min(REJOIN_GRACE, left):.0f}s",
+                    f"{min(grace, left):.0f}s",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1836,16 +1862,51 @@ def report_result(grant_id: str, result: dict) -> bool:
     """
     if not reportable(grant_id):
         return False
-    client = daemon_client.connect()
-    if client is None:
-        return False
+    budget = _daemon_retry()
+    deadline = time.monotonic() + budget
+    while True:
+        client = daemon_client.connect()
+        if client is None and budget > 0:
+            client = _await_daemon(max(0.0, deadline - time.monotonic()), "report the result")
+        if client is None:
+            return False
+        try:
+            answer = client.post(
+                "/api/window/report", {"grant_id": grant_id, "result": result}, timeout=3.0
+            )
+        except daemon_client.DaemonClientError:
+            if time.monotonic() < deadline:
+                time.sleep(REJOIN_POLL)
+                continue
+            return False
+        return bool(answer.get("reported"))
+
+
+def _daemon_retry() -> float:
+    """Seconds a detached run repeats its daemon calls while no daemon
+    answers (``window_task.RETRY_ENV``); 0 for every other run."""
+    raw = os.environ.get("CLAUNCH_WINDOW_DAEMON_RETRY", "").strip()
+    if not raw:
+        return 0.0
     try:
-        answer = client.post(
-            "/api/window/report", {"grant_id": grant_id, "result": result}, timeout=3.0
-        )
-    except daemon_client.DaemonClientError:
-        return False
-    return bool(answer.get("reported"))
+        return max(0.0, float(raw))
+    except ValueError:
+        return 0.0
+
+
+def _await_daemon(budget: float, what: str):
+    """A client once a daemon answers, polling for up to ``budget`` s."""
+    if budget <= 0:
+        return None
+    print(f"no daemon answers; waiting up to {budget:.0f}s for one to {what}",
+          file=sys.stderr, flush=True)
+    deadline = time.monotonic() + budget
+    while time.monotonic() < deadline:
+        time.sleep(min(REJOIN_POLL, max(0.05, deadline - time.monotonic())))
+        client = daemon_client.connect()
+        if client is not None:
+            return client
+    return None
 
 
 #: What a failed test's report says when it failed by running out of time:
