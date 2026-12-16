@@ -660,6 +660,24 @@ TOOLS = [
                         "for it"
                     ),
                 },
+                "window_keepwarm": {
+                    "type": ["boolean", "string"],
+                    "description": (
+                        "keep the child's prompt cache warm while it waits "
+                        "on a windowed test: true/'on' or false/'off'. "
+                        "Leave it out to take the child's template/profile "
+                        "default. The daemon refuses any other value"
+                    ),
+                },
+                "auto_key_switch": {
+                    "type": "boolean",
+                    "description": (
+                        "when the key the child launched on hits a usage "
+                        "limit, let the daemon restart it on another usable "
+                        "key of the same profile pool and type 'continue'. "
+                        "Leave it out to take the default"
+                    ),
+                },
                 "fork": {
                     "type": "boolean",
                     "description": (
@@ -2120,6 +2138,9 @@ _SPAWN_KEYS = (
     "model", "effort",
     "fork", "tools", "project", "prompt_packs", "workflow_version", "workflow_params",
     "cflow_inputs", "root", "reason", "meshes",
+    # keep-warm and key switching (claunch-uz50d.3): spawn.py reads both;
+    # False must reach it too, which the None/"" filter below lets through
+    "window_keepwarm", "auto_key_switch",
 )
 
 
