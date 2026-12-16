@@ -13,8 +13,8 @@ and judges it (``worktree_remove.clone_verdict``), links never followed:
   claunch-ef0q8) directly under a pytest basetemp root -- is a test fixture
   and goes; anywhere else only an empty repository goes -- one with a commit
   or a change stays as ``unanchored_clone``. A basetemp root holds at least
-  one strict pytest name and, beyond strict/mktemp names, at most a tenth
-  plain ones.
+  one strict pytest name and at least nine tenths of its entries are strict
+  pytest names (the rest may be mktemp names or a few plain ones).
 
 Real git and real junctions throughout.
 """
@@ -232,11 +232,28 @@ def test_an_unanchored_clone_under_a_mktemp_name_of_a_basetemp_root_goes(tmp_pat
     beside it."""
     top = _session(tmp_path)
     root = top / "scratch" / "pt3"
-    (root / "test_other0").mkdir(parents=True)
+    for n in range(9):
+        (root / f"test_sample{n}0").mkdir(parents=True)
     clone = _unanchored_clone(root / name / "repo")
     done = worktree_remove.delete_directory(top)
     assert done["removed"] is True and done["kept_clones"] == [], done
     assert not clone.exists()
+
+
+def test_a_user_directory_with_one_test_name_and_numbered_dirs_is_not_a_basetemp(tmp_path):
+    """``test_api1``, ``project2``, ``v3`` in a person's directory are not a
+    pytest basetemp: the strict shape must hold at least nine tenths of the
+    entries, so a clone under ``project2`` with a commit stays (s1433
+    msg-a7e9d8435db6)."""
+    top = _session(tmp_path)
+    root = top / "scratch" / "user"
+    for name in ("test_api1", "project2", "v3"):
+        (root / name).mkdir(parents=True)
+    clone = _unanchored_clone(root / "project2" / "repo")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is False, done
+    assert [r["code"] for r in done["kept_clones"]] == ["unanchored_clone"]
+    assert clone.is_dir()
 
 
 def test_a_numbered_directory_without_a_pytest_name_is_not_a_basetemp_root(tmp_path):
@@ -304,10 +321,11 @@ def test_the_strict_artifact_check_does_not_use_the_mktemp_widening(tmp_path):
     ``popen-gw<N>`` component (s1433 msg-9737cb3fe9c6)."""
     top = _session(tmp_path)
     mixed = top / "scratch" / "pt3"
-    (mixed / "test_other0").mkdir(parents=True)
+    for n in range(9):
+        (mixed / f"test_sample{n}0").mkdir(parents=True)
     mktemp_clone = mixed / "repo-templates0" / "Game"
     mktemp_clone.mkdir(parents=True)
-    plain = mixed / "test_other0" / "Game"
+    plain = mixed / "test_sample00" / "Game"
     plain.mkdir()
     strict_root = top / "scratch" / "pt-strict"
     strict_clone = strict_root / "test_other0" / "Game"

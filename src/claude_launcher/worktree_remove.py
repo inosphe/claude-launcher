@@ -200,11 +200,12 @@ _PYTEST_TMP_DIR = re.compile(r"^test_.*\d+$")
 #: itself.
 PYTEST_MKTEMP_DIR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\d+(?:-(?:wt|clone))?$")
 
-#: How much of a directory must hold strict pytest names to still read as a
-#: basetemp root when a few entries are not mktemp-shaped either (one test
-#: may make a plain ``tree-checkout`` beside its tmp dirs). At least one
-#: strict name is required as well, so a person's ``run1``, ``run2`` never
-#: qualifies.
+#: How much of a directory must hold strict pytest names (:data:`PYTEST_ARTIFACT_DIR`)
+#: to read as a basetemp root: at least this share, whether the remaining
+#: entries are mktemp-shaped or plain (one test may make a plain
+#: ``tree-checkout`` beside its tmp dirs; a person's directory with one
+#: ``test_api1`` and their ``project2``, ``v3`` must not qualify --
+#: s1433 msg-a7e9d8435db6).
 BASETEMP_STRICT_RATIO = (9, 10)
 
 #: A remote URL with a scheme (``ssh://``, ``https://``, ``git://``) or
@@ -288,20 +289,18 @@ def _basetemp_entries(names) -> bool:
     """Whether a directory's entry names read as those of a pytest basetemp
     directory (claunch-ef0q8): at least one strict pytest name
     (:data:`PYTEST_ARTIFACT_DIR`, a ``test_<name><N>`` tmp_path or a
-    ``popen-gw<N>`` worker directory), and either every entry is strict or a
-    :data:`PYTEST_MKTEMP_DIR` name, or at least :data:`BASETEMP_STRICT_RATIO`
-    of the entries are strict (a few plain names like ``tree-checkout`` may
-    sit beside the test dirs). A directory without any strict pytest name --
-    a person's ``run1``, ``run2``, or ``test_feature2`` beside their notes
-    -- is not one (s1433 msg-38e49beb5160)."""
+    ``popen-gw<N>`` worker directory), and at least :data:`BASETEMP_STRICT_RATIO`
+    of the entries are strict (the rest may be :data:`PYTEST_MKTEMP_DIR`
+    names or a few plain ones like ``tree-checkout``). A person's directory
+    with one ``test_api1`` beside ``project2``, ``v3``, or ``run1``/``run2``,
+    or ``test_feature2`` beside their notes, is not one (s1433
+    msg-38e49beb5160, msg-a7e9d8435db6)."""
     names = list(names)
     if not names:
         return False
     strict = sum(1 for n in names if PYTEST_ARTIFACT_DIR.match(n))
     if not strict:
         return False
-    if all(PYTEST_ARTIFACT_DIR.match(n) or _mktemp_name(n) for n in names):
-        return True
     num, den = BASETEMP_STRICT_RATIO
     return strict * den >= len(names) * num
 
