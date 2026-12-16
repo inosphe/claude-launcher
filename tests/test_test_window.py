@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import os
+import sys
 
 import pytest
 
@@ -549,6 +551,33 @@ def test_replay_remote_writes_junit_and_result_and_exits_with_the_code(tmp_path,
     assert (tmp_path / "out" / "j.xml").read_text() == "<testsuite/>"
     assert '"failed"' in result.read_text()
     assert "1 failed in 1s" in capsys.readouterr().out
+
+
+def test_replay_remote_does_not_crash_on_characters_the_console_cannot_encode(
+        tmp_path, monkeypatch):
+    import argparse
+
+    class _PM:
+        def get_plugin(self, name):
+            return None
+
+        def unregister(self, plugin):
+            pass
+
+    config = argparse.Namespace(
+        option=argparse.Namespace(xmlpath=None),
+        pluginmanager=_PM(), stash=pytest.Stash())
+    remote = {"exit_code": 1, "output": "prefix \ufffd FAILED t.py::x\n", "machine": "b"}
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp949", errors="strict")
+    monkeypatch.setattr(sys, "stdout", stream)
+    with pytest.raises(pytest.exit.Exception) as caught:
+        test_window.replay_remote(config, remote)
+    stream.flush()
+    written = raw.getvalue().decode("cp949")
+    assert caught.value.returncode == 1
+    assert "borrowed and ran on b" in written
+    assert "prefix ? FAILED t.py::x" in written
 
 
 # ---- a person's verdict (claunch-az237.8) ---------------------------------- #
