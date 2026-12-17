@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
+from types import SimpleNamespace
 import yaml
 
 from claude_launcher import store
@@ -3276,8 +3277,11 @@ def test_children_child_arg_reads_one_row_even_when_cut(monkeypatch):
 
 
 def test_children_full_returns_the_whole_list(monkeypatch):
+    from claude_launcher import mesh_mcp
+
     doc, out = _call_children(monkeypatch, {"full": True})
-    assert out["children"] == doc["children"]
+    # Every row, with a held one shown as held/asleep (claunch-8f6s2).
+    assert out["children"] == [mesh_mcp._held_row(r) for r in doc["children"]]
     assert out["descendants"] == doc["descendants"]
     assert "exited_total" not in out and "descendants_total" not in out
     assert out["live_descendants"] == doc["live_descendants"]
@@ -3331,3 +3335,67 @@ def test_children_leaves_out_the_catalogues_unless_asked(monkeypatch):
     assert len(full["meshes"]) == 100 and "omitted" not in full
     tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "children")
     assert "full" in tool["inputSchema"]["properties"]
+
+
+# --------------------------------------------------------------------------- #
+# a held child reads held/asleep in the MCP answer (claunch-8f6s2)
+# --------------------------------------------------------------------------- #
+def _held_children_doc():
+    return {"session": "sched", "children": [
+        {"name": "w1", "status": "busy", "held": False, "children": []},
+        {"name": "w3", "status": "exited", "held": True, "children": [],
+         "state": "asleep",
+         "hold": {"kind": "idle", "wakes_on": "a mesh message (send) wakes it; "
+                  "it is delivered once the session is up",
+                  "wakes_on_message": True}},
+        {"name": "old", "status": "exited", "held": False, "children": []},
+    ], "descendants": ["w1", "w3", "old"], "live_descendants": ["w1", "w3"]}
+
+
+@pytest.mark.parametrize("args", [{}, {"full": True}])
+def test_children_shows_a_held_child_as_held_and_asleep(monkeypatch, args):
+    from claude_launcher import mesh_mcp
+
+    doc = _held_children_doc()
+    monkeypatch.setattr(mesh_mcp, "_client",
+                        lambda: SimpleNamespace(get=lambda path: doc))
+    monkeypatch.setattr(mesh_mcp, "_session", lambda: "sched")
+    out = mesh_mcp.call_tool("children", args)
+    rows = {r["name"]: r for r in out["children"]}
+    assert rows["w3"]["status"] == "held"
+    assert rows["w3"]["asleep"] is True
+    assert rows["w3"]["process"] == "exited"
+    assert rows["w3"]["wakes_on"].startswith("a mesh message (send) wakes it")
+    assert "asleep, not ended" in out["held_note"]
+    # Rows that are not held are untouched.
+    assert rows["w1"]["status"] == "busy" and "asleep" not in rows["w1"]
+    assert rows["old"]["status"] == "exited" and "asleep" not in rows["old"]
+
+
+def test_children_child_row_of_a_held_child_says_it_is_asleep(monkeypatch):
+    from claude_launcher import mesh_mcp
+
+    doc = _held_children_doc()
+    monkeypatch.setattr(mesh_mcp, "_client",
+                        lambda: SimpleNamespace(get=lambda path: doc))
+    monkeypatch.setattr(mesh_mcp, "_session", lambda: "sched")
+    out = mesh_mcp.call_tool("children", {"child": "w3"})
+    assert out["child"]["status"] == "held" and out["child"]["asleep"] is True
+    assert "held_note" in out
+    plain = mesh_mcp.call_tool("children", {"child": "old"})
+    assert plain["child"]["status"] == "exited" and "held_note" not in plain
+
+
+def test_children_answer_without_a_held_child_has_no_held_note():
+    from claude_launcher import mesh_mcp
+
+    out = mesh_mcp._mark_held({"children": [{"name": "a", "status": "idle"}]})
+    assert "held_note" not in out
+
+
+def test_a_held_row_from_an_older_daemon_without_hold_still_says_what_wakes_it():
+    from claude_launcher import mesh_mcp
+
+    row = mesh_mcp._held_row({"name": "w3", "status": "exited", "held": True})
+    assert row["status"] == "held" and row["asleep"] is True
+    assert "a mesh message (send) wakes it" in row["wakes_on"]

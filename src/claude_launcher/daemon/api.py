@@ -17323,7 +17323,7 @@ RAIL_FIELDS = {
     # while they were absent (claunch-w8pwm.1). A few dozen bytes per row.
     "created_by", "ended_by", "hold_pinned_at",
     # The state summary (daemon/session_state.py, claunch-hco3e): what the
-    # session is doing (working/job/person/waiting/holding-result/stalled/
+    # session is doing (working/job/person/asleep/waiting/holding-result/stalled/
     # error) and what it waits on. The same value the ``children`` tool
     # answers; the rail chip draws it.
     "state", "on",
@@ -20020,6 +20020,14 @@ async def h_session_children(request: web.Request) -> web.Response:
                 # never sees the gate it is waiting on.
                 "held": bool(sess.exited and getattr(sess, "held_at", None)),
             }
+            # Which hold, and what wakes it (claunch-8f6s2). ``status`` stays
+            # the process's word (``exited``): the web roster grades its dot
+            # by comparing it with the session list's ``status``, and
+            # ``milestone.workers`` filters on it. The MCP answer reads this
+            # object and says ``held``/``asleep`` instead.
+            hold = session_state.hold_of(sess)
+            if hold:
+                entry["hold"] = hold
             run = cflow_clock.run_summary(child, sess.sdef.cwd or "")
             if run:
                 entry["cflow"] = run

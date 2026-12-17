@@ -38,7 +38,7 @@ TOOLS = [
     {
         "name": "session_state",
         "description": (
-            "Read a session's state summary: state (working, job, person, "
+            "Read a session's state summary: state (working, job, person, asleep, "
             "waiting, holding-result, stalled, error), what it waits on and "
             "whether that target still stands. Defaults to this session."
         ),

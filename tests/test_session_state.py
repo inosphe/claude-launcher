@@ -35,8 +35,9 @@ def _no_latest(monkeypatch):
 # --------------------------------------------------------------------------- #
 # the judgement
 # --------------------------------------------------------------------------- #
-def test_the_states_are_the_seven_of_the_acceptance():
-    assert set(ss.STATES) == {"working", "job", "person", "waiting",
+def test_the_states_are_the_seven_of_the_acceptance_and_asleep():
+    # asleep (claunch-8f6s2): a held session a mesh message wakes.
+    assert set(ss.STATES) == {"working", "job", "person", "asleep", "waiting",
                               "holding-result", "stalled", "error"}
     assert store.DAEMON_DEFAULTS["session_stall_after"] == 900
 
@@ -58,7 +59,12 @@ def test_the_states_are_the_seven_of_the_acceptance():
     # A gone target does not hold a session in waiting.
     ({"on_target": "gone", "quiet_for": 5000}, "stalled"),
     ({"exited": True}, None),
-    ({"exited": True, "held": True}, "person"),
+    # A held session is asleep unless its hold is pinned (claunch-8f6s2);
+    # a person's gate on its run still reads person.
+    ({"exited": True, "held": True}, "asleep"),
+    ({"exited": True, "held": True, "run_waiting": True}, "asleep"),
+    ({"exited": True, "held": True, "held_pinned": True}, "person"),
+    ({"exited": True, "held": True, "person": True}, "person"),
 ])
 def test_the_judging_order(signals, state):
     assert ss.judge(signals) == state
@@ -669,3 +675,82 @@ def test_a_run_held_for_a_person_reads_person_not_stalled(home, monkeypatch, ext
     manager = _Manager(w1=_Sess("w1", quiet=5000))
     row = ss.summarize(_app(manager), "w1", run=lambda n, c: sig)
     assert row["state"] == "person"
+
+
+# --------------------------------------------------------------------------- #
+# a held child says it is asleep and what wakes it (claunch-8f6s2)
+# --------------------------------------------------------------------------- #
+# th-16de28: a scheduler read an idle-held worker's row (status exited, state
+# person, on null) as ended and offered to spawn a replacement.
+def _held(name, *, pinned=False, delayed=False, reason="idle"):
+    sess = _Sess(name, exited=True)
+    sess.held_at = "2026-12-17T08:00:00+00:00"
+    sess.hold_pinned_at = sess.held_at if pinned else None
+    sess.delayed_at = sess.held_at if delayed else None
+    sess.ended_by = {"kind": "daemon", "reason": reason}
+    return sess
+
+
+@pytest.mark.parametrize("pinned, delayed, kind, by_message", [
+    (False, False, "idle", True),
+    (False, True, "delayed", True),
+    (True, False, "pinned", False),
+])
+def test_hold_of_tells_the_kinds_apart(pinned, delayed, kind, by_message):
+    hold = ss.hold_of(_held("w1", pinned=pinned, delayed=delayed))
+    assert hold["kind"] == kind
+    assert hold["wakes_on_message"] is by_message
+    assert hold["reason"] == "idle"
+    assert hold["since"] == "2026-12-17T08:00:00+00:00"
+    if by_message:
+        assert "a mesh message (send) wakes it" in hold["wakes_on"]
+    else:
+        assert "claunch hold <name> --wake" in hold["wakes_on"]
+        assert "claunch respawn <name>" in hold["wakes_on"]
+
+
+def test_hold_of_is_none_for_a_running_or_plainly_exited_session():
+    assert ss.hold_of(_Sess("w1")) is None
+    assert ss.hold_of(_Sess("w2", exited=True)) is None
+
+
+def test_an_idle_held_session_reads_asleep_and_says_a_message_wakes_it(home):
+    app = _app(_Manager(w3=_held("w3")))
+    row = ss.summarize(app, "w3", run=lambda n, c: {"run_waiting": True})
+    assert row["state"] == "asleep"
+    assert "asleep, not ended" in row["why"]
+    assert "a mesh message (send) wakes it" in row["why"]
+
+
+def test_a_pinned_hold_reads_person_and_names_the_hold_it_waits_on(home):
+    app = _app(_Manager(w3=_held("w3", pinned=True)))
+    row = ss.summarize(app, "w3", run=lambda n, c: {})
+    assert row["state"] == "person"
+    assert row["on"] == {"kind": "hold", "id": "pinned", "target": "live"}
+    assert "pinned hold" in row["why"]
+
+
+def test_a_held_session_whose_run_waits_on_a_person_stays_person(home):
+    app = _app(_Manager(w3=_held("w3")))
+    row = ss.summarize(app, "w3", run=lambda n, c: {"person": "choice:merge"})
+    assert row["state"] == "person"
+    assert "asleep" not in row["why"]
+
+
+def test_falling_asleep_tells_no_parent():
+    # Being held is not a fault: the parent alert stays on stalled and error
+    # (claunch-8f6s2 review (a)).
+    assert ss.ASLEEP not in ss.ALERT_STATES
+    assert set(ss.ALERT_STATES) == {ss.STALLED, ss.ERROR}
+
+
+def test_the_child_stall_clock_does_not_time_an_asleep_child():
+    # cflow2_clock resets the stall clock for a child that is not stalled;
+    # an idle-held child read WAITING there before ASLEEP existed
+    # (claunch-8f6s2 review (b)).
+    import inspect
+
+    from claude_launcher.daemon import cflow2_clock
+
+    src = inspect.getsource(cflow2_clock)
+    assert "session_state.JOB, session_state.WAITING, session_state.ASLEEP" in src
