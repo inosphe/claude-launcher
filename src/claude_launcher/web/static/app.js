@@ -4250,6 +4250,11 @@ function renderSessionTabs() {
     ? sessionLineOnPage(currentPage) : currentPage === "terminal";
   const active = currentName && onPage ? currentName : null;
   const records = new Map(sessionsCache.map(s => [s.name, s]));
+  // Keep-warm and the cache time left (claunch-uz50d.4). Guarded: reduced
+  // harnesses slice this function alone.
+  const nowSec = Date.now() / 1000;
+  const kwMarks = new Map(names.map(name => [name,
+    typeof sessionTabKeepwarm === "function" ? sessionTabKeepwarm(records.get(name), nowSec) : null]));
   const signature = JSON.stringify(names.map(name => {
     const rec = records.get(name);
     // The briefing rides the signature because it is on the tab's tooltip: a
@@ -4259,7 +4264,8 @@ function renderSessionTabs() {
     return [name, isSessionPinned(name), name === active, rec?.status, rec?.paused_at, rec?.held_at,
             rec?.delayed_at, rec?.failed_at,
             typeof dotGrade === "function" ? dotGrade(rec) : "",
-            rec?.observe_pin, rec?.briefing, sessionTabOtherProject(rec)];
+            rec?.observe_pin, rec?.briefing, sessionTabOtherProject(rec),
+            kwMarks.get(name)?.sig || ""];
   }));
   // Polls update state in place only when it changed, preserving keyboard focus.
   if (bar._signature === signature) return;
@@ -4308,7 +4314,15 @@ function renderSessionTabs() {
     open.title = `${name}${pinned ? " — pinned" : ""}${rec ? " — " + rec.status : ""}`
       + (elsewhere ? ` — project ${elsewhere} (the rail shows ${currentProject})` : "")
       + (brief ? `\n${brief}` : "");
+    const kwMark = kwMarks.get(name);
+    if (kwMark && kwMark.title) open.title += `\n${kwMark.title}`;
     tab.title = open.title;
+    // The cache-expiry risk colour, as on the rail card (style.css draws it
+    // under the tab).
+    if (kwMark && kwMark.key) {
+      tab.dataset.cacheRisk = kwMark.key;
+      tab.style.setProperty("--cache-risk-color", kwMark.color);
+    }
     if (name === active) open.setAttribute("aria-current", "page");
     const dot = document.createElement("span");
     dot.className = rec && typeof dotClassOf === "function"
@@ -4319,6 +4333,12 @@ function renderSessionTabs() {
     label.className = "session-tab-name";
     label.textContent = name;
     open.append(dot, label);
+    if (kwMark && kwMark.chip) {
+      const kwChip = document.createElement("span");
+      kwChip.className = kwMark.chip.cls;
+      kwChip.textContent = kwMark.chip.text;
+      open.append(kwChip);
+    }
     // A session of another project than the rail's is still drawn with its
     // real state (the dot above); what sets it apart is this chip naming
     // the project it belongs to, and the tab's dashed outline.
@@ -9183,6 +9203,18 @@ async function refreshSessions(options) {
     // A rebuild throws away the class the goto press wrote onto its row; this
     // puts it back, so the mark outlives the poll that lands mid-scroll.
     applyGotoFlash();
+  }
+  // Keep-warm's cache time left ("♨ 3m") and its risk colour move with the
+  // clock, not with the rows, so a poll that rebuilt nothing still repaints
+  // the quiet line when they changed (claunch-uz50d.4). Guarded: the
+  // isolated rail harnesses slice refreshSessions alone.
+  if (typeof railKeepwarmSignature === "function") {
+    const kwSig = railKeepwarmSignature(Date.now() / 1000);
+    if (!rebuild && kwSig !== railKeepwarmShown) {
+      const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+      try { applyRailQuiet(); } finally { if (held) held(); }
+    }
+    railKeepwarmShown = kwSig;
   }
   // Back to where the teardown found the reader. Written after every painter
   // that adds lines to the rebuilt rows (the cflow badge, the beads line, the
@@ -29307,6 +29339,76 @@ function keepwarmRiskColor(r) {
   return `hsl(${hue}, 70%, 48%)`;
 }
 
+/* The risk as the one-word key the rail card and the tab carry in
+   data-cache-risk; null when the daemon does not know the last activity. */
+function keepwarmRiskKey(r) {
+  if (r === null || r === undefined) return null;
+  return r > 1 ? "expired" : r > 0.8 ? "high" : r > 0.5 ? "mid" : "low";
+}
+
+/* Seconds until the prompt cache is estimated to expire: the TTL less the
+   time since the last model activity (0 once past it); null when the daemon
+   does not know the last activity (claunch-uz50d.4). */
+function keepwarmCacheLeft(kw, nowSec) {
+  if (!kw || kw.last_activity === null || kw.last_activity === undefined) return null;
+  const ttl = Number(kw.ttl_seconds) || 300;
+  return Math.max(0, ttl - (nowSec - Number(kw.last_activity)));
+}
+
+/* That time in the short form the ♨ chips show: whole minutes ("3m"),
+   "<1m" in the last minute, "1h05m" for an hour TTL, "만료" once past it. */
+function keepwarmLeftShort(secs) {
+  if (secs === null || secs === undefined) return "";
+  if (secs <= 0) return "만료";
+  if (secs < 60) return "<1m";
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  return `${Math.floor(secs / 3600)}h${String(Math.floor((secs % 3600) / 60)).padStart(2, "0")}m`;
+}
+
+/* What a session tab in the top bar shows of keep-warm: a ♨ chip with the
+   cache time left while keep-warm is on (or stopped), the risk colour while
+   the last activity is known, and the tooltip lines. null when there is
+   nothing to show. `sig` is what the tab bar's repaint check compares. */
+function sessionTabKeepwarm(rec, nowSec) {
+  const kw = rec && rec.status !== "exited" ? rec.keepwarm : null;
+  const r = keepwarmRisk(kw, nowSec);
+  const on = !!kw && (kw.state === "on" || kw.state === "stopped");
+  if (r === null && !on) return null;
+  const stopped = on && kw.state === "stopped";
+  const left = keepwarmCacheLeft(kw, nowSec);
+  const short = keepwarmLeftShort(left);
+  const chip = on
+    ? { cls: "session-tab-kw" + (stopped ? " stopped" : ""),
+        text: stopped ? "♨ 정지" : "♨" + (short ? " " + short : "") }
+    : null;
+  const lines = [];
+  if (on) {
+    lines.push(stopped
+      ? "keep-warm: stopped — the cache is estimated expired; it resumes after the next model activity"
+      : `keep-warm: on (TTL ${kw.ttl || "5m"}, ${kw.ttl_source || "?"})`);
+  }
+  if (left !== null) {
+    lines.push(left > 0
+      ? `Prompt cache: expires in about ${fmtSpan(left)} (${keepwarmRiskBand(r)})`
+      : "Prompt cache: estimated expired (past the TTL)");
+  }
+  const key = keepwarmRiskKey(r);
+  return {
+    key, color: keepwarmRiskColor(r), chip, title: lines.join("\n"),
+    sig: [key, short, on ? kw.state : ""].join("|"),
+  };
+}
+
+/* What the rail shows of keep-warm across every session, as one string:
+   refreshSessions repaints the quiet line when it moves between rebuilds. */
+let railKeepwarmShown = null;
+function railKeepwarmSignature(nowSec) {
+  return (sessionsCache || []).map((s) => {
+    const m = sessionTabKeepwarm(s, nowSec);
+    return m ? `${s.name}:${m.sig}` : "";
+  }).join(",");
+}
+
 function keepwarmRiskBand(r) {
   if (r === null || r === undefined) return "unknown";
   if (r < 0.5) return "0–50% of TTL";
@@ -29476,13 +29578,18 @@ function keepwarmQuietFlag(s, nowSec) {
   if (timerLeft > 0) bits.push(fmtSpan(timerLeft));
   else if ((kw.modes || []).includes("window")) bits.push("window");
   const stopped = kw.state === "stopped";
+  // The cache time left leads ("♨ 3m"), the timer or the window after it
+  // (claunch-uz50d.4).
+  const left = keepwarmCacheLeft(kw, nowSec);
+  if (left !== null) bits.unshift(keepwarmLeftShort(left));
   return {
     cls: stopped ? "quiet-keepwarm stopped" : "quiet-keepwarm",
     glyph: "♨",
-    text: stopped ? "만료 추정 — 정지" : bits.join(" ") || "keep-warm",
+    text: stopped ? "만료 추정 — 정지" : bits.join(" · ") || "keep-warm",
     title:
       "keep-warm: the daemon pings this idle session before its prompt cache expires " +
       `(TTL ${kw.ttl || "5m"}, ${kw.ttl_source || "?"}).\n` +
+      (left !== null && left > 0 ? `Prompt cache: expires in about ${fmtSpan(left)}.\n` : "") +
       `Cache-expiry risk: ${keepwarmRiskBand(keepwarmRisk(kw, nowSec))}.\n` +
       (timerLeft > 0 ? `Timer: ${fmtSpan(timerLeft)} left.\n` : "") +
       ((kw.modes || []).includes("window") ? "In a window episode (at most 2 h).\n" : "") +
@@ -29502,7 +29609,7 @@ function applyRailCacheRisk(li, s, nowSec) {
     li.style.removeProperty("--cache-risk-color");
     return;
   }
-  li.dataset.cacheRisk = r > 1 ? "expired" : r > 0.8 ? "high" : r > 0.5 ? "mid" : "low";
+  li.dataset.cacheRisk = keepwarmRiskKey(r);
   li.style.setProperty("--cache-risk-color", keepwarmRiskColor(r));
 }
 
