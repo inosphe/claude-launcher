@@ -387,3 +387,32 @@ def test_pool_prepare_stops_on_an_upload_failure(remote_and_clone, monkeypatch):
     with pytest.raises(pool_scheduler.Refused, match="upload refused"):
         sched.prepare(info, "job-1")
     assert git(r.bare, "for-each-ref", "--format=%(refname)") == "refs/heads/master"
+
+
+def test_pool_prepare_uploads_to_the_workspaces_pool_remote(remote_and_clone, monkeypatch):
+    """The objects go to the remote the pool ref goes to: a workspace whose
+    ``pool_remotes`` entry names ``mirror`` uploads there, not to origin."""
+    from claude_launcher.daemon import pool_scheduler
+    r = remote_and_clone
+    mirror = r.work.parent / "mirror.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "master", str(mirror)], check=True)
+    git(r.work, "remote", "add", "mirror", str(mirror))
+    sha = _commit(r.work, "s1.txt", "x\n", "plain")
+    tree = git(r.work, "rev-parse", f"{sha}^{{tree}}")
+    sched = pool_scheduler.PoolScheduler(
+        None, SimpleNamespace(path=str(r.work.parent / "pool" / "pool.json")),
+        config=lambda: {**pool_scheduler.settings({}), "push_timeout": 30.0,
+                        "remotes": {"ws1": "mirror"}})
+    monkeypatch.setattr(sched, "workspace_of", lambda top: "ws1")
+    seen = []
+
+    def record(cwd, remote, commit, **kw):
+        seen.append((remote, commit, kw.get("base_refs")))
+        return {"lfs": False}
+    monkeypatch.setattr(lfs_push, "ensure_objects", record)
+    info = {"toplevel": str(r.work), "ref": {"commit": sha, "tree": tree}}
+    sched.prepare(info, "job-1")
+    assert [(rm, c) for rm, c, _ in seen] == [("mirror", sha)]
+    assert all(ref.startswith("refs/remotes/mirror/") for ref in seen[0][2])
+    assert git(r.bare, "for-each-ref", "--format=%(refname)") == "refs/heads/master"
+    assert git(mirror, "for-each-ref", "--format=%(refname)").startswith("refs/claunch/pool/")
