@@ -18,6 +18,9 @@ these tests pin:
   (``sync`` when it waits on two or more, ``bottleneck`` when two or more
   wait it), closed issues and closed blockers drop out, and the row lists its
   ``waits`` (with ``to_in_row`` for the canvas) and ``bottlenecks``;
+* an open issue an agent session created (``created_by`` names a session)
+  that belongs to no row -- unassigned, not in progress, not under a row --
+  is listed in the board's ``unclaimed`` list so lost issues stay visible;
 * decisions (gates, requests, QA, asks, nudges), plans, threads, mesh
   messages and sessions all become events of the common shape;
 * a live session's decision counts on the row's ``needs_user``; a session
@@ -193,6 +196,46 @@ def test_waits_sync_and_bottlenecks_from_blocks_edges():
     assert row["counts"]["bottlenecks"] == 2
     assert board["counts"]["waiting_issues"] == 4
     assert board["counts"]["bottlenecks"] == 2
+
+
+def test_unclaimed_agent_created_issues_are_listed_outside_rows():
+    board = workboard.build(
+        [S("s1", status="busy")], [],
+        issues=[
+            ISSUE("lost-1", title="lost one", created_by="s9", created_at=NOW - 500),
+            ISSUE("epic-1", title="lost epic", issue_type="epic",
+                  created_by="s9", created_at=NOW - 400),
+            ISSUE("child-1", title="lost child", parent="epic-1",
+                  created_by="s9", created_at=NOW - 300),
+            ISSUE("lost-assigned", title="assigned to session", created_by="s9",
+                  assignee="s1", created_at=NOW - 200),
+            ISSUE("lost-closed", title="closed", status="closed",
+                  created_by="s9", created_at=NOW - 100),
+            ISSUE("lost-user", title="human filed", created_by="yusanghyun",
+                  created_at=NOW - 50),
+            ISSUE("lost-progress", title="in progress", status="in_progress",
+                  created_by="s9", created_at=NOW - 20),
+        ],
+        now=NOW)
+    # an issue assigned to a session or in progress has a row of its own
+    row_ids = {r["id"] for r in board["rows"]}
+    assert "lost-assigned" in row_ids and "lost-progress" in row_ids
+    assert "lost-1" not in row_ids
+    assert [i["id"] for i in board["unclaimed"]] == ["child-1", "epic-1", "lost-1"]
+    assert board["counts"]["unclaimed"] == 3
+    first = board["unclaimed"][0]
+    assert first["created_by"] == "s9"
+    assert first["root"] == "epic-1" and first["status"] == "open"
+    assert first["created_at"] < NOW and first["assignee"] == ""
+    # a human filing is not an agent issue; active assignees are not listed
+    assert all(i["id"] not in ("lost-user", "lost-closed", "lost-assigned",
+                               "lost-progress") for i in board["unclaimed"])
+    # project filter applies to the unclaimed list as it does to rows
+    other = workboard.build(
+        [S("s1", status="busy")], [],
+        issues=[ISSUE("lost-1", title="lost one", created_by="s9")],
+        now=NOW, project="other")
+    assert other["unclaimed"] == [] and other["counts"]["unclaimed"] == 0
 
 
 def test_interested_decisions_are_listed_in_attention():
