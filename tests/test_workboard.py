@@ -13,6 +13,11 @@ these tests pin:
   dependency edges, with missing parent links synthesized), an issue event
   names its ``parent_issue``, a session event lists its linked ``issues``
   and a pin event names its ``pin_issue``, so the page can draw the flow;
+* wait relations come from beads ``blocks`` edges (from waits on to): an
+  issue event names its open ``waits_on`` blockers and its active ``waiters``
+  (``sync`` when it waits on two or more, ``bottleneck`` when two or more
+  wait it), closed issues and closed blockers drop out, and the row lists its
+  ``waits`` (with ``to_in_row`` for the canvas) and ``bottlenecks``;
 * decisions (gates, requests, QA, asks, nudges), plans, threads, mesh
   messages and sessions all become events of the common shape;
 * a live session's decision counts on the row's ``needs_user``; a session
@@ -124,6 +129,70 @@ def test_issue_edges_keep_dependencies_and_synthesize_missing_parents():
     assert all(e["to"] != "out" and e["from"] != "out" for e in row["issue_edges"])
     events = {e["issue_id"]: e for e in row["events"] if e["kind"] == "issue"}
     assert events["c-2"]["parent_issue"] == "c-1"
+
+
+def test_waits_sync_and_bottlenecks_from_blocks_edges():
+    board = workboard.build(
+        [S("s1", issue="e-1", status="busy"), S("s2", issue="e-2", status="busy"),
+         S("s3", issue="e-3", status="busy"), S("s6", issue="e-6", status="busy")],
+        [],
+        issues=[
+            ISSUE("e-0", title="epic", issue_type="epic", status="in_progress"),
+            ISSUE("e-1", parent="e-0", status="in_progress", assignee="s1"),
+            ISSUE("e-2", parent="e-0", status="in_progress", assignee="s2"),
+            ISSUE("e-3", parent="e-0", status="in_progress", assignee="s3"),
+            ISSUE("e-4", parent="e-0", status="closed"),
+            ISSUE("e-5", parent="e-0", status="open"),
+            ISSUE("e-6", parent="e-0", status="open", assignee="s6"),
+            ISSUE("out", title="outside blocker", status="open"),
+        ],
+        edges=[
+            {"from": "e-1", "to": "e-0", "type": "parent-child"},
+            {"from": "e-2", "to": "e-0", "type": "parent-child"},
+            {"from": "e-3", "to": "e-0", "type": "parent-child"},
+            {"from": "e-4", "to": "e-0", "type": "parent-child"},
+            {"from": "e-5", "to": "e-0", "type": "parent-child"},
+            {"from": "e-6", "to": "e-0", "type": "parent-child"},
+            {"from": "e-1", "to": "e-2", "type": "blocks"},
+            {"from": "e-2", "to": "e-3", "type": "blocks"},
+            {"from": "e-5", "to": "e-2", "type": "blocks"},
+            {"from": "e-5", "to": "e-3", "type": "blocks"},
+            {"from": "e-5", "to": "e-4", "type": "blocks"},
+            {"from": "e-5", "to": "out", "type": "blocks"},
+            {"from": "e-6", "to": "e-3", "type": "blocks"},
+        ],
+        now=NOW)
+    row = next(r for r in board["rows"] if r["id"] == "e-0")
+    ev = {e["issue_id"]: e for e in row["events"] if e["kind"] == "issue"}
+    # waiting on one open blocker; a closed blocker drops out
+    assert [b["id"] for b in ev["e-1"]["waits_on"]] == ["e-2"]
+    assert ev["e-1"]["waiting"] and not ev["e-1"]["sync"]
+    assert ev["e-1"]["waiter_count"] == 0 and not ev["e-1"]["bottleneck"]
+    # waiting on three open blockers (one outside the row) is synchronisation
+    assert [b["id"] for b in ev["e-5"]["waits_on"]] == ["e-2", "e-3", "out"]
+    assert ev["e-5"]["waiting"] and ev["e-5"]["sync"]
+    assert ev["e-5"]["waits_on"][2]["row"] == "out"
+    # two and three active waiters make a bottleneck; the closed issue has none
+    assert ev["e-2"]["bottleneck"] and ev["e-2"]["waiter_count"] == 2
+    assert [w["id"] for w in ev["e-2"]["waiters"]] == ["e-1", "e-5"]
+    assert ev["e-3"]["bottleneck"] and ev["e-3"]["waiter_count"] == 3
+    assert [w["id"] for w in ev["e-3"]["waiters"]] == ["e-2", "e-5", "e-6"]
+    assert not ev["e-4"]["waiting"] and not ev["e-4"]["bottleneck"]
+    assert ev["e-4"]["waits_on"] == [] and ev["e-4"]["waiters"] == []
+    # row summary: waits keep the external blocker, drop the closed one
+    waits = {(w["from"], w["to"]): w for w in row["waits"]}
+    assert set(waits) == {
+        ("e-1", "e-2"), ("e-2", "e-3"), ("e-5", "e-2"),
+        ("e-5", "e-3"), ("e-5", "out"), ("e-6", "e-3")}
+    assert waits[("e-1", "e-2")]["to_in_row"] is True
+    assert waits[("e-5", "out")]["to_in_row"] is False
+    assert waits[("e-5", "out")]["to_row"] == "out"
+    assert [(b["id"], b["waiter_count"]) for b in row["bottlenecks"]] == [
+        ("e-3", 3), ("e-2", 2)]
+    assert row["counts"]["waiting"] == 4
+    assert row["counts"]["bottlenecks"] == 2
+    assert board["counts"]["waiting_issues"] == 4
+    assert board["counts"]["bottlenecks"] == 2
 
 
 def test_interested_decisions_are_listed_in_attention():

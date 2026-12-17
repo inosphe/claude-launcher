@@ -154,6 +154,9 @@ globalThis.WorkboardPage = (() => {
     if (e.pinned) cls.push("pinned");
     if (isInterested(e)) cls.push("interested");
     if (isInterested(e) && e.needs_user && !e.parked && !e.for_parent) cls.push("hot");
+    if (e.waiting) cls.push("waiting");
+    if (e.sync) cls.push("sync");
+    if (e.bottleneck) cls.push("bottleneck");
     if (e.kind === "session") cls.push(`st-${stateOf(e).cls}`);
     if (selectedNow) cls.push("selected");
     return cls.join(" ");
@@ -332,10 +335,17 @@ globalThis.WorkboardPage = (() => {
     const nodeByKey = new Map();
     let col = 0;
     if (rootKey) {
+      const rootWaits = (Array.isArray(row.waits) ? row.waits : [])
+        .filter((w) => w && w.from === rootId && w.to);
+      const rootBn = (Array.isArray(row.bottlenecks) ? row.bottlenecks : [])
+        .find((b) => b && b.id === rootId);
       const rootNode = {
         key: rootKey, eventId: null, kind: "epic", band: rootBandKey, col: 0,
         at: (row.issue && Number.isFinite(row.issue.updated_at)) ? row.issue.updated_at : null,
         title: (row && (row.title || rootId)) || rootId, event: null,
+        waiting: rootWaits.length > 0, sync: rootWaits.length >= 2,
+        waitsCount: rootWaits.length,
+        bottleneck: !!rootBn, waiterCount: rootBn ? rootBn.waiter_count : 0,
       };
       nodes.push(rootNode);
       nodeByKey.set(rootKey, rootNode);
@@ -478,9 +488,26 @@ globalThis.WorkboardPage = (() => {
       else if (rootKey) addEdge(rootKey, ek, "attach");
     }
 
+    /* Wait edges: issue nodes in this row that wait on another node of the
+       same row (beads `blocks`: from waits on to). Cross-row blockers have
+       no node here; their wait is carried by the issue node's badge and the
+       detail panel. */
+    const waits = [];
+    const waitSeen = new Set();
+    for (const w of (Array.isArray(row && row.waits) ? row.waits : [])) {
+      if (!w || !w.from || !w.to) continue;
+      const a = issueKeyOf(w.from);
+      const b = issueKeyOf(w.to);
+      if (!a || !b || a === b) continue;
+      const sig = `${a}\u0000${b}`;
+      if (waitSeen.has(sig)) continue;
+      waitSeen.add(sig);
+      waits.push({ from: a, to: b, type: "wait" });
+    }
+
     return {
       root: rootKey, rootBand: rootBandKey, columns: col, bands, nodes,
-      edges: simplifyDepEdges(edges),
+      edges: simplifyDepEdges(edges), waits,
     };
   }
 
@@ -661,6 +688,10 @@ globalThis.WorkboardPage = (() => {
     // different y offsets (inside the node's side height, 3 px apart)
     const RAIL_OFFSETS = [0];
     for (let d = 3; d <= 33; d += 3) RAIL_OFFSETS.push(d, -d);
+    const railShift = Number.isFinite(layout.railShift) ? layout.railShift : 0;
+    const railOffsets = railShift
+      ? RAIL_OFFSETS.map((o, i) => (i === 0 ? railShift : (o > 0 ? o + Math.abs(railShift) : o - Math.abs(railShift))))
+      : RAIL_OFFSETS;
     const byBand = new Map();
     for (const iv of intervals) {
       if (!byBand.has(iv.band)) byBand.set(iv.band, []);
@@ -674,8 +705,8 @@ globalThis.WorkboardPage = (() => {
         for (const rail of used) {
           if (rail.lastEnd <= iv.x1 - 3) { picked = rail; break; }
         }
-        if (!picked && used.length < RAIL_OFFSETS.length) {
-          picked = { offset: RAIL_OFFSETS[used.length], lastEnd: -Infinity };
+        if (!picked && used.length < railOffsets.length) {
+          picked = { offset: railOffsets[used.length], lastEnd: -Infinity };
           used.push(picked);
         }
         if (!picked) {
@@ -761,6 +792,11 @@ globalThis.WorkboardPage = (() => {
     if (entries.length) {
       for (const r of routeEdges({ ...layout, edges: entries })) {
         out.push({ ...r, type: "entry" });
+      }
+    }
+    if (layout.waits && layout.waits.length) {
+      for (const r of routeEdges({ ...layout, edges: layout.waits, railShift: 6 })) {
+        out.push({ ...r, type: "wait" });
       }
     }
     return out;
@@ -884,6 +920,29 @@ globalThis.WorkboardPage = (() => {
     return box;
   }
 
+  function waitRefLine(ref) {
+    const line = node("div", "wb-wait-ref");
+    const a = node("a", "wb-wait-id", ref.id || "?");
+    a.href = `#/beads/${encodeURIComponent(ref.id || "")}`;
+    line.appendChild(a);
+    if (ref.status) line.appendChild(node("span", `wb-issue-status s-${ref.status}`, ref.status));
+    if (ref.title && ref.title !== ref.id) {
+      line.appendChild(node("span", "wb-wait-title", ref.title));
+    }
+    if (ref.assignee) line.appendChild(node("span", "wb-assignee", ref.assignee));
+    return line;
+  }
+
+  function waitBlock(label, refs, total) {
+    const box = node("div", "wb-waits");
+    box.appendChild(node("div", "wb-waits-head", label));
+    for (const ref of refs) box.appendChild(waitRefLine(ref));
+    if (total != null && total > refs.length) {
+      box.appendChild(node("div", "wb-waits-more", `외 ${total - refs.length}건`));
+    }
+    return box;
+  }
+
   function eventCard(e, nowS, selectedNow) {
     const cls = ["wb-ev", `k-${e.kind}`];
     if (e.pinned) cls.push("pinned");
@@ -929,7 +988,18 @@ globalThis.WorkboardPage = (() => {
       if (e.status) meta.appendChild(node("span", `wb-issue-status s-${e.status}`, e.status));
       if (e.assignee) meta.appendChild(node("span", "wb-assignee", e.assignee));
       if (e.priority != null) meta.appendChild(node("span", "wb-priority", `P${e.priority}`));
+      if (e.sync) meta.appendChild(node("span", "wb-badge sync", `동기화 · 막는 일감 ${e.waits_on.length}`));
+      else if (e.waiting) meta.appendChild(node("span", "wb-badge wait", "대기"));
+      if (e.bottleneck) meta.appendChild(node("span", "wb-badge bottleneck", `병목 · 대기 ${e.waiter_count}`));
       if (meta.childNodes.length) card.appendChild(meta);
+      if (Array.isArray(e.waits_on) && e.waits_on.length) {
+        card.appendChild(waitBlock(
+          e.sync ? `막는 일감 ${e.waits_on.length}` : "막는 일감", e.waits_on));
+      }
+      if (Array.isArray(e.waiters) && e.waiters.length) {
+        card.appendChild(waitBlock(
+          `이 일감을 기다리는 일감 ${e.waiter_count}`, e.waiters, e.waiter_count));
+      }
     } else if (e.kind === "message") {
       const meta = node("div", "wb-ev-meta");
       if (e.mesh) meta.appendChild(node("span", "wb-mesh", e.mesh));
@@ -970,6 +1040,11 @@ globalThis.WorkboardPage = (() => {
     }
     if (row.needs_user) head.appendChild(node("span", "wb-badge needs", `결정 ${row.needs_user}`));
     if (row.parked) head.appendChild(node("span", "wb-badge parked", `정리 ${row.parked}`));
+    if (row.counts && row.counts.bottlenecks) {
+      const b = node("span", "wb-badge bottleneck", `병목 ${row.counts.bottlenecks}`);
+      b.title = "둘 이상의 일감이 이 일감을 기다립니다";
+      head.appendChild(b);
+    }
     epic.appendChild(head);
     epic.appendChild(node("div", "wb-epic-title", row.title || row.id));
 
@@ -986,6 +1061,7 @@ globalThis.WorkboardPage = (() => {
     if (row.live) counts.push(`실행 ${row.live}`);
     if (row.busy) counts.push(`작업 중 ${row.busy}`);
     if (row.ended) counts.push(`종료 ${row.ended}`);
+    if (row.counts && row.counts.waiting) counts.push(`대기 ${row.counts.waiting}`);
     if (counts.length) meta.appendChild(node("span", "wb-counts", counts.join(" · ")));
     if (row.last_activity_at) {
       meta.appendChild(node("span", "wb-when", `활동 ${ago(row.last_activity_at, nowS)}`));
@@ -1005,6 +1081,19 @@ globalThis.WorkboardPage = (() => {
       prog.appendChild(node("span", "wb-progress-text", text));
       epic.appendChild(prog);
     }
+    const bn = Array.isArray(row.bottlenecks) ? row.bottlenecks : [];
+    if (bn.length) {
+      const box = node("div", "wb-epic-bottlenecks");
+      box.appendChild(node("span", "wb-epic-bottlenecks-label", "병목"));
+      for (const it of bn.slice(0, 3)) {
+        const a = node("a", "wb-wait-id", it.id);
+        a.href = `#/beads/${encodeURIComponent(it.id)}`;
+        a.title = `${it.title || it.id} · 대기 ${it.waiter_count}`;
+        box.appendChild(a);
+      }
+      if (bn.length > 3) box.appendChild(node("span", "wb-waits-more", `외 ${bn.length - 3}건`));
+      epic.appendChild(box);
+    }
     return epic;
   }
 
@@ -1019,6 +1108,8 @@ globalThis.WorkboardPage = (() => {
     const e = n.event;
     const cls = n.kind === "epic"
       ? `wb-node k-epic wb-root-node${selected && selected.key === n.key ? " selected" : ""}`
+        + (n.waiting ? " waiting" : "") + (n.sync ? " sync" : "")
+        + (n.bottleneck ? " bottleneck" : "")
       : nodeClass(e, selected && selected.key === n.key);
     const btn = node("button", cls);
     btn.type = "button";
@@ -1039,6 +1130,38 @@ globalThis.WorkboardPage = (() => {
       head.appendChild(node("span", "wb-node-nudge", "결정"));
     } else if (e && e.pinned) {
       head.appendChild(node("span", "wb-node-pin", "pin"));
+    }
+    if (n.kind === "epic") {
+      if (n.bottleneck) {
+        const w = node("span", "wb-node-wait bottleneck", `병목 ${n.waiterCount}`);
+        w.title = `이 일감을 기다리는 일감 ${n.waiterCount}`;
+        head.appendChild(w);
+      }
+      if (n.sync) {
+        const w = node("span", "wb-node-wait sync", `동기화 ${n.waitsCount}`);
+        w.title = `막는 일감 ${n.waitsCount}`;
+        head.appendChild(w);
+      } else if (n.waiting) {
+        const w = node("span", "wb-node-wait", "대기");
+        w.title = `막는 일감 ${n.waitsCount}`;
+        head.appendChild(w);
+      }
+    }
+    if (e && e.kind === "issue") {
+      if (e.bottleneck) {
+        const w = node("span", "wb-node-wait bottleneck", `병목 ${e.waiter_count}`);
+        w.title = `이 일감을 기다리는 일감 ${e.waiter_count}`;
+        head.appendChild(w);
+      }
+      if (e.sync) {
+        const w = node("span", "wb-node-wait sync", `동기화 ${e.waits_on.length}`);
+        w.title = `막는 일감 ${e.waits_on.length}`;
+        head.appendChild(w);
+      } else if (e.waiting) {
+        const w = node("span", "wb-node-wait", "대기");
+        w.title = `막는 일감 ${e.waits_on.length}`;
+        head.appendChild(w);
+      }
     }
     btn.appendChild(head);
     btn.appendChild(node("div", "wb-node-title", n.title || n.key));
@@ -1237,6 +1360,32 @@ globalThis.WorkboardPage = (() => {
       const p = row.progress || {};
       box.appendChild(node("div", "wb-ev-detail",
         `하위 일감 ${p.done || 0}/${p.total || 0}` + (p.current ? ` · 진행 ${p.current}` : "")));
+      const bn = Array.isArray(row.bottlenecks) ? row.bottlenecks : [];
+      if (bn.length) {
+        box.appendChild(waitBlock(`병목 · 기다리는 일감이 있는 일감 ${bn.length}`, bn));
+      }
+      const external = (Array.isArray(row.waits) ? row.waits : [])
+        .filter((w) => w && !w.to_in_row);
+      if (external.length) {
+        const ext = node("div", "wb-waits");
+        ext.appendChild(node("div", "wb-waits-head", `행 밖 일감 대기 ${external.length}`));
+        for (const w of external) {
+          const line = node("div", "wb-wait-ref");
+          const a = node("a", "wb-wait-id", w.from);
+          a.href = `#/beads/${encodeURIComponent(w.from)}`;
+          line.appendChild(a);
+          line.appendChild(node("span", "wb-wait-arrow", "→"));
+          const b = node("a", "wb-wait-id", w.to);
+          b.href = `#/beads/${encodeURIComponent(w.to)}`;
+          line.appendChild(b);
+          if (w.to_status) line.appendChild(node("span", `wb-issue-status s-${w.to_status}`, w.to_status));
+          if (w.to_title && w.to_title !== w.to) {
+            line.appendChild(node("span", "wb-wait-title", w.to_title));
+          }
+          ext.appendChild(line);
+        }
+        box.appendChild(ext);
+      }
       panel.appendChild(box);
       return panel;
     }
@@ -1318,6 +1467,8 @@ globalThis.WorkboardPage = (() => {
       let summary = `행 ${c.rows} · 응답 대기 ${c.needs_user} · 고정 ${c.pinned_rows} · ` +
         `실행 세션 ${c.live_sessions} · 작업 중 ${c.busy_sessions}`;
       if (c.interested_waiting) summary += ` · 관심 대기 ${c.interested_waiting}`;
+      if (c.waiting_issues) summary += ` · 대기 ${c.waiting_issues}`;
+      if (c.bottlenecks) summary += ` · 병목 ${c.bottlenecks}`;
       top.appendChild(node("span", "wb-summary", summary));
     }
     const pick = node("select", "wb-project-pick");
