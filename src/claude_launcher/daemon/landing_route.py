@@ -668,6 +668,7 @@ class Router:
                 self.from_record = True
                 return hit[0], hit[1], why, hit[2]
         wide_blind: List[str] = [] if blind is None else blind
+        held_back = len(deferred) if deferred is not None else 0
         wide, wide_refused = self.wide(scope, names, repo, tried, wide_blind,
                                        deferred=deferred)
         if wide:
@@ -677,8 +678,11 @@ class Router:
             if cache is not None:
                 self._record(cache, key, lead, holder, mname)
             return lead, holder, why, mname
-        if cache is not None and not wide_blind:
-            # A definite "nobody"; a blind walk (Target.undecidable) keeps it.
+        postponed = deferred is not None and len(deferred) > held_back
+        if cache is not None and not wide_blind and not postponed:
+            # A definite "nobody". A blind walk (Target.undecidable) keeps the
+            # record, and so does a deferred one: a leader between rounds
+            # (Target.deferred) is still the receiver once its queue stands up.
             try:
                 cache.drop(key)
             except Exception:  # noqa: BLE001 - a record is an optimisation

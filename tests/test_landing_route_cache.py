@@ -278,3 +278,30 @@ def test_push_and_probe_read_the_same_record(world, monkeypatch):
     assert doc2["from_record"] is True
     assert (doc2["owner"], doc2["holder"]) == (doc["owner"], doc["holder"])
     assert world.wide_calls == 1
+
+
+def test_a_deferred_answer_keeps_the_record(world):
+    """A leader whose queue is between rounds is a deferred answer
+    (Target.deferred); the record stays for the round that follows."""
+    _ask(world)
+    _run_done(world)
+    r = world.router()
+    r.slots = lambda name, repo: list(world.runs.get(name, []))
+    found = r.independent("/w", "w")
+    assert found.holder is None and found.deferred
+    assert len(world.cache.keys()) == 1
+    world.runs["s29"] = [("/lead", "s29@main", "running")]
+    again = _ask(world)
+    assert again.owner == "s29" and again.from_record
+
+
+def test_a_record_naming_an_asked_leader_is_not_used(world):
+    """A recorded leader the first pass already asked (``tried``) is not
+    answered from the record."""
+    _ask(world)
+    r = world.router()
+    key = ("/repo", "independent", ("own",))
+    rec = world.cache.get(key)
+    assert rec is not None
+    assert r._from_record(rec, "w", "/repo", ["own"], set()) is not None
+    assert r._from_record(rec, "w", "/repo", ["own"], {"s29"}) is None
