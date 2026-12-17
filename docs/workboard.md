@@ -1,114 +1,124 @@
-# 작업 보드 (claunch-29dda)
+# 작업 보드 (claunch-7oy1d)
 
-대시보드 rail 메뉴 **Work**(`#/work`)가 여는 페이지다. 데몬이 관리하는 모든 작업 트리와, 사람이 답해야 하는 결정을
-한 화면에 보인다. 결정 타임라인(`#/timeline`, claunch-al7b9)과 맥락 페이지(`#/context`, claunch-5cijd)를 대체하고,
-두 기능의 코드·라우트·설정·테스트는 이 회차에서 제거됐다. 옛 주소 `#/timeline`·`#/context`는 이 페이지를 연다.
+대시보드 rail 메뉴 **Work**(`#/work`)가 여는 페이지다. 목적은 진행 중인 모든 작업의 맥락을
+한 화면에서 모아 보는 것이다. 화면의 기본 구조는 2차원 매트릭스이다.
 
-## 1. 두 기능의 목적
+- 왼쪽(행): 최상위 beads 일감(에픽). 이슈에 속하지 않는 세션 트리는 세션 행으로 따로 둔다.
+- 오른쪽(진행): 담당 세션, 하위 일감, 관련 thread 메시지, 사용자 입력(`type for this session`),
+  메시지, plan, 사용자 결정이 필요한 게이트·nudge, 그리고 세션이 건 interest pin.
 
-두 기능은 같은 문제에서 출발했다. claunch-al7b9의 사용자 지시(2026-11-09): 「수십~수백 개의 세션 사이에서 사용자는
-도움이 필요한 세션을 찾아다니며 판단과 입력을 수행해야 했고, 이제 인지적 파산 상태다」. 요구는 두 가지였다.
+claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·`#/context`는 여전히 이
+페이지를 연다.
 
-- 사용자가 결정해야 하는 사항은 항상 하나의 직렬화된 메인 줄에 있어야 한다.
-- 결정이 필요 없는 진행 보고는 그 줄에 있을 필요가 없다.
+## 1. 단위
 
-claunch-5cijd(2026-11-16)는 같은 목적을 세션 대화 요약과 사용자의 주의 맥락(stack·LRU, 이후 주의 경로 복기)으로
-풀려고 했다.
-
-## 2. 실패 분석
-
-### 2.1 결정 타임라인 (`#/timeline`)
-
-| 문제 | 근거 |
+| 단위 | 내용 |
 |---|---|
-| 화면의 기본 축이 시간이다. 사람이 관리하는 대상은 작업(누가 무엇을 맡아 어디까지 했는가)이고, 시간축은 그 질문에 답하지 않는다 | 사용자 지적 「구간/최근 활동이 무슨 의미인지 모르겠다」(th-e526d4, 2026-11-15) |
-| 레인 단위가 세션이다. 한 요청이 부모와 자식 여러 세션으로 나뉘면 레인이 그만큼 늘고, 같은 작업이 여러 줄로 흩어진다 | 「너무 많은 행이 보인다」, 「한 세션이 여러 일감을 가지면 묶자」(th-4c735a) |
-| 메인 줄이 실제로 막힌 결정과 정리용 결정을 구분하지 않는다. 그 결과 필터·등급·무시 버튼이 계속 추가됐다 | 「오래된 release-decision이 너무 많다」(th-4c735a). 2026-12-07 측정: 열린 게이트 264건 중 234건이 `settle/release-decision`, 13건이 `settle/end-decision`이고 모두 hold된 세션의 것이다 |
-| 기능 개선의 대부분이 탐색 장치(커서 저장, 포커스 복구, 화살표 순회 규칙, 티어 거리, 표시 기간 하한)에 쓰였다 | `docs/timeline.md`(제거됨)의 「표시 기간 · 커서 · 무시 · thread 읽음」 절, th-b8af04·th-e526d4의 요청 목록 |
-| 데몬 상태를 별도 원장(SQLite)에 복사하는 수집기를 두어, 원장과 데몬의 상태가 갈라지는 문제를 계속 고쳤다 | 닫힘 판정(`GATE_STALE_CLOSER`), 수집 지연(claunch-0ephi.11의 kick 훅), 읽음 시각 오류(claunch-ue1q6.3.1) |
+| 행 (에) | `parent-child` 관계로 최상위에 있는 beads 일감. 아래에 연결된 세션, 진행 중인 하위 일감(`in_progress`·`in_review`·`blocked`), 또는 pin이 있으면 행이 된다 |
+| 세션 행 | 이슈와 연결되지 않은 세션 트리(루트 세션과 그 자식). 루트의 `task_line`을 제목으로 쓴다 |
+| 이벤트 | 행 오른쪽에 놓이는 모든 진행 요소. 공통 필드 `id`, `kind`, `issue`, `session`, `title`, `detail`, `at`, `href`, `needs_user`, `urgent`, `pinned`, `parked`를 갖는다 |
 
-### 2.2 맥락 페이지 (`#/context`)
+## 2. 이벤트의 종류
 
-| 문제 | 근거 |
+| kind | 내용 |
 |---|---|
-| 1차 구성(대화 요약 트리)은 사용자가 모든 항목을 펼쳐 봐야 했다 | 「다 folded 해놓으면 나보고 일일이 펼쳐서 보라는 얘기냐」(th-dc1fb9, 2026-11-16) |
-| 분류(통합 트리·Jev 주제 판정·stack·LRU)를 사용자가 폐기했다 | 「LRU 컨셉은 폐기해도 돼」, 「능동적으로 분류하는 게 아니라 사용자의 타임라인을 복기하는 방식으로」(th-dc1fb9, 2026-11-17). 분류 코드 제거 이슈 claunch-5cijd.14가 열린 채 남았다 |
-| 2차 구성(주의 경로 복기)은 사용자가 과거에 무엇을 봤는지를 그린다. 지금 무엇이 막혀 있는지는 이 그림에서 읽히지 않는다 | 「보라색 선과 짧은 파란색 선을 이해하기 어렵다」, 「특별히 주의할 history가 없는 행은 접자」(th-8ee12f, 2026-11-25) |
-| 입력이 LLM 요약이라 비용·지연·예산 설정이 따로 필요했다. 요약은 대화를 다시 쓴 것이고, 작업 상태의 기록(이슈·런·게이트)을 읽지 않는다 | `ctxsum_budget_tokens`, `ctxsum_llm_timeout` 등 `ctxsum*` 설정 24개(제거됨), claunch-5cijd.4·.6·.8 |
+| `nudge` | 사용자의 결정을 기다리는 flow nudge(`flow_nudge.NudgeBoard`) |
+| `gate` | 열린 cflow 런 게이트. 부모 세션이 답하는 게이트는 `for_parent: true`이며 `needs_user`가 아니다 |
+| `ask` | 답이 없는 thread 질문 중 런 게이트가 없는 것 |
+| `qa` | 열린 QA 질문 |
+| `spawn`·`kill`·`adopt`·`restart` | 대기 중인 승인 요청 |
+| `session` | 담당 세션과 상태, 역할, `type for this session` 입력창(`input: true`) |
+| `plan` | 세션 plan의 제목, 단계 진행(`done`/`steps`), 결정 대기 수(`waiting`) |
+| `issue` | 에픽 아래의 하위 일감과 상태·담당·우선순위 |
+| `thread` | 관련 thread의 제목, 주제, 마지막 메시지 요약, 열린 질문 수(`open_asks`) |
+| `message` | 관련 세션이 보내거나 받은 최근 mesh 메시지(최근 24시간) |
+| `pin` | 세션이 이 일감에 건 interest pin과 그 설명(`note`) |
 
-### 2.3 공통 원인
+한 행의 이벤트 순서는 `pinned` 우선, 그다음 사용자 결정 대기(`needs_user`이고 `parked`가
+아님), 종류 순서, 최신순이다. 반복되는 이벤트에는 상한이 있다(`ISSUE_EVENT_LIMIT`,
+`THREAD_EVENT_LIMIT`, `MESSAGE_EVENT_LIMIT`). 전체 수는 행의 `progress`·`counts`에 남는다.
 
-- 두 기능 모두 작업 상태를 기록한 정본(세션의 spawn 관계, beads 이슈, cflow 게이트, 승인 요청)을 직접 보여 주지 않았다.
-  타임라인은 그것을 사건 원장으로 다시 만들었고, 맥락 페이지는 대화를 요약해서 추정했다.
-- 두 기능 모두 「무엇을 보여 주지 않을지」를 데이터의 성질로 정하지 못하고 필터·등급·접기로 정했다. 정리용 결정과
-  실제로 실행을 막는 결정은 세션 상태(실행 중인가)만으로 구분된다.
+### 결정의 상태
 
-## 3. 단위 검토
+- `needs_user`: 사용자가 결정하거나 답해야 하는 이벤트다.
+- `parked`: 기다리는 세션이 실행 중이 아닐 때(보류·일시정지·지연·실패) 참이다. 이벤트는
+  표시하지만 행의 `needs_user` 수에 넣지 않고, 행 정렬에서도 실행 중 대기 뒤에 둔다.
+- `for_parent`: 부모 세션이 답하는 게이트다. `needs_user`는 거짓이다.
 
-| 단위 | 실측 (2026-12-07) | 판단 |
-|---|---|---|
-| 프로젝트 | 살아 있는 세션 37개가 3개 프로젝트(claunch·gds6·default)에 있다 | 너무 크다. 한 프로젝트에 서로 무관한 요청이 10개 이상 섞인다. 필터로 쓴다 |
-| 메시 | `claunch` 메시 하나에 290명이 있고 프로젝트를 넘나든다 | 메시는 메시지 경로의 위상이고 작업 단위가 아니다. 쓰지 않는다 |
-| 세션 | 37개 | 타임라인이 쓴 단위다. 한 작업이 여러 줄로 흩어진다(2.1) |
-| **spawn 트리(루트 세션 + 하위)** | 루트 22개. 루트는 사람이 하나의 요청으로 만든 세션이고 그 이슈가 요청을 담는다(예: `s6451` 아래 자식 5개와 리뷰어 4개, `s7458` 아래 자식 2개와 리뷰어 1개) | **채택.** 한 트리가 사람의 요청 하나에 해당하고, 자식의 이슈는 그 요청의 부분이다 |
+## 3. 세션과 일감의 연결
 
-coordinator(리더) 단위는 spawn 트리의 특수한 경우다. 리더가 spawn한 세션은 그 리더의 트리에 들어간다. 부모 기록이
-사라진 세션(부모가 archived·killed)은 그 자신이 루트가 되고 `parent_gone`으로 표시된다.
+세션은 다음 중 하나로 일감과 연결된다.
 
-## 4. 구성
+- `sdef.issue`가 그 일감이거나 그 하위 일감이다.
+- 세션 task 본문의 `issue: <id>` 참조(`beads.issue_refs`).
+- 일감의 `assignee`가 그 세션이다.
+- 세션이 그 일감(또는 하위 일감)에 `work_pin`을 걸었다.
 
-### 4.1 데이터 (`GET /api/workboard`, `daemon/workboard.py`)
+세션에 직접 연결된 일감이 없으면 spawn 부모의 연결을 물려받는다. 이슈와 연결되지 않는
+세션 트리는 세션 행이 된다. 일감 행의 `project`는 그 행에 연결된 세션의 프로젝트로 정하고,
+세션이 없으면 `default`다.
 
-요청마다 데몬의 기록에서 바로 만든다. 별도 원장·백그라운드 수집기·LLM 호출이 없다.
+## 4. 데이터 (`GET /api/workboard`)
+
+요청마다 데몬의 기록에서 바로 만든다. 별도 원장과 백그라운드 수집기, LLM 호출이 없다.
 
 | 출처 | 읽는 것 |
 |---|---|
-| 세션 레지스트리 (`manager.list()`) | `running`·`hold`·`paused`·`delayed`·`failed` 범주의 세션. `archived`·`killed`는 읽지 않는다 |
-| 게이트 레지스트리 (`app["gates"]`) | 열린 cflow 게이트(ask·choose·visit_limit) |
+| 세션 레지스트리 | `running`·`hold`·`paused`·`delayed`·`failed` 범주 세션. `archived`·`killed`는 읽지 않는다 |
+| beads 보드 (`Board.work_boards`) | 각 보드의 이슈 목록과 의존성 엣지. `issues_or_stale`로 캐시를 쓰고, 목록이 엣지를 담고 있으면 추가 조회를 하지 않는다 |
+| 게이트 레지스트리 | 열린 cflow 게이트 |
 | spawn·kill·adopt·restart 게이트 | `pending`(adopt는 `moving` 포함) 요청 |
-| QA 저장소 (`qa.rail()`) | `open`·`stale` 질문 |
-| thread 저장소 (`open_plain_asks`) | 답이 없는 thread_ask 중 런 게이트가 없는 것(게이트 ask는 게이트 레지스트리 행과 같은 결정이다) |
+| QA 저장소 | `open`·`stale` 질문 |
+| thread 저장소 (`ThreadStore.work_threads`) | 실행 중 세션의 thread와, work report가 이슈를 가리키는 thread |
+| plan 저장소 (`PlanStore.rail`) | 세션별 plan 요약 |
+| nudge 보드 (`app["flow_nudge"]`) | `pending` nudge |
+| mesh (`MeshManager.meshes_for_session`·`history`) | 관련 세션의 최근 메시지 |
+| pin 저장소 (`PinStore`) | 모든 세션의 pin |
 
-결정은 세 곳 중 하나에 놓인다.
+한 출처를 읽지 못하면 나머지로 답하고 `sources`에 그 출처의 오류를 적는다. 페이지는 `ok`와
+`absent`를 제외한 출처를 오류 줄로 표시한다. `?project=`는 행을 그 프로젝트로 거른다.
 
-- `needs`(응답 대기): 실행 중인 세션의 결정. 긴급(`urgent`, 재기동 요청) 먼저, 그다음 오래된 순. 사람의 단일 대기열이다.
-- `parked`(정리 대기): 실행 중이 아닌 세션(보류·일시정지·지연·실패)의 결정. 대부분 hold된 세션의 release-decision이다.
-- 노드의 `parent_waits`: 카드가 `held_by_parent`인 게이트. 부모 세션이 답할 게이트라 두 목록 어디에도 넣지 않는다.
+응답의 행은 다음 필드를 갖는다: `id`, `kind`(`epic`·`issue`·`session`), `issue_id`,
+`issue`, `title`, `project`, `pinned`, `needs_user`, `parked`, `live`, `busy`, `sessions`,
+`ended`, `progress`(`total`, `done`, `current`, `percent`), `last_activity_at`, `counts`,
+`events`. 행 정렬은 `pinned` → 사용자 결정 대기 → 실행 세션 있음 → 최근 활동 순이다.
 
-트리는 `trees`(실행 중인 세션이 하나라도 있음)와 `resting`(없음)으로 나뉜다. `trees`의 순서는 응답 대기가 있는 트리
-(가장 오래된 대기 순) → 작업 중(`busy`) 세션이 있는 트리 → 최근 활동 순이다. `?project=`는 루트의 프로젝트로 트리를
-거른다(`default`는 프로젝트가 없는 루트).
+## 5. interest pin
 
-한 출처를 읽지 못하면 나머지로 답하고 `sources`에 그 출처의 오류를 적는다. 페이지가 그 사실을 표시한다.
+세션은 어떤 일감의 진행에 자신이 기여하지만 그 일감이 `sdef.issue`가 아닐 때, 그 일감에
+약한 관심 관계를 걸 수 있다. pin은 `assignee`를 바꾸지 않고 일감 그래프에 엣지를 더하지
+않는다. 세션당 최대 50개다.
 
-### 4.2 화면 (`web/static/workboard-page.js`)
-
-1. **응답 대기**: 결정 한 줄마다 종류·제목·경과 시간·마감(`closes_at`)·루트에서 그 세션까지의 경로·선택지·본문 앞부분.
-   세션 이름은 `#/s/<이름>` 링크다(그 세션의 헤더 바와 패널에서 답한다).
-2. **작업 트리**: 트리마다 카드 하나. 머리줄에 루트·이슈(제목과 상태는 `/api/beads/issues`에서 나중에 채운다)·프로젝트·
-   세션 수·응답 대기 수·마지막 활동. 본문은 하위 세션을 들여쓰기로 나열한다. 종료된 하위 세션은 기본으로 접고
-   (아래에 살아 있는 세션이 있으면 들여쓰기를 위해 남긴다), 「종료된 세션 N개 보기」로 편다.
-3. **쉬는 트리**, **정리 대기 결정**: 기본으로 접힌 `<details>`.
-
-페이지가 보이는 동안 15초마다 다시 읽는다. 다른 페이지로 가면 멈춘다(`WorkboardPage.stop`).
-
-### 4.3 이 회차에서 하지 않은 것
-
-- 페이지 안에서 결정에 답하는 버튼. 지금은 그 세션으로 이동해서 답한다. 같은 답을 이미 알림 카드·세션 헤더·런 패널이
-  처리하므로, 그 경로를 재사용하는 버튼은 후속으로 둔다.
-- 정리 대기 결정의 일괄 처리(보류된 세션 여러 개를 한 번에 종료). 되돌리기 어려운 동작이라 사용자 결정이 필요하다.
-- `/api/sessions`의 `fields=timeline` 프리셋. 읽는 쪽이 없어졌지만 세션 목록 성능 테스트가 그 프리셋을 쓰므로 후속
-  이슈에서 정리한다.
-
-## 5. 제거한 것
-
-| 기능 | 제거한 코드 |
+| 경로 | 호출 |
 |---|---|
-| 결정 타임라인 | `timeline/` 패키지, `web/static/timeline/`, `/timeline/`·`/api/timeline/*` 라우트, 게이트 레지스트리·thread 읽음의 kick 훅 |
-| 맥락 요약·트리 | `daemon/ctxsum*.py`, `web/static/ctxsum/`, `/api/ctxsum*` 라우트, `ctxsum*`·`jev_model_ctxsum` 설정 |
-| 주의 경로 | `daemon/attention_log.py`, `daemon/ledger_push.py`(제어 소켓 `ledger` 프레임), `web/static/attention.js`·`attnpanel.js`, `/api/attention/*` |
-| 참조 그래프 | `daemon/refgraph*.py`, `/api/refgraph/*`. 읽는 쪽이 맥락 요약과 주의 경로 화면뿐이었다 |
+| MCP | `work_pin(issue, note?)`, `work_unpin(issue)`, `work_pins(session?, all?)` |
+| CLI | `claunch work pin <issue> [--note ...]`, `claunch work unpin <issue>`, `claunch work pins` |
+| HTTP | `POST /api/work/pins`, `DELETE /api/work/pins/{issue}?session=`, `GET /api/work/pins` |
 
-데몬 디렉터리에 남은 `ctxsum.sqlite`·`attention.sqlite`·`refgraph.sqlite`·`timeline/ledger.sqlite3`는 지우지 않았다
-(사용자 승인 없이 지우지 않는다). LLM 사용량 원장의 `ctxsum` 기능 이름은 과거 기록을 보이기 위해 `llm_usage.FEATURES`에
-남겼다.
+pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`로 저장한다
+(`daemon/work_pins.py`, `paths.work_pins()`). pin이 걸린 일감의 행은 `pinned: true`로 앞에
+오고, pin 자체가 `pin` 이벤트로 그 행에 표시된다. 지침은 MCP instructions와 prompt pack
+`mcp-work`에 있다.
+
+## 6. 화면 (`web/static/workboard-page.js`)
+
+- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중), 프로젝트 선택, 새로 읽기 버튼,
+  기준 시각.
+- 매트릭스 머리줄: 「에픽 · 최상위 일감」, 「결정 필요」, 「세션」, 「plan」, 「하위 일감」,
+  「스레드」, 「메시지」, 「pin」의 8열.
+- 행 왼쪽: 일감 id 링크(또는 세션 루트 링크), `pin` 표시, 결정 수 배지, 제목, 상태·종류·
+  우선순위·프로젝트·세션 수·최종 활동, 하위 일감 진행 막대.
+- 행 오른쪽: 열마다 그 종류의 이벤트 카드. 이벤트 카드는 종류 배지, 제목 링크, 경과 시간,
+  본문, 선택지, 마감 시각을 담는다. `needs_user` 이벤트는 강조하고, `parked` 이벤트는
+  흐리게 표시한다.
+- 세션 이벤트에는 `type for this session` 입력창이 있다. Enter는 `POST /api/sessions/<name>/keys`로
+  한 줄(또는 줄바꿈이 있으면 붙여넣기)을 보낸다. 종료된 세션은 데몬이 입력 일지에 대기시키고
+  그 결과를 표시한다. 입력 중인 초안과 포커스는 15초 주기의 다시 그리기에서도 유지한다.
+- 페이지가 보이는 동안 15초마다 다시 읽는다. 다른 페이지로 가면 멈춘다(`WorkboardPage.stop`).
+  좁은 화면에서는 열을 세로로 쌓는다.
+
+## 7. 이 회차에서 하지 않은 것
+
+- 페이지 안에서 게이트·승인 요청을 직접 눌러 답하는 버튼. 지금은 세션 링크로 이동해 답한다.
+- 일감의 담당 이동·상태 변경. 그 일은 beads 보드와 `claunch beads update`가 맡는다.
+- pin 해제의 자동 만료. 일이 끝나면 세션이 `work_unpin`을 부른다.

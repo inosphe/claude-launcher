@@ -1,6 +1,6 @@
-/* Work board page (workboard-page.js, claunch-29dda): the readings it draws
-   -- spans, ages, deadlines, which rows of a tree are folded, the chain from
-   a tree's root to a session -- without a browser. */
+/* Work board page (workboard-page.js, claunch-7oy1d): the readings it draws
+   -- spans, ages, deadlines, a session event's state, and which column each
+   event kind lands in -- without a browser. */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -24,30 +24,31 @@ assert.strictEqual(page.deadline(1300, 1000), '5분 후 마감');
 assert.strictEqual(page.deadline(900, 1000), '마감 지남');
 assert.strictEqual(page.deadline(undefined, 1000), '');
 
-// A live tree: root (live) > a (ended) > a1 (live), root > b (ended) > b1 (ended).
-const tree = { root: 'r', nodes: [
-  { name: 'r', depth: 0, live: true, parent: null },
-  { name: 'a', depth: 1, live: false, parent: 'r' },
-  { name: 'a1', depth: 2, live: true, parent: 'a' },
-  { name: 'b', depth: 1, live: false, parent: 'r' },
-  { name: 'b1', depth: 2, live: false, parent: 'b' },
-] };
-// folded: the ended `a` stays because a live session is under it; the ended
-// `b` branch is folded away whole
-assert.deepStrictEqual(Array.from(page.visibleNodes(tree, false), n => n.name), ['r', 'a', 'a1']);
-assert.deepStrictEqual(Array.from(page.visibleNodes(tree, true), n => n.name), ['r', 'a', 'a1', 'b', 'b1']);
-// the root row is always kept, even when it has ended
-const restingRoot = { nodes: [{ name: 'x', depth: 0, live: false }, { name: 'x1', depth: 1, live: false }] };
-assert.deepStrictEqual(Array.from(page.visibleNodes(restingRoot, false), n => n.name), ['x']);
-
-const board = { trees: [tree], resting: [{ root: 'q', nodes: [{ name: 'q', issue: 'c-2', depth: 0 }] }] };
-tree.nodes[0].issue = 'c-1'; tree.nodes[2].issue = 'c-3'; tree.nodes[4].issue = 'c-1';
-assert.deepStrictEqual(Array.from(page.issueIds(board)), ['c-1', 'c-3', 'c-2']);
-assert.deepStrictEqual(Array.from(page.pathTo(board, 'r', 'a1')), ['r', 'a', 'a1']);
-assert.deepStrictEqual(Array.from(page.pathTo(board, 'nope', 'z')), ['z']);
-
+// session event state word and dot class
+assert.strictEqual(page.stateOf({ live: true, state: 'busy' }).cls, 'busy');
 assert.strictEqual(page.stateOf({ live: true, status: 'busy' }).cls, 'busy');
 assert.strictEqual(page.stateOf({ live: true, status: 'idle' }).text, '대기');
+assert.strictEqual(page.stateOf({ live: true, state: 'starting' }).text, '시작 중');
 assert.strictEqual(page.stateOf({ live: false, category: 'hold' }).text, '보류');
+assert.strictEqual(page.stateOf({ live: false, state: 'failed' }).text, '실패');
+
+// the columns and the events each one takes
+assert.deepStrictEqual(Array.from(page.KIND_COLUMNS, c => c.key),
+  ['decisions', 'sessions', 'plan', 'issues', 'threads', 'messages', 'pins']);
+const grouped = page.groupEvents([
+  { id: 'gate:g', kind: 'gate' }, { id: 'nudge:n', kind: 'nudge' },
+  { id: 'session:s', kind: 'session' }, { id: 'plan:s', kind: 'plan' },
+  { id: 'issue:c', kind: 'issue' }, { id: 'thread:t', kind: 'thread' },
+  { id: 'message:m', kind: 'message' }, { id: 'pin:s:c', kind: 'pin' },
+  { id: 'unknown:x', kind: 'mystery' },
+]);
+assert.deepStrictEqual(Array.from(grouped.decisions, e => e.id), ['gate:g', 'nudge:n']);
+assert.deepStrictEqual(Array.from(grouped.sessions, e => e.id), ['session:s']);
+assert.deepStrictEqual(Array.from(grouped.plan, e => e.id), ['plan:s']);
+assert.deepStrictEqual(Array.from(grouped.issues, e => e.id), ['issue:c']);
+assert.deepStrictEqual(Array.from(grouped.threads, e => e.id), ['thread:t']);
+assert.deepStrictEqual(Array.from(grouped.messages, e => e.id), ['message:m']);
+assert.deepStrictEqual(Array.from(grouped.pins, e => e.id), ['pin:s:c']);
+assert.deepStrictEqual(Array.from(page.groupEvents([]).sessions), []);
 
 console.log('workboard_check: ok');

@@ -142,6 +142,7 @@ SUBCOMMAND_MODULES = (
     ("cli_lock", ("lock",)),
     ("cli_nudge", ("nudge",)),
     ("cli_threads", ("thread",)),
+    ("cli_work", ("work",)),
     ("cli_worktree", ("worktree",)),
     ("cli_vm", ("vm",)),
     ("cli_connections", ("connections", "conns")),

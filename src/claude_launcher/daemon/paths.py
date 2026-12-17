@@ -319,6 +319,12 @@ def plan_aggregators() -> Path:
     return daemon_dir() / "plan_aggregators.json"
 
 
+def work_pins() -> Path:
+    """Which sessions pinned which beads issues as their interest, for the
+    work board (daemon/work_pins.py, claunch-7oy1d)."""
+    return daemon_dir() / "work_pins.json"
+
+
 def wrapup_db() -> Path:
     """Wrap-up drafts sessions file for the workspace glossary, category
     tree and knowledge records, until the user confirms them
