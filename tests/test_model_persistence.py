@@ -255,3 +255,94 @@ def test_the_claude_harness_declares_the_prefix_its_ids_share(home):
     reg = harnesses.registry()
     assert reg["claude"].model_id_prefix == "claude"
     assert reg["claude"].to_dict()["model_id_prefix"] == "claude"
+
+
+# --------------------------------------------------------------------------
+# dsh: the provider table's role vocabulary is the model choice
+# --------------------------------------------------------------------------
+
+DSH_FLASH = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+DSH_PRO = "accounts/fireworks/models/deepseek-v4-pro"
+
+
+def _dsh_sdef(model, *, models=None, borrow=None):
+    from claude_launcher import lineage, profile, store
+
+    p = profile.create("dsh-model")
+    lineage.set_harness(p, "dsh-acp")
+    store.update(
+        lambda doc: doc.setdefault("providers", {}).update(
+            {
+                "fireworks": {
+                    "endpoints": {"openai": "https://api.fireworks.ai/inference/v1"},
+                    "models": dict(
+                        models or {"default": DSH_FLASH, "large": DSH_PRO}
+                    ),
+                }
+            }
+        )
+    )
+    store.set_profile_field("dsh-model", "provider", "fireworks")
+    return SessionDef(
+        name="s1",
+        harness="dsh-acp",
+        profile="dsh-model:dsh-acp",
+        cwd=".",
+        model=model,
+        borrow=borrow,
+    )
+
+
+def test_dsh_observed_model_id_maps_back_to_the_provider_role(monkeypatch, home):
+    sdef = _dsh_sdef("large")
+    manager, session, _ = _manager_with(
+        monkeypatch, sdef, {"model": DSH_FLASH}
+    )
+    assert manager.reconcile_models() == ["s1"]
+    assert session.sdef.model == "default"
+    assert session.unmapped_model_id is None
+
+
+def test_dsh_a_large_role_round_trips_from_the_provider_table(monkeypatch, home):
+    sdef = _dsh_sdef(None)
+    manager, session, _ = _manager_with(
+        monkeypatch, sdef, {"model": DSH_PRO}
+    )
+    assert manager.reconcile_models() == ["s1"]
+    assert session.sdef.model == "large"
+
+
+def test_dsh_unmapped_model_id_is_left_unmapped_not_zero(monkeypatch, home):
+    sdef = _dsh_sdef("default")
+    manager, session, _ = _manager_with(
+        monkeypatch, sdef, {"model": "accounts/other/unknown-model"}
+    )
+    assert manager.reconcile_models() == []
+    assert session.sdef.model == "default"
+    assert session.unmapped_model_id == "accounts/other/unknown-model"
+
+
+def test_dsh_set_model_accepts_a_role_from_the_provider_table(monkeypatch, home):
+    sdef = _dsh_sdef("default")
+    manager, session, writes = _manager_with(monkeypatch, sdef, None)
+    session.unmapped_model_id = "accounts/other/unknown-model"
+    manager.set_model("s1", "large")
+    assert session.sdef.model == "large"
+    assert session.unmapped_model_id is None
+    assert writes == [1]
+
+
+def test_dsh_set_model_refuses_a_role_the_provider_table_lacks(monkeypatch, home):
+    sdef = _dsh_sdef("default", models={"default": DSH_FLASH})
+    manager, _, _ = _manager_with(monkeypatch, sdef, None)
+    with pytest.raises(HarnessError) as exc:
+        manager.set_model("s1", "large")
+    assert "unknown model" in str(exc.value)
+    assert "default" in str(exc.value)
+
+
+def test_dsh_no_reading_leaves_the_saved_role_standing(monkeypatch, home):
+    sdef = _dsh_sdef("large")
+    manager, session, _ = _manager_with(monkeypatch, sdef, None)
+    assert manager.reconcile_models() == []
+    assert session.sdef.model == "large"

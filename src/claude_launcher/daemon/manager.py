@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from .. import borrowing, credentials, harnesses as harness_registry
+from .. import dsh_provider
 from .. import profile as profile_mod
 from .. import profile_keys
 from .. import projects
@@ -4387,11 +4388,26 @@ class SessionManager:
         chosen = str(model or "").strip()
         if chosen:
             entry = harness_registry.get(sdef.harness)
-            if entry is None or not entry.models:
+            if entry is not None and entry.provider_adapter == dsh_provider.ADAPTER:
+                # dsh model choices are the provider table's role words, so
+                # the vocabulary follows the session's provider, not a fixed
+                # list on the harness declaration.
+                roles = dsh_provider.roles_for_session(sdef)
+                if not roles:
+                    raise harness_mod.HarnessError(
+                        f"harness {sdef.harness!r} has no provider model roles "
+                        f"for profile {sdef.profile!r}"
+                    )
+                if chosen not in roles:
+                    raise harness_mod.HarnessError(
+                        f"unknown model {chosen!r} for harness {sdef.harness!r} "
+                        f"(known: {', '.join(roles)})"
+                    )
+            elif entry is None or not entry.models:
                 raise harness_mod.HarnessError(
                     f"harness {sdef.harness!r} does not declare selectable models"
                 )
-            if chosen not in entry.models:
+            elif chosen not in entry.models:
                 raise harness_mod.HarnessError(
                     f"unknown model {chosen!r} for harness {sdef.harness!r} "
                     f"(known: {', '.join(entry.models)})"
@@ -5784,7 +5800,10 @@ class SessionManager:
                 continue
             sdef = session.sdef
             entry = harness_registry.get(sdef.harness)
-            if entry is None or not entry.models:
+            if entry is None:
+                continue
+            is_dsh = entry.provider_adapter == dsh_provider.ADAPTER
+            if not is_dsh and not entry.models:
                 continue
             try:
                 reading = ctxsize.for_session(sdef)
@@ -5793,18 +5812,27 @@ class SessionManager:
             observed = (reading or {}).get("model")
             if not observed:
                 continue
-            alias = harness_mod.alias_for_model_id(entry, observed)
+            if is_dsh:
+                # dsh reports the backend id from the provider table; the
+                # saved choice is the table's role word (d-model).
+                alias = dsh_provider.role_for_session(sdef, observed)
+            else:
+                alias = harness_mod.alias_for_model_id(entry, observed)
             if alias is None:
                 # Not an error: a harness may answer on something this
                 # registry does not name. Remember it for the session's meta
                 # so a person can set the model explicitly, and say so once.
                 if getattr(session, "unmapped_model_id", None) != observed:
                     session.unmapped_model_id = observed
+                    known = (
+                        ", ".join(dsh_provider.roles_for_session(sdef))
+                        if is_dsh else ", ".join(entry.models)
+                    ) or "no role table"
                     log.info(
                         "session %r reports model id %r, which harness %r does "
                         "not map to any of %s; leaving its saved model %r alone",
                         sdef.name, observed, sdef.harness,
-                        ", ".join(entry.models), sdef.model,
+                        known, sdef.model,
                     )
                 continue
             session.unmapped_model_id = None

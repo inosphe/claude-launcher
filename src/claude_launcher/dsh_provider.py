@@ -23,6 +23,7 @@ from typing import Optional, Sequence
 import yaml
 
 from . import provider_spec, providers, routing
+from . import profile as profile_mod
 from .profile import Profile
 
 ADAPTER = "dsh"
@@ -164,6 +165,69 @@ def resolve(
         thinking_format=thinking_format,
         warning=warning,
     )
+
+
+def role_for_model(spec, model_id: Optional[str]) -> Optional[str]:
+    """Read a provider model id back into a role word from its ``models`` table.
+
+    dsh session models are chosen with the provider table's role vocabulary
+    (``default``, ``small``, ``medium``, ``large``...). The table maps a role
+    to the backend id, and one id can be named by several roles; the first
+    role in :data:`provider_spec.MODEL_ROLES` order wins. An id the table does
+    not name returns ``None`` rather than a guess.
+    """
+    wanted = str(model_id or "").strip()
+    if not wanted:
+        return None
+    models = getattr(spec, "models", None) or {}
+    for role in provider_spec.MODEL_ROLES:
+        if str(models.get(role) or "").strip() == wanted:
+            return role
+    return None
+
+
+def _session_spec(sdef):
+    """The provider spec this session's launch resolves to, or ``None``."""
+    selector = str(getattr(sdef, "profile", "") or "").strip()
+    if not selector:
+        return None
+    try:
+        prof = profile_mod.require_selector(selector)
+        borrow = None
+        borrow_name = str(getattr(sdef, "borrow", "") or "").strip()
+        if borrow_name and not getattr(sdef, "null_token", False):
+            borrow = profile_mod.require(borrow_name)
+        auth = borrow if borrow is not None else prof
+        name = providers.resolve_name(auth)
+        return providers.launch_spec(prof, name, borrow=borrow)
+    except Exception:  # noqa: BLE001 - a missing profile/table is no mapping
+        return None
+
+
+def role_for_session(sdef, model_id: Optional[str]) -> Optional[str]:
+    """The role word a session's observed model id maps to, if any."""
+    spec = _session_spec(sdef)
+    if spec is None:
+        return None
+    return role_for_model(spec, model_id)
+
+
+def roles_for_session(sdef) -> tuple[str, ...]:
+    """Role words this session's provider table can launch, in role order."""
+    spec = _session_spec(sdef)
+    if spec is None:
+        return ()
+    return tuple(
+        role for role in provider_spec.MODEL_ROLES if spec.model(role)
+    )
+
+
+def model_for_role(sdef, role: str) -> Optional[str]:
+    """The backend id ``role`` resolves to for this session's provider table."""
+    spec = _session_spec(sdef)
+    if spec is None:
+        return None
+    return spec.model(str(role or "").strip())
 
 
 def fronted_base_url(
