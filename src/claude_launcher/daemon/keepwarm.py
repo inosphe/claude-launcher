@@ -560,9 +560,15 @@ class KeepWarmClock:
                 return False
         except Exception:
             return False
+        # deliver_command, never deliver: deliver puts its time stamp and any
+        # held notices in front of the text (or holds the text itself), and
+        # a slash command runs only as the first thing on the line.
+        command = getattr(session, "deliver_command", None)
+        if command is None:
+            return False
         try:
             with delivery_wake("notice"):
-                delivered = await session.deliver(COMPACT_TEXT)
+                delivered = await command(COMPACT_TEXT)
         except Exception:
             log.exception("compaction-range /compact to %r failed", name)
             return False

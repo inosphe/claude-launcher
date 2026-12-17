@@ -515,6 +515,11 @@ def check(
         has_range, rng = compact_range.from_request(request["auto_compact"])
         if has_range:
             child["env"] = compact_range.with_range(child["env"], rng)
+            if rng is not None and window and warnings is not None:
+                warnings.append(
+                    f"auto_compact.window {window} ignored: the compaction "
+                    f"range {rng[0]},{rng[1]} compacts at its max ({rng[1]})"
+                )
 
     if request.get("tool_search") is not None:
         # Ungated like auto_compact: one named key of the child's env (see

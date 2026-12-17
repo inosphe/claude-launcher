@@ -935,7 +935,7 @@ def compact_window_of(sdef) -> Optional[int]:
     if claude and compact_range_mod.RANGE_ENV in own:
         # The session's own range: its max is what the spawn wrote
         # (compact_range.apply), over any window (claunch-iod34).
-        rng = compact_range_mod.of_env(own)
+        rng = compact_range_mod.of_env(own, context_window=declared_context_window(sdef))
         if rng is not None:
             return rng[1]
     if COMPACT_WINDOW_ENV in own and not (
@@ -965,7 +965,7 @@ def compact_window_of(sdef) -> Optional[int]:
         chain = lineage.effective_env(prof)
         raw = chain.get(COMPACT_WINDOW_ENV, raw)
         if getattr(sdef, "harness", None) in (None, "", CLAUDE_HARNESS):
-            rng = compact_range_mod.of_env({**chain, **own})
+            rng = compact_range_mod.of_env({**chain, **own}, context_window=declared_context_window(sdef))
             if rng is not None:
                 _windows[key] = (rng[1], now)
                 return rng[1]
@@ -995,7 +995,7 @@ def compact_range_of(sdef) -> Optional[Tuple[int, int]]:
     own = getattr(sdef, "env", None) or {}
     merged = dict(lineage_env_of(sdef)) if compact_range_mod.RANGE_ENV not in own else {}
     merged.update(own)
-    return compact_range_mod.of_env(merged)
+    return compact_range_mod.of_env(merged, context_window=declared_context_window(sdef))
 
 
 def lineage_env_of(sdef) -> dict:

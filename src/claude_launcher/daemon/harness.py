@@ -1409,6 +1409,17 @@ def settings_snapshot_for(sdef: SessionDef) -> Dict[str, object]:
     )
 
 
+def _declared_window(sdef) -> Optional[int]:
+    """The spec's context_window for ``sdef``, or None (claunch-iod34: a
+    compaction range's max is cut to it). Imported late: ctxsize imports
+    this module."""
+    try:
+        from .ctxsize import declared_context_window
+        return declared_context_window(sdef)
+    except Exception:  # noqa: BLE001 - an unreadable spec leaves max as set
+        return None
+
+
 def build_command(
     sdef: SessionDef, *, restoring: bool = False, opening: str = ""
 ) -> Tuple[List[str], Dict[str, str], str]:
@@ -1778,7 +1789,8 @@ def build_command(
     # A compaction range (claunch-iod34) moves claude's own threshold to the
     # range's max, over a window the session or its profile pinned; auto
     # compact switched off wins and leaves the env as it is.
-    compact_range.apply(env, claude=str(sdef.harness or CLAUDE_HARNESS) == CLAUDE_HARNESS)
+    compact_range.apply(env, claude=str(sdef.harness or CLAUDE_HARNESS) == CLAUDE_HARNESS,
+                        context_window=_declared_window(sdef))
     # Test runners refuse to start without a window grant (window_enforce):
     # node through NODE_OPTIONS, pytest through PYTEST_PLUGINS. After the
     # session's own env, so a NODE_OPTIONS or PYTHONPATH it sets is kept.

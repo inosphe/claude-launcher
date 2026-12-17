@@ -29,6 +29,7 @@ Pure functions only.
 
 from __future__ import annotations
 
+import logging
 from typing import Dict, Optional, Tuple
 
 from .auto_compact import COMPACT_WINDOW_ENV, auto_compact_off
@@ -96,6 +97,11 @@ def apply(env: Dict[str, str], *, claude: bool, context_window: Optional[int] = 
     rng = of_env(env, context_window=context_window)
     if rng is not None:
         env[COMPACT_WINDOW_ENV] = str(rng[1])
+        asked = of_env(env)
+        if asked is not None and asked[1] != rng[1]:
+            logging.getLogger(__name__).warning(
+                "%s max %d is above the model's context window; compacting at %d",
+                RANGE_ENV, asked[1], rng[1])
     return env
 
 
