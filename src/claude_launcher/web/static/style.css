@@ -15608,7 +15608,7 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .wb-band.band-issue { background: rgba(88, 166, 255, .025); }
 .wb-band.band-session { background: rgba(63, 185, 80, .025); }
 .wb-band-label {
-  position: sticky; left: 0; z-index: 2; width: 128px; height: 100%;
+  position: sticky; left: 0; z-index: 6; width: 136px; height: 100%;
   display: flex; flex-direction: column; justify-content: center; gap: 1px;
   padding: 0 6px 0 8px; box-sizing: border-box; overflow: hidden;
   background: #0d1117; border-right: 1px solid #21262d;
@@ -15664,6 +15664,7 @@ a.wb-band-id:hover { text-decoration: underline; }
 }
 .wb-node.hot.urgent { border-color: #f85149; box-shadow: 0 0 0 3px rgba(248, 81, 73, .25), 0 0 14px rgba(248, 81, 73, .4); }
 .wb-node.selected { outline: 2px solid #58a6ff; outline-offset: 2px; z-index: 4; }
+.wb-node.wb-root-node { z-index: 5; }
 .wb-node.wb-root-node { border-color: #6e40c9; background: #17112a; }
 
 /* The detail panel below a row's canvas */
