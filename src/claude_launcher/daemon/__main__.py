@@ -540,6 +540,16 @@ def _operator_keepalive(manager, app, mesh_manager) -> None:
     )
 
 
+def _start_serve_idle_clock(app):
+    """Start the idle clock for the app's ``ServeManager``; ``None`` without one."""
+    serve_manager = app.get("bd_serve")
+    if serve_manager is None:
+        return None
+    clock = bd_serve_mod.IdleClock(serve_manager)
+    clock.start()
+    return clock
+
+
 async def _serve(
     host: str, port: int, cfg: dict, bound: Optional[dict] = None,
     plan: Optional[dict] = None,
@@ -1230,12 +1240,7 @@ async def _serve(
     hold_clock.start()
     # Idle ``bd serve`` children are stopped and started again on the next
     # read (claunch-k0cs6.1). The manager was built by the boot bootstrap.
-    serve_manager = app.get("bd_serve")
-    serve_idle_clock = (
-        bd_serve_mod.IdleClock(serve_manager) if serve_manager is not None else None
-    )
-    if serve_idle_clock is not None:
-        serve_idle_clock.start()
+    serve_idle_clock = _start_serve_idle_clock(app)
     # A session stopped on a usage limit is paused (claunch-ijot0).
     fault_pause_clock = fault_pause.FaultPauseClock(manager)
     fault_pause_clock.start()

@@ -924,7 +924,10 @@ class ServeManager:
                     or board in self._external):
                 return False
             st = self._states.get(board)
-            return st is None or st.state in ("stopped", "failed")
+            # A failed restart stays in ``_idle_stopped`` so ``ensure`` tries
+            # again on the next read, but it is not "idle stopped and ready
+            # to wake": the readiness probe must not answer ready for it.
+            return st is None or st.state == "stopped"
 
     def ensure(self, board: str, ref: Optional[beads_db.BoardRef] = None) -> ServeState:
         """Start ``board``'s serve on demand if it is not running.

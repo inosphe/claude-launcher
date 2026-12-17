@@ -73,6 +73,7 @@ def _ref(tmp_path, board="alpha"):
 
 @pytest.fixture(autouse=True)
 def _no_relay_hooks(monkeypatch):
+    monkeypatch.setattr(beads_relay, "SERVE_TIMEOUT_HOOK", None)
     monkeypatch.setattr(beads_relay, "SERVE_ENSURE_HOOK", None)
     monkeypatch.setattr(beads_relay, "SERVE_USED_HOOK", None)
     monkeypatch.setattr(beads_relay, "SERVE_IDLE_HOOK", None)
@@ -583,3 +584,88 @@ def test_a_remote_board_never_asks_for_a_local_serve(tmp_path, monkeypatch):
     board._serve_ensure = lambda ref_: calls.append(ref_.name)
     asyncio.run(board._ensure_serve(Path(ref.root)))
     assert calls == []
+
+
+def test_a_failed_restart_is_not_reported_as_idle_stopped(tmp_path):
+    now = [1000.0]
+    ok = [True]
+    manager, spawned = _manager(clock=lambda: now[0], dial=lambda url: ok[0])
+    ref = _ref(tmp_path)
+    manager.start("alpha", ref)
+    now[0] += 601
+    assert manager.idle_sweep(600, now[0]) == ["alpha"]
+    assert manager.idle_stopped("alpha") is True
+
+    ok[0] = False
+    failed = manager.ensure("alpha", ref)
+    assert failed.state == "failed"
+    # The readiness probe must not answer ready for a board whose last
+    # restart failed, even though ``ensure`` keeps the board for retry.
+    assert manager.idle_stopped("alpha") is False
+
+    ok[0] = True
+    revived = manager.ensure("alpha", ref)
+    assert revived.state == "running"
+    assert len(spawned) == 3
+
+
+def test_build_app_wires_the_idle_serve_hooks_and_clock(tmp_path):
+    """The hooks and the clock are wired into the real app, not only into a
+    test's monkeypatched manager (review concern)."""
+    from claude_launcher.daemon import __main__ as daemon_main
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.mesh import MeshManager
+
+    now = [1000.0]
+    manager, spawned = _manager(clock=lambda: now[0])
+    ref = _ref(tmp_path)
+    manager.start("alpha", ref)
+    now[0] += 601
+    assert manager.idle_sweep(600, now[0]) == ["alpha"]
+
+    async def drive():
+        sm = SessionManager(idle_threshold=0.5, scrollback=200,
+                            restore_default=True)
+        mm = MeshManager(sm, root=tmp_path / "mesh")
+        board = beads_mod.Board()
+        app = build_app(sm, "sekrit", started_at=time.monotonic(), mesh=mm,
+                        beads=board)
+        app["bd_serve"] = manager
+
+        assert board._serve_used is not None
+        assert board._serve_ensure is not None
+        assert beads_relay.SERVE_ENSURE_HOOK is not None
+        assert beads_relay.SERVE_USED_HOOK is not None
+        assert beads_relay.SERVE_IDLE_HOOK is not None
+        assert beads_relay.SERVE_IDLE_HOOK("alpha") is True
+
+        revived = board._serve_ensure(ref)
+        assert revived.state == "running"
+        assert len(spawned) == 2
+        assert beads_relay.SERVE_IDLE_HOOK("alpha") is False
+
+        now[0] += 10
+        beads_relay.SERVE_USED_HOOK("alpha")
+        assert manager.last_used("alpha") == now[0]
+        now[0] += 10
+        board._serve_used(revived.url)
+        assert manager.last_used("alpha") == now[0]
+
+        now[0] += 601
+        assert manager.idle_sweep(600, now[0]) == ["alpha"]
+        route = beads_relay.BoardRoute(board="alpha", db=ref.db)
+        beads_relay.SERVE_ENSURE_HOOK(route)
+        assert manager.state("alpha").state == "running"
+        assert len(spawned) == 3
+
+        clock = daemon_main._start_serve_idle_clock(app)
+        try:
+            assert isinstance(clock, bd_serve.IdleClock)
+            assert clock.manager is manager
+            assert clock._task is not None and not clock._task.done()
+        finally:
+            await clock.stop()
+        assert daemon_main._start_serve_idle_clock({}) is None
+
+    asyncio.run(drive())
