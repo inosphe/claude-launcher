@@ -1036,12 +1036,19 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
     direct ancestor that can merge, else the mesh leader beside the worker
     or one of its ancestors; for
     ``leader`` the mesh leader only. The detail says who was passed over."""
+    from . import landing_route_cache
     from .landing_route import Router
 
     holders = landing_holders(manager, cwds)
+    # Same record as the landing-target probe (claunch-9hb8z.1): the leader
+    # last found is checked against live state before any search.
     router = Router(manager, mesh, holders,
-                    slots=landing_slots(manager, cwds, holders=holders))
+                    slots=landing_slots(manager, cwds, holders=holders),
+                    route_cache=landing_route_cache.DEFAULT)
     found = router.independent(cwd, session) if target == "leader" else router.stacked(cwd, session)
+    if getattr(found, "from_record", False):
+        log.info("cflow2 enqueue-landing from %s: leader %r from the route record",
+                 session, found.owner)
     if found.holder is None:
         if found.deferred and not found.undecidable:
             log.info("cflow2 enqueue-landing from %s: queue not live yet: %s",

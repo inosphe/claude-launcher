@@ -12384,8 +12384,14 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
     # every directory per ancestor asked, 0.5-0.9 s a call on 11-30.
     holders = cflow2_triggers.landing_holders(
         manager, cwds, scan_cache=cflow2_triggers.PROBE_SCAN_CACHE)
+    # The leader the last probe or push found is checked before any search
+    # (claunch-9hb8z.1): the wide pass over every mesh's leaders was the
+    # 56-144 s of this endpoint. ``push_landing`` reads the same record.
+    from . import landing_route_cache
+
     router = Router(manager, mesh, holders,
-                    slots=cflow2_triggers.landing_slots(manager, cwds, holders=holders))
+                    slots=cflow2_triggers.landing_slots(manager, cwds, holders=holders),
+                    route_cache=landing_route_cache.DEFAULT)
     # ``scope`` is the run's slot (``s7051@main``); the Router reads mesh
     # membership by session name, as ``push_landing`` passes it, so a slot
     # name would find no mesh ("this session is in no mesh").
@@ -12405,6 +12411,7 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
         "demoted": found.demoted,
         "found_in": found.found_in,
         "deferred": found.deferred,
+        "from_record": found.from_record,
         "relation": relation,
     }
     # The receiver's preview inputs travel with the routing answer (claunch-cevpi):

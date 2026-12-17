@@ -102,9 +102,12 @@ def _route(monkeypatch, registry):
     """Answer the probe for ``w0`` over ``registry``; return the answer and
     how often the walk asked for a leader's landing queue and for a
     session record."""
-    from claude_launcher.daemon import cflow2_triggers
+    from claude_launcher.daemon import cflow2_triggers, landing_route_cache
 
     monkeypatch.setattr(landing_route.cflow_landing, "common_dir", lambda c: "/repo")
+    # These tests measure the search itself; a second ask answered from the
+    # route record (claunch-9hb8z.1) would count a different path.
+    monkeypatch.setattr(landing_route_cache, "DEFAULT", None)
     asked = {"holders": 0, "session": 0}
 
     def fake_landing_holders(manager, cwds, **kwargs):
