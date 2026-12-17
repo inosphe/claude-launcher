@@ -22,13 +22,16 @@ compared), and objects of commits already pushed before this check existed
 (operator repair: ``git lfs push --all <remote>`` from a checkout that holds
 them).
 
-An oid whose body is not in the local store fails the upload, whether or not
+An oid whose body is not in the local store would fail the upload even when
 the server already holds it: ``git lfs push --object-id`` stats every named
 object before it asks the server (measured with git-lfs 3.6.1: "Unable to stat
-local media path", exit 2, also for an object the remote had). The range is the
-pushed commit's own changes, so the bodies are normally the ones this checkout
-wrote or checked out; a missing one is reported, never skipped, because nothing
-here can tell whether the server has it.
+local media path", exit 2, also for an object the remote had). So the bodies
+missing here (a ``GIT_LFS_SKIP_SMUDGE`` checkout, a merge of a commit fetched
+without its objects) are first fetched from the same remote with ``git lfs
+fetch <remote> <sha> -I <their paths>``. One still missing after that is on
+neither side -- the shape of the shelter-zero-2 gap -- and fails the push with
+its oid and path. A path with a comma cannot be named to ``-I`` (git-lfs splits
+on commas), so its body, if missing, is reported the same way.
 
 A repository whose pushed tree carries no ``filter=lfs`` attribute costs one
 ``git grep`` and nothing else.
@@ -36,11 +39,19 @@ A repository whose pushed tree carries no ``filter=lfs`` attribute costs one
 
 from __future__ import annotations
 
+import os
 import subprocess
-from typing import Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
 
 #: Lines of git-lfs output an error carries.
 TAIL_LINES = 5
+
+#: Characters of one ``-I`` list: well inside the Windows command line limit
+#: (32767) with the rest of the argv.
+INCLUDE_CHUNK = 8000
+
+#: Missing objects an error names one by one.
+NAMED_MISSING = 10
 
 #: The least a caller with a short push budget gives the upload: LFS bodies
 #: (Unreal assets) run to hundreds of MB, which a budget sized for a ref
@@ -103,14 +114,65 @@ def _base(cwd: str, sha: str, refs: Iterable[str], env: Optional[dict]) -> str:
     return ""
 
 
-def _oids(listing: str) -> List[str]:
-    seen, out = set(), []
+def _listing(listing: str) -> Dict[str, List[str]]:
+    """``git lfs ls-files -l`` lines (``<oid> <*|-> <path>``) as oid -> paths,
+    in listing order."""
+    out: Dict[str, List[str]] = {}
     for line in listing.splitlines():
-        oid = line.split(" ", 1)[0].strip()
-        if len(oid) == 64 and oid not in seen:
-            seen.add(oid)
-            out.append(oid)
+        parts = line.split(" ", 2)
+        if len(parts) == 3 and len(parts[0]) == 64:
+            out.setdefault(parts[0], []).append(parts[2])
     return out
+
+
+def _media_dir(cwd: str, env: Optional[dict]) -> str:
+    got = _run(cwd, ["lfs", "env"], timeout=60, env=env)
+    for line in (got.stdout or "").splitlines():
+        if line.startswith("LocalMediaDir="):
+            return line[len("LocalMediaDir="):].strip()
+    raise LfsPushError(f"git lfs env names no LocalMediaDir: "
+                       f"{_tail(got.stderr or got.stdout, 2)}")
+
+
+def _missing(media: str, oids: Iterable[str]) -> List[str]:
+    return [o for o in oids
+            if not os.path.isfile(os.path.join(media, o[:2], o[2:4], o))]
+
+
+def _chunks(paths: Sequence[str]) -> List[str]:
+    out, cur = [], ""
+    for path in paths:
+        if "," in path:
+            continue
+        if cur and len(cur) + 1 + len(path) > INCLUDE_CHUNK:
+            out.append(cur)
+            cur = ""
+        cur = f"{cur},{path}" if cur else path
+    return out + ([cur] if cur else [])
+
+
+def _fetch_missing(cwd: str, remote: str, sha: str, files: Dict[str, List[str]],
+                   media: str, timeout: Optional[float], env: Optional[dict]) -> dict:
+    """Fetch from ``remote`` the bodies of ``files`` absent from ``media``;
+    raise naming the ones still absent. Answers ``{missing, fetched}``."""
+    missing = _missing(media, files)
+    if not missing:
+        return {"missing": 0, "fetched": 0}
+    said = ""
+    for chunk in _chunks([p for o in missing for p in files[o]]):
+        got = _run(cwd, ["lfs", "fetch", remote, sha, "-I", chunk],
+                   timeout=timeout, env=env)
+        if got.returncode != 0:
+            said = got.stderr or got.stdout
+    still = _missing(media, missing)
+    if still:
+        named = "; ".join(f"{o} ({', '.join(files[o])})" for o in still[:NAMED_MISSING])
+        more = f" and {len(still) - NAMED_MISSING} more" if len(still) > NAMED_MISSING else ""
+        raise LfsPushError(
+            f"{len(still)} LFS object(s) of {sha[:12]} are neither in the local store nor "
+            f"on {remote}: {named}{more}"
+            + (f" (git lfs fetch: {_tail(said, 3)})" if said else ""))
+    return {"missing": len(missing), "fetched": len(missing)}
 
 
 def ensure_objects(cwd: str, remote: str, sha: str, *, base_refs: Sequence[str] = (),
@@ -120,12 +182,13 @@ def ensure_objects(cwd: str, remote: str, sha: str, *, base_refs: Sequence[str] 
     ``base_refs`` are refs (remote-tracking ones, in the order the caller
     prefers) whose merge-base with ``sha`` is the base; with none present the
     whole tree of ``sha`` is listed. ``timeout`` bounds the upload only and
-    should be the caller's own push budget (``None``: no bound).
+    should be the caller's own push budget or longer (``None``: no bound).
 
     Answers ``{"lfs": False}`` for a tree without ``filter=lfs``, else
-    ``{"lfs": True, "base": <sha or "">, "oids": <count>}``. Raises
-    :class:`LfsPushError` when git-lfs is missing, the listing fails or the
-    upload fails."""
+    ``{"lfs": True, "base": <sha or "">, "oids": <count>}``, with
+    ``"fetched": <count>`` when bodies missing here were fetched first. Raises
+    :class:`LfsPushError` when git-lfs is missing, the listing fails, a body is
+    on neither side or the upload fails. ``timeout`` also bounds each fetch."""
     if not uses_lfs(cwd, sha, env=env):
         return {"lfs": False}
     ver = _run(cwd, ["lfs", "version"], timeout=60, env=env)
@@ -140,17 +203,17 @@ def ensure_objects(cwd: str, remote: str, sha: str, *, base_refs: Sequence[str] 
     if listed.returncode != 0:
         raise LfsPushError(f"git lfs ls-files {base[:12] + ' ' if base else ''}"
                            f"{sha[:12]}: {_tail(listed.stderr or listed.stdout)}")
-    oids = _oids(listed.stdout)
+    files = _listing(listed.stdout)
+    oids = list(files)
     out = {"lfs": True, "base": base, "oids": len(oids)}
     if not oids:
         return out
+    got = _fetch_missing(cwd, remote, sha, files, _media_dir(cwd, env), timeout, env)
+    if got["fetched"]:
+        out["fetched"] = got["fetched"]
     up = _run(cwd, ["lfs", "push", "--object-id", "--stdin", remote],
               timeout=timeout, stdin="\n".join(oids) + "\n", env=env)
     if up.returncode != 0:
-        said = up.stderr or up.stdout
-        hint = (" -- an LFS object of this commit has no body in the local store; "
-                "'git lfs fetch' it (or check it out) here first"
-                if "local media path" in said else "")
         raise LfsPushError(f"git lfs push --object-id {remote} ({len(oids)} objects): "
-                           f"{_tail(said)}{hint}")
+                           f"{_tail(up.stderr or up.stdout)}")
     return out

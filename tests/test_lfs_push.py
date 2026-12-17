@@ -64,9 +64,14 @@ class FakeLfs:
     """Answers every ``git lfs ...`` call of :mod:`lfs_push`; other git calls
     run for real. ``calls`` records ``(argv, stdin)`` in order."""
 
-    def __init__(self, monkeypatch, *, version=0, ls="", push=0, push_err=""):
+    def __init__(self, monkeypatch, *, version=0, ls="", push=0, push_err="",
+                 media=None, present=None, fetch_brings=()):
         self.calls = []
         self.version, self.ls, self.push, self.push_err = version, ls, push, push_err
+        self.media, self.fetch_brings = media, set(fetch_brings)
+        oids = [ln.split(" ", 1)[0] for ln in ls.splitlines() if ln.strip()]
+        for oid in (oids if present is None else present):
+            self.put(oid)
         real = lfs_push._run
 
         def fake(cwd, args, *, timeout, stdin=None, env=None):
@@ -79,11 +84,22 @@ class FakeLfs:
                                                    "not a git command" * bool(self.version))
             if sub == "ls-files":
                 return subprocess.CompletedProcess(args, 0, self.ls, "")
+            if sub == "env":
+                return subprocess.CompletedProcess(args, 0, f"LocalMediaDir={self.media}\n", "")
+            if sub == "fetch":
+                for oid in self.fetch_brings:
+                    self.put(oid)
+                return subprocess.CompletedProcess(args, 0, "", "")
             if sub == "push":
                 return subprocess.CompletedProcess(args, self.push, "", self.push_err)
             raise AssertionError(f"unexpected git lfs {args}")
 
         monkeypatch.setattr(lfs_push, "_run", fake)
+
+    def put(self, oid):
+        d = Path(self.media) / oid[:2] / oid[2:4]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / oid).write_text("body", encoding="utf-8")
 
     def subs(self):
         return [argv[1] for argv, _, _ in self.calls]
@@ -119,15 +135,16 @@ def test_the_oids_go_on_stdin_once_each_with_the_merge_base(remote_and_clone, mo
     r = remote_and_clone
     sha = _lfs_tree(r.work)
     base = git(r.work, "rev-parse", "origin/master")
-    fake = FakeLfs(monkeypatch, ls=f"{OID_A} * a.bin\n{OID_B} - b.bin\n{OID_A} * c.bin\n")
+    fake = FakeLfs(monkeypatch, ls=f"{OID_A} * a.bin\n{OID_B} - b.bin\n{OID_A} * c.bin\n",
+                   media=r.work.parent / "media")
     out = lfs_push.ensure_objects(str(r.work), "origin", sha,
                                   base_refs=("refs/remotes/origin/scope/s1",
                                              "refs/remotes/origin/master"),
                                   timeout=77)
     assert out == {"lfs": True, "base": base, "oids": 2}
-    assert fake.subs() == ["version", "ls-files", "push"]
+    assert fake.subs() == ["version", "ls-files", "env", "push"]
     assert fake.calls[1][0] == ["lfs", "ls-files", "-l", base, sha]
-    argv, stdin, timeout = fake.calls[2]
+    argv, stdin, timeout = fake.calls[3]
     assert argv == ["lfs", "push", "--object-id", "--stdin", "origin"]
     assert stdin == f"{OID_A}\n{OID_B}\n" and timeout == 77
 
@@ -141,6 +158,35 @@ def test_without_a_tracking_ref_the_whole_tree_is_listed(remote_and_clone, monke
     assert out == {"lfs": True, "base": "", "oids": 0}
     assert fake.calls[1][0] == ["lfs", "ls-files", "-l", sha]
     assert "push" not in fake.subs()
+
+
+def test_a_body_missing_here_is_fetched_by_its_path_first(remote_and_clone, monkeypatch):
+    r = remote_and_clone
+    sha = _lfs_tree(r.work)
+    fake = FakeLfs(monkeypatch, ls=f"{OID_A} * a.bin\n{OID_B} - dir/b c.bin\n",
+                   media=r.work.parent / "media", present=[OID_A], fetch_brings=[OID_B])
+    out = lfs_push.ensure_objects(str(r.work), "origin", sha)
+    assert out["fetched"] == 1 and out["oids"] == 2
+    assert fake.subs() == ["version", "ls-files", "env", "fetch", "push"]
+    assert fake.calls[3][0] == ["lfs", "fetch", "origin", sha, "-I", "dir/b c.bin"]
+    # the push still names every oid: the server skips the ones it holds
+    assert fake.calls[4][1] == f"{OID_A}\n{OID_B}\n"
+
+
+def test_a_body_on_neither_side_fails_naming_oid_and_path(remote_and_clone, monkeypatch):
+    r = remote_and_clone
+    sha = _lfs_tree(r.work)
+    fake = FakeLfs(monkeypatch, ls=f"{OID_A} * a.bin\n{OID_B} - b.bin\n",
+                   media=r.work.parent / "media", present=[OID_A])
+    with pytest.raises(lfs_push.LfsPushError,
+                       match=f"neither in the local store nor on origin: {OID_B} \\(b.bin\\)"):
+        lfs_push.ensure_objects(str(r.work), "origin", sha)
+    assert "push" not in fake.subs()
+
+
+def test_include_lists_are_split_and_skip_comma_paths(monkeypatch):
+    monkeypatch.setattr(lfs_push, "INCLUDE_CHUNK", 12)
+    assert lfs_push._chunks(["aaaa", "bbbb", "cc,dd", "eeee"]) == ["aaaa,bbbb", "eeee"]
 
 
 def test_lfs_attributes_without_git_lfs_is_a_clear_failure(remote_and_clone, monkeypatch):
@@ -165,7 +211,7 @@ def test_publish_uploads_lfs_objects_before_the_ref(remote_and_clone, monkeypatc
     r = remote_and_clone
     sha = _lfs_tree(r.work)
     order = []
-    fake = FakeLfs(monkeypatch, ls=f"{OID_A} * a.bin\n")
+    fake = FakeLfs(monkeypatch, ls=f"{OID_A} * a.bin\n", media=r.work.parent / "media")
     real_git = milestone._git
 
     def spy(cwd, *args, check=True):
@@ -175,20 +221,20 @@ def test_publish_uploads_lfs_objects_before_the_ref(remote_and_clone, monkeypatc
 
     monkeypatch.setattr(milestone, "_git", spy)
     out = milestone.publish(r.planner, str(r.work), "scope/s1")
-    assert order == [("git push", ["version", "ls-files", "push"])]
+    assert order == [("git push", ["version", "ls-files", "env", "push"])]
     base = git(r.work, "rev-parse", "origin/master")
     assert out["lfs"] == {"lfs": True, "base": base, "oids": 1}
     assert out["sha"] == sha
     # publish's own git push has no timeout, so the upload has none either
-    assert fake.calls[2][2] is None
+    assert fake.calls[3][2] is None
 
 
 def test_a_failed_upload_pushes_no_ref(remote_and_clone, monkeypatch):
     r = remote_and_clone
     _lfs_tree(r.work)
-    FakeLfs(monkeypatch, ls=f"{OID_A} * a.bin\n", push=2,
-            push_err="Unable to stat local media path: x")
-    with pytest.raises(milestone.MilestoneError, match="local media path.*git lfs fetch"):
+    FakeLfs(monkeypatch, ls=f"{OID_A} * a.bin\n", push=2, push_err="batch refused: 403",
+            media=r.work.parent / "media")
+    with pytest.raises(milestone.MilestoneError, match="batch refused: 403"):
         milestone.publish(r.planner, str(r.work), "scope/s1")
     assert not _remote_has(r.bare, "refs/heads/scope/s1")
 
@@ -297,19 +343,36 @@ def test_real_publish_fills_an_object_a_hookless_push_left_behind(remote_and_clo
     assert _on_server(r.bare, oid)
 
 
+def _drop_body(work: Path, oid: str) -> None:
+    store = Path(git(work, "rev-parse", "--git-common-dir"))
+    if not store.is_absolute():
+        store = work / store
+    (store / "lfs" / "objects" / oid[:2] / oid[2:4] / oid).unlink()
+
+
 @needs_lfs
-def test_real_publish_fails_when_a_body_is_missing_locally(remote_and_clone):
+def test_real_body_missing_here_but_on_the_server_is_fetched_and_passes(remote_and_clone):
     r = remote_and_clone
     sha = _lfs_clone(r)
     oid = _oid(r.work, sha, "a.bin")
-    store = Path(git(r.work, "rev-parse", "--git-common-dir"))
-    if not store.is_absolute():
-        store = r.work / store
-    (store / "lfs" / "objects" / oid[:2] / oid[2:4] / oid).unlink()
-    with pytest.raises(milestone.MilestoneError, match="git lfs fetch"):
+    # the object reaches the server under another branch first
+    git(r.work, "lfs", "push", "--object-id", "origin", oid)
+    _drop_body(r.work, oid)
+    out = milestone.publish(r.planner, str(r.work), "scope/s1")
+    assert out["lfs"]["fetched"] == 1
+    assert _remote_has(r.bare, "refs/heads/scope/s1")
+
+
+@needs_lfs
+def test_real_body_on_neither_side_fails_and_pushes_no_ref(remote_and_clone):
+    r = remote_and_clone
+    sha = _lfs_clone(r)
+    oid = _oid(r.work, sha, "a.bin")
+    _drop_body(r.work, oid)
+    with pytest.raises(milestone.MilestoneError, match=f"{oid} \\(a.bin\\)"):
         milestone.publish(r.planner, str(r.work), "scope/s1")
     assert not _remote_has(r.bare, "refs/heads/scope/s1")
-
+    assert not _on_server(r.bare, oid)
 
 def test_pool_prepare_stops_on_an_upload_failure(remote_and_clone, monkeypatch):
     from claude_launcher.daemon import pool_scheduler
