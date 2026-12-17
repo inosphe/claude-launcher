@@ -8,6 +8,11 @@ the gates and nudges that wait on a person, and the pins a session put on
 the issue as its interest -- plus the row's ``issue_edges`` for the flow
 graph the page draws (time left to right, related work in bands).
 
+An open issue an agent session filed (``created_by`` is a session name) that
+belongs to no row -- unassigned, not in progress, under no row -- is kept in
+the board's ``unclaimed`` list so issues that would otherwise fall off the
+board stay visible.
+
 Wait relations come from beads ``blocks`` edges (``from`` waits on ``to``).
 An issue event carries its open blockers (``waits_on``) and active waiters
 (``waiters``, ``waiter_count``): ``waiting`` is true when it waits on some
@@ -45,6 +50,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -65,7 +71,12 @@ READ_CATEGORIES = frozenset({RUNNING, "hold", "paused", "delayed", "failed"})
 IN_PROGRESS_STATUSES = frozenset({"in_progress", "in_review", "blocked"})
 
 #: Statuses that end a wait (the blocker or the waiter is no longer active).
-WAIT_ENDED_STATUSES = frozenset({"closed", "deferred", "done", "cancelled"})
+WAIT_ENDED_STATUSES = frozenset({"closed", "deferred", "done", "cancelled",
+                                "tombstone"})
+
+#: Agent session names (``s1457``, ``s1433-bu``) as beads stamps them in
+#: ``created_by``. A creator in the session registry also counts as an agent.
+SESSION_NAME_RE = re.compile(r"^s\d+(?:[-_.][A-Za-z0-9_.-]+)?$")
 
 #: How much of a decision's prompt rides the row.
 DETAIL_CHARS = 280
@@ -349,6 +360,7 @@ def _norm_issue(raw: Mapping[str, Any]) -> dict:
         "issue_type": str(raw.get("issue_type") or raw.get("type") or "task"),
         "assignee": str(raw.get("assignee") or ""),
         "parent": str(raw.get("parent") or "") or None,
+        "created_by": str(raw.get("created_by") or ""),
         "updated_at": to_epoch(raw.get("updated_at")),
         "created_at": to_epoch(raw.get("created_at")),
         "board": str(raw.get("board") or raw.get("workspace") or ""),
@@ -377,7 +389,8 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     and optionally ``project``, ``issue``, ``refs``, ``task_line``, ``role``,
     ``created_at``, ``last_activity_at``, ``held_at``.
     ``issues``: beads listing rows (``id``, ``title``, ``status``, ``priority``,
-    ``issue_type``, ``assignee``, ``parent``, ``updated_at``, ``board``).
+    ``issue_type``, ``assignee``, ``parent``, ``created_by``, ``updated_at``,
+    ``board``).
     ``edges``: ``{from, to, type}`` dependency edges (``from`` is the child).
     ``pins``: ``{session, issue, note, at}``.
     ``plans``: the plan rail (session -> summary).
@@ -939,6 +952,36 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     if project:
         rows = [r for r in rows if r["project"] == project]
 
+    # -- agent-created issues that belong to no row ------------------------
+    # An issue an agent session filed (created_by is a session) that is still
+    # open but whose root has no row: nobody holds it, no session works it and
+    # it is not in progress, so the flow above never shows it. Keep these in a
+    # board-level list so they do not disappear.
+    def agent_created(by: str) -> bool:
+        return bool(by) and (by in sess or SESSION_NAME_RE.match(by) is not None)
+
+    unclaimed: List[dict] = []
+    for iid, it in by_id.items():
+        if it["status"] in WAIT_ENDED_STATUSES:
+            continue
+        by = it.get("created_by") or ""
+        if not agent_created(by):
+            continue
+        root = issue_root(iid)
+        if root in row_map:
+            continue
+        unclaimed.append({
+            "id": iid, "title": it["title"], "status": it["status"],
+            "priority": it.get("priority"), "issue_type": it.get("issue_type"),
+            "assignee": it.get("assignee") or "", "created_by": by,
+            "created_at": it.get("created_at"), "updated_at": it.get("updated_at"),
+            "parent": it.get("parent"), "root": root, "board": it.get("board") or "",
+            "project": sess[by]["project"] if by in sess else "default",
+        })
+    unclaimed.sort(key=lambda i: (-(i.get("created_at") or 0.0), i["id"]))
+    if project:
+        unclaimed = [i for i in unclaimed if i["project"] == project]
+
     def row_key(r: Mapping[str, Any]):
         return (
             not r["pinned"],
@@ -982,8 +1025,10 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "interested_waiting": len(attention),
             "waiting_issues": sum(r["counts"].get("waiting", 0) for r in rows),
             "bottlenecks": sum(r["counts"].get("bottlenecks", 0) for r in rows),
+            "unclaimed": len(unclaimed),
         },
         "attention": attention,
+        "unclaimed": unclaimed,
         "rows": rows,
     }
 
@@ -1184,6 +1229,7 @@ def _board_issues(entry: Mapping[str, Any]) -> List[dict]:
             "status": raw.get("status"), "priority": raw.get("priority"),
             "issue_type": raw.get("issue_type") or raw.get("type"),
             "assignee": raw.get("assignee"), "parent": raw.get("parent"),
+            "created_by": raw.get("created_by"),
             "updated_at": raw.get("updated_at"), "created_at": raw.get("created_at"),
             "board": board_name,
         })

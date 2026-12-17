@@ -1445,6 +1445,43 @@ globalThis.WorkboardPage = (() => {
     return box;
   }
 
+  function unclaimedBox(items, nowS) {
+    const box = node("div", "wb-unclaimed");
+    const head = node("div", "wb-unclaimed-head");
+    head.appendChild(node("span", "wb-unclaimed-title", `미할당 에이전트 일감 ${items.length}`));
+    head.appendChild(node("span", "wb-unclaimed-hint",
+      "에이전트 세션이 만들었지만 어느 행에도 속하지 않은 열린 일감입니다. 최신 생성 순."));
+    box.appendChild(head);
+    const list = node("div", "wb-unclaimed-list");
+    for (const it of items) {
+      const line = node("div", "wb-unclaimed-item");
+      if (it.status) line.appendChild(node("span", `wb-issue-status s-${it.status}`, it.status));
+      const id = node("a", "wb-issue-id", it.id);
+      id.href = `#/beads/${encodeURIComponent(it.id)}`;
+      line.appendChild(id);
+      if (it.priority != null) line.appendChild(node("span", "wb-priority", `P${it.priority}`));
+      if (it.issue_type) line.appendChild(node("span", "wb-type", it.issue_type));
+      const name = node("a", "wb-unclaimed-name", it.title || it.id);
+      name.href = `#/beads/${encodeURIComponent(it.id)}`;
+      line.appendChild(name);
+      if (it.assignee) line.appendChild(node("span", "wb-assignee", it.assignee));
+      if (it.created_by) {
+        const by = node("a", "wb-session wb-unclaimed-by", it.created_by);
+        by.href = `#/s/${encodeURIComponent(it.created_by)}`;
+        by.title = "만든 세션";
+        line.appendChild(by);
+      }
+      if (it.created_at != null) {
+        const when = node("span", "wb-when", `생성 ${ago(it.created_at, nowS)}`);
+        when.title = new Date(it.created_at * 1000).toLocaleString();
+        line.appendChild(when);
+      }
+      list.appendChild(line);
+    }
+    box.appendChild(list);
+    return box;
+  }
+
   function scrollToSelected() {
     const host = view();
     if (!host || !selected) return;
@@ -1472,6 +1509,7 @@ globalThis.WorkboardPage = (() => {
       if (c.interested_waiting) summary += ` · 관심 대기 ${c.interested_waiting}`;
       if (c.waiting_issues) summary += ` · 대기 ${c.waiting_issues}`;
       if (c.bottlenecks) summary += ` · 병목 ${c.bottlenecks}`;
+      if (c.unclaimed) summary += ` · 미할당 ${c.unclaimed}`;
       top.appendChild(node("span", "wb-summary", summary));
     }
     const pick = node("select", "wb-project-pick");
@@ -1504,6 +1542,8 @@ globalThis.WorkboardPage = (() => {
     }
     const attention = data.attention || [];
     if (attention.length) host.appendChild(attentionBox(attention, nowS));
+    const unclaimed = data.unclaimed || [];
+    if (unclaimed.length) host.appendChild(unclaimedBox(unclaimed, nowS));
     if (!(data.rows || []).length) {
       host.appendChild(node("div", "wb-empty", "표시할 작업이 없습니다."));
       host.scrollTop = scroll;

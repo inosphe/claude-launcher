@@ -15732,6 +15732,16 @@ a.wb-wait-id:hover { text-decoration: underline; }
 .wb-waits-more { color: #8b949e; font-size: 10px; }
 .wb-epic-bottlenecks { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; font-size: 11px; }
 .wb-epic-bottlenecks-label { color: #ffa657; font-weight: 700; font-size: 10px; padding: 0 5px; border-radius: 8px; background: #4a1f0d; }
+.wb-unclaimed { border: 1px solid #30363d; border-radius: 8px; padding: 8px 10px; margin: 8px 0; background: #12161d; }
+.wb-unclaimed-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-bottom: 5px; }
+.wb-unclaimed-title { font-weight: 600; color: #e3b341; }
+.wb-unclaimed-hint { color: #8b949e; font-size: 12px; }
+.wb-unclaimed-list { display: flex; flex-direction: column; max-height: 220px; overflow-y: auto; }
+.wb-unclaimed-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; font-size: 12px; padding: 2px 0; border-top: 1px solid #1c2128; }
+.wb-unclaimed-item:first-child { border-top: 0; }
+.wb-unclaimed-name { color: #c9d1d9; text-decoration: none; font-weight: 500; word-break: break-word; }
+a.wb-unclaimed-name:hover { text-decoration: underline; }
+.wb-unclaimed-by { font-size: 11px; }
 .wb-input-box { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; align-items: flex-start; }
 .wb-input {
   flex: 1 1 120px; min-width: 0; width: 100%; resize: vertical; min-height: 26px;
