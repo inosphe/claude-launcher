@@ -153,10 +153,15 @@ TOOLS = [
             "ids open now; a recall does not move the run. With the daemon's "
             "flow_reply_schema v3 on, every reply carries schema ('cflow2.mcp.v3'), "
             "run, scope, status and a schema-validated next, defaults to a summary "
-            "(current task/choice, open ids, waits/asks, terminal state), and takes "
+            "(current task/choice with the current task's prompt, returns and "
+            "done_when, open ids, waits/asks, terminal state), and takes "
             "sections=[...] or full=true to read the current run state whole plus "
             "as_of and changed_since_reference ('true'/'false'/'unknown' against "
-            "observed_at/state_revision or this session's last reply)."
+            "observed_at/state_revision or this session's last reply). With "
+            "sections=[...] only the requested sections are returned beside the "
+            "common metadata and open -- 'tasks' is not included automatically, so "
+            "add \"tasks\" (e.g. sections=[\"tasks\",\"inputs\"]) when you need the "
+            "current task guidance; full=true returns every section."
         ),
         "inputSchema": {"type": "object",
                         "properties": {
@@ -192,7 +197,11 @@ TOOLS = [
             "says how many applied and where it stopped. With flow_reply_schema v3 "
             "on the default reply is a receipt (recorded result and open ids) plus "
             "next; sections=[...], results=[...] or full=true reads the current run "
-            "state back."
+            "state back. With sections=[...] only the requested sections are "
+            "returned beside the common metadata and open -- 'tasks' is not "
+            "included automatically, so add \"tasks\" (e.g. "
+            "sections=[\"tasks\",\"inputs\"]) when you need the current task guidance; "
+            "full=true returns every section."
         ),
         "inputSchema": {
             "type": "object",
@@ -227,7 +236,11 @@ TOOLS = [
             "option that lists 'fields' needs 'value': an object with those "
             "fields (a list type names the strings it may be; '?' is optional). "
             "With flow_reply_schema v3 on the default reply is a receipt plus next; "
-            "sections=[...], results=[...] or full=true reads the current run state."
+            "sections=[...], results=[...] or full=true reads the current run state. "
+            "With sections=[...] only the requested sections are returned beside "
+            "the common metadata and open -- 'tasks' is not included automatically, "
+            "so add \"tasks\" (e.g. sections=[\"tasks\",\"inputs\"]) when you need "
+            "the current task guidance; full=true returns every section."
         ),
         "inputSchema": {
             "type": "object",
@@ -357,7 +370,11 @@ TOOLS = [
             "task is active again with 'call_result' (outcome, value) and you "
             "report it as usual. One open call per task. With flow_reply_schema v3 "
             "on the reply is a receipt (called scope/procedure) plus next; "
-            "sections=[...], results=[...] or full=true reads the run state back."
+            "sections=[...], results=[...] or full=true reads the run state back. "
+            "With sections=[...] only the requested sections are returned beside "
+            "the common metadata and open -- 'tasks' is not included automatically, "
+            "so add \"tasks\" (e.g. sections=[\"tasks\",\"inputs\"]) when you need "
+            "the current task guidance; full=true returns every section."
         ),
         "inputSchema": {
             "type": "object",
@@ -669,8 +686,13 @@ _REPLY_ARGS = {
 _SECTION_ARGS = {
     "sections": {"type": "array", "items": {"type": "string"},
                  "description": "v3 only: current run-state sections to return whole "
-                 "instead of the summary (e.g. tasks, choices, data, result, collections, "
-                 "waits, calls); full=true returns every section"},
+                 "instead of the default summary, which includes the current task "
+                 "(e.g. tasks, choices, data, result, collections, waits, calls). "
+                 "With sections=[...] only the requested sections are added beside "
+                 "the common metadata and open -- 'tasks' is not included "
+                 "automatically, so add \"tasks\" (e.g. sections=[\"tasks\",\"inputs\"]) "
+                 "when you need the current task guidance. full=true returns every "
+                 "section"},
     "observed_at": {"type": "string",
                     "description": "v3 only: reference observation timestamp to compare "
                     "the run state against for changed_since_reference"},
@@ -690,8 +712,13 @@ for _tool in TOOLS:
 _V3_TOOL_NOTE = (
     " With daemon.flow_reply_schema v3 on the reply is the cflow2.mcp.v3 envelope "
     "(schema, run, scope, status, schema-validated next), defaults to a summary "
-    "or receipt, and takes sections=[...], results=[...] or full=true for the "
-    "current run state plus as_of and changed_since_reference.")
+    "(the current task carries its prompt, returns and done_when) or receipt, and "
+    "takes sections=[...], results=[...] or full=true for the current run state "
+    "plus as_of and changed_since_reference. With sections=[...] only the "
+    "requested sections are returned beside the common metadata and open -- "
+    "'tasks' is not included automatically, so add \"tasks\" (e.g. "
+    "sections=[\"tasks\",\"inputs\"]) when you need the current task guidance; "
+    "full=true returns every section.")
 for _tool in TOOLS:
     if _tool["name"] in _STATUS_TOOLS and "flow_reply_schema" not in _tool["description"]:
         _tool["description"] += _V3_TOOL_NOTE

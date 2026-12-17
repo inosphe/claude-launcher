@@ -28,4 +28,9 @@ Never invent a missing requirement to keep moving.
 `state_revision`, `run_seq`)와 `changed_since_reference`(`true`/`false`/`unknown`),
 `reference`(`reference`/`session_last`/`unavailable`)를 확인한다. `unknown`은
 변경 없음이 아니라 비교할 참조가 없다는 뜻이므로, `sections`로 다시 읽은 뒤
-행동한다. `tasks[].returns`와 `next.returns`는 JSON Schema다.
+행동한다. 기본 응답은 현재 task의 `prompt`·`returns`·`done_when`을 포함해
+크므로, 전체 상태 중 일부만 확인할 때는 `sections=[...]`로 좁혀 호출한다
+(예: 입력 확인은 `sections=["inputs"]`). `sections`를 지정하면 지정한 섹션만
+실리고 `tasks`는 자동으로 포함되지 않는다 — task 안내가 필요하면 `sections`에
+`"tasks"`를 넣어 `sections=["tasks","inputs"]`처럼 호출한다. `full=true`는 모든
+섹션을 싣는다. `tasks[].returns`와 `next.returns`는 JSON Schema다.
