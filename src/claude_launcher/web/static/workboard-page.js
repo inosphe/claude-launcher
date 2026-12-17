@@ -499,7 +499,7 @@ globalThis.WorkboardPage = (() => {
       rootBand.title = (row && row.title) || rootId;
     } else {
       rootBand.kind = "root";
-      rootBand.label = sessionRoot || "";
+      rootBand.label = sessionRoot || (row && row.band_label) || "";
       const se = sessionRoot ? sessionEvents.get(sessionRoot) : null;
       rootBand.title = (row && row.title) || (se && se.detail) || rootBand.label;
     }
@@ -1172,6 +1172,14 @@ globalThis.WorkboardPage = (() => {
   function epicCell(row, nowS) {
     const epic = node("div", "wb-epic");
     const head = node("div", "wb-epic-head");
+    if (row.kind === "unclaimed") {
+      head.appendChild(node("span", "wb-unclaimed-title", row.title || "미할당 에이전트 일감"));
+      head.appendChild(node("span", "wb-badge wait", `${(row.events || []).length}건`));
+      epic.appendChild(head);
+      epic.appendChild(node("div", "wb-epic-meta",
+        "에이전트 세션이 만들었지만 어느 행에도 속하지 않은 열린 일감입니다. 최신 생성 순이며 노드를 누르면 상세를 봅니다."));
+      return epic;
+    }
     if (row.issue && row.issue.id) {
       const a = node("a", "wb-issue-id", row.issue.id);
       a.href = `#/beads/${encodeURIComponent(row.issue.id)}`;
@@ -1604,6 +1612,34 @@ globalThis.WorkboardPage = (() => {
     return box;
   }
 
+  /* A synthetic flow row for the board's unclaimed list: each unclaimed
+     agent-created issue becomes an issue event node at its creation time
+     (oldest on the left, newest on the right), in one band. */
+  function unclaimedRow(items) {
+    const events = (items || []).map((it) => ({
+      id: `issue:${it.id}`, kind: "issue", kind_label: "일감",
+      issue: null, issue_id: it.id,
+      title: it.title || it.id,
+      detail: `${it.id}`
+        + (it.created_by ? ` · 만든 세션 ${it.created_by}` : "")
+        + (it.assignee ? ` · 담당 ${it.assignee}` : ""),
+      at: it.created_at != null ? it.created_at : (it.updated_at != null ? it.updated_at : null),
+      href: `#/beads/${encodeURIComponent(it.id)}`,
+      status: it.status, priority: it.priority, issue_type: it.issue_type,
+      assignee: it.assignee || "", parent_issue: it.parent || null,
+      created_by: it.created_by || "", sessions: [],
+    }));
+    return {
+      id: "unclaimed", kind: "unclaimed", issue_id: null, issue: null,
+      title: "미할당 에이전트 일감", band_label: "미할당",
+      project: "", pinned: false, needs_user: 0, parked: 0, live: 0, busy: 0,
+      sessions: 0, ended: 0,
+      progress: { total: 0, done: 0, current: 0, percent: 0 },
+      last_activity_at: null, issue_edges: [], waits: [], bottlenecks: [],
+      events,
+    };
+  }
+
   function unclaimedBox(items, nowS) {
     const box = node("div", "wb-unclaimed");
     const head = node("div", "wb-unclaimed-head");
@@ -1741,20 +1777,19 @@ globalThis.WorkboardPage = (() => {
     if (attention.length) host.appendChild(attentionBox(attention, nowS));
     const unclaimed = data.unclaimed || [];
     if (unclaimed.length) host.appendChild(unclaimedBox(unclaimed, nowS));
-    if (!allRows.length) {
+    if (!allRows.length && !unclaimed.length) {
       host.appendChild(node("div", "wb-empty", "표시할 작업이 없습니다."));
       host.scrollTop = scroll;
       return;
     }
-    if (!visibleRows.length) {
+    if (allRows.length && !visibleRows.length) {
       host.appendChild(node("div", "wb-empty",
         `현재 표시 기준에 맞는 행이 없습니다. 「전체」를 고르면 ${allRows.length}개 행을 모두 봅니다.`));
-      host.scrollTop = scroll;
-      return;
     }
     const list = node("div", "wb-rows");
+    if (unclaimed.length) list.appendChild(rowView(unclaimedRow(unclaimed), nowS));
     for (const row of visibleRows) list.appendChild(rowView(row, nowS));
-    host.appendChild(list);
+    if (list.childNodes.length) host.appendChild(list);
     /* Restore a canvas the user already scrolled; a canvas seen for the
        first time opens at its right edge, the newest end of the time axis. */
     host.querySelectorAll(".wb-flow").forEach((f) => {
@@ -1827,6 +1862,7 @@ globalThis.WorkboardPage = (() => {
   return {
     open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges, flowGraph,
     nodeClass, isDecision, isRecentRow, isLongTailRow, rowMatchesFilter,
+    unclaimedRow,
     COL_W, NODE_W, LANE_H, GUTTER,
   };
 })();

@@ -453,4 +453,25 @@ assert.strictEqual(singleStack.stack_count, 2);
 assert.deepStrictEqual(Array.from(singleStack.directions), ['a → b']);
 assert.strictEqual(singleStack.title, 'a → b');
 
+// ---- unclaimed agent issues as a flow row of event nodes -------------------
+const unclaimedItems = [
+  { id: 'u-new', title: 'new lost', status: 'open', priority: 2, issue_type: 'task',
+    created_by: 's9', created_at: 200, updated_at: 250 },
+  { id: 'u-old', title: 'old lost', status: 'open', priority: 3, issue_type: 'bug',
+    created_by: 's9', created_at: 100, updated_at: 120 },
+];
+const ur = page.unclaimedRow(unclaimedItems);
+assert.strictEqual(ur.kind, 'unclaimed');
+const ul = page.layoutRow(ur);
+assert.deepStrictEqual(Array.from(ul.nodes, n => n.key), ['issue:u-old', 'issue:u-new']);
+assert.strictEqual(ul.nodes[0].at, 100);
+assert.strictEqual(ul.nodes[1].at, 200);
+assert.strictEqual(ul.bands.length, 1);
+assert.strictEqual(ul.bands[0].label, '미할당');
+assert.strictEqual(ul.bands[0].title, '미할당 에이전트 일감');
+assert.strictEqual(ul.nodes[0].event.issue_id, 'u-old');
+assert.strictEqual(ul.nodes[0].event.href, '#/beads/u-old');
+assert.ok(page.flowGraph(ul).some(e => e.type === 'flow'
+  && e.from === 'issue:u-old' && e.to === 'issue:u-new'));
+
 console.log('workboard_check: ok');
