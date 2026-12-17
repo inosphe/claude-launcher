@@ -680,7 +680,12 @@ def planner_of(board, epic: str) -> dict:
     milestone's board lives in, not a path the spec names. A recorded
     ``repo`` (a spec from before the change) is not read. A board that
     names no repository (``repo_dir``) keeps the recorded value."""
-    rec = workspec_import.recorded_planner(board.show(epic).get("description") or "")
+    return _planner_from(board, epic, board.show(epic))
+
+
+def _planner_from(board, epic: str, shown: dict) -> dict:
+    """:func:`planner_of` from a ``show`` of the epic already read."""
+    rec = workspec_import.recorded_planner(shown.get("description") or "")
     if not isinstance(rec, dict):
         raise MilestoneError(f"{epic}: the epic records no readable planner block")
     where = getattr(board, "repo_dir", None)
@@ -808,10 +813,14 @@ def set_planner(board, name: str, changes: Dict[str, str], *, by: str,
     return {"epic": epic["id"], "changed": changed}
 
 
-def children(board, name: str, epic: str) -> List[dict]:
+def children(board, name: str, epic: str, *, shown: Optional[dict] = None) -> List[dict]:
     """The epic's direct children (parent-child dependents), as list rows
-    (labels, assignee, status, type)."""
-    direct = {d.get("id") for d in board.show(epic).get("dependents") or []
+    (labels, assignee, status, type). ``shown``, a dict, receives the epic's
+    ``show`` so a caller reads its planner without a second board call."""
+    seen = board.show(epic)
+    if shown is not None:
+        shown.update(seen)
+    direct = {d.get("id") for d in seen.get("dependents") or []
               if d.get("dependency_type") == "parent-child"}
     return [r for r in board.list_label(f"spec:{name}") if r.get("id") in direct]
 
@@ -1994,12 +2003,16 @@ def ready(board, name: str) -> List[dict]:
     return [r for r in board.ready(epic["id"]) if is_scope(r) and r.get("id") in direct]
 
 
-def _scope(board, name: str, scope: str, *, moved: bool = False) -> dict:
+def _scope(board, name: str, scope: str, *, moved: bool = False,
+           epic_shown: Optional[dict] = None) -> dict:
     """The scope ``scope`` of milestone ``name``. ``moved`` also answers a
     scope that moved away (:func:`is_moved`) -- ``unlock revert`` and
-    ``reconcile`` bring those back."""
+    ``reconcile`` bring those back. ``epic_shown`` receives the epic's
+    ``show`` (with its ``id``)."""
     epic = find_epic(board, name)
-    for r in children(board, name, epic["id"]):
+    if epic_shown is not None:
+        epic_shown["id"] = epic["id"]
+    for r in children(board, name, epic["id"], shown=epic_shown):
         if r.get("id") == scope:
             if not (is_scope(r) or (moved and is_moved(r))):
                 raise MilestoneError(
@@ -4480,15 +4493,19 @@ DEFERRED_BUILD_TIMEOUT = 4 * 3600
 DEFERRED_CLEARED = "DEFERRED CLEARED"
 
 
-def deferred_config(board, name: str) -> dict:
+def deferred_config(board, name: str, epic_shown: Optional[dict] = None) -> dict:
     """The epic's deferred build (claunch-8nhve): ``{on, command, hold,
     checkout}``. ``on`` needs the planner's ``deferred_build`` true; the
     command is the epic's ``build_command`` -- the one the milestone-end
     :func:`build` runs, so the two never differ. ``hold`` is ``hold_merges``,
     :data:`HOLD_MERGES_DEFAULT` when unset. An epic with no planner block has
-    no deferred build."""
+    no deferred build. ``epic_shown`` is a ``show`` of the epic already read
+    (:func:`_scope`): a merge pays no extra board call for it."""
     try:
-        planner = planner_of(board, find_epic(board, name)["id"])
+        if epic_shown and epic_shown.get("id"):
+            planner = _planner_from(board, epic_shown["id"], epic_shown)
+        else:
+            planner = planner_of(board, find_epic(board, name)["id"])
     except MilestoneError:
         return {"on": False, "command": "", "hold": False, "checkout": ""}
     hold = _flag_value(planner.get("hold_merges"))
@@ -4722,7 +4739,8 @@ def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
     ``deferred-failed``) except one whose ``fixes`` names it."""
     verify = [v if isinstance(v, dict) else parse_verify(v) for v in verify or ()]
     fixes = [str(f).strip() for f in fixes or () if str(f).strip()]
-    row = _scope(board, name, scope)
+    epic_shown: dict = {}
+    row = _scope(board, name, scope, epic_shown=epic_shown)
     labels = _labels(row)
     if _awaiting is not None:
         _awaiting["present"] = LABEL_AWAITING_INTEGRATE in labels
@@ -4789,12 +4807,12 @@ def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
         return _recover(board, scope, row, worktree=worktree, branch=branch,
                         head=head, base=base_full,
                         worker=worker_full, fetched=fetched, unverified=unverified,
-                        verify=verify, deferred=deferred_config(board, name),
+                        verify=verify, deferred=deferred_config(board, name, epic_shown),
                         fixes=fixes, owner=owner, queue=_queue)
     if row.get("status") == "closed":
         raise MilestoneError(f"{scope}: already closed (no {MERGED} comment, and "
                              f"{branch} is not its merge of {worker_full[:12]})")
-    deferred = deferred_config(board, name)
+    deferred = deferred_config(board, name, epic_shown)
     hold = deferred_hold(deferred, worktree, head, fixes, queue=_queue)
     if hold is not None:
         return {"scope": scope, "head": head, **hold}
