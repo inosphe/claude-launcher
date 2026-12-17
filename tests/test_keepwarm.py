@@ -172,6 +172,29 @@ def test_unknown_activity_waits_one_interval_from_arming():
     assert view["state"] == "on" and view["due"] and view["risk"] is None
 
 
+def test_a_new_process_holds_the_ping_until_its_first_model_activity():
+    # The process started 100 s ago; the last activity (280 s ago) is the
+    # previous process's. The ping is due by age but held: the new process's
+    # first prompt may carry a different tools list (claunch-j0ixf.1).
+    view = _eval(window_on=True, episode_start=NOW - 600, last_activity=NOW - 280,
+                 process_started=NOW - 100)
+    assert view["state"] == "on" and view["deferred"] and not view["due"]
+    assert view["next_ping_at"] is None
+    assert "no model activity" in view["reason"]
+    # An activity newer than the process start releases the hold: the normal
+    # interval applies again.
+    view = _eval(window_on=True, episode_start=NOW - 600, last_activity=NOW - 271,
+                 process_started=NOW - 400)
+    assert view["state"] == "on" and not view["deferred"] and view["due"]
+    # No recorded activity at all on a new process is held as well.
+    view = _eval(timer_until=NOW + 600, process_started=NOW - 500, armed_at=NOW - 400)
+    assert view["deferred"] and not view["due"]
+    # A cache already older than the TTL stays stopped: nothing to keep warm.
+    view = _eval(window_on=True, episode_start=NOW - 600, last_activity=NOW - 301,
+                 process_started=NOW - 100)
+    assert view["state"] == "stopped" and not view["deferred"]
+
+
 def test_risk_is_age_over_ttl():
     assert _eval(last_activity=NOW - 150)["risk"] == 0.5
     assert _eval(last_activity=NOW - 1800, ttl="1h")["risk"] == 0.5
@@ -197,8 +220,9 @@ class _Session:
 
 
 class _Manager:
-    def __init__(self, *sessions):
+    def __init__(self, *sessions, adopted=()):
         self.sessions = list(sessions)
+        self.adopted = list(adopted)
 
     def list(self):
         return self.sessions
@@ -212,7 +236,7 @@ class _Window:
         return dict(self.episodes)
 
 
-def _clock(tmp_path, sessions, episodes, activity):
+def _clock(tmp_path, sessions, episodes, activity, adopted=()):
     paths = {}
     for s in sessions:
         path = tmp_path / f"{s.sdef.name}.jsonl"
@@ -222,7 +246,7 @@ def _clock(tmp_path, sessions, episodes, activity):
             iso = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
             path.write_text(_assistant(iso, five=1) + "\n", encoding="utf-8")
         paths[s.sdef.name] = path
-    return kw.KeepWarmClock(_Manager(*sessions), _Window(episodes),
+    return kw.KeepWarmClock(_Manager(*sessions, adopted=adopted), _Window(episodes),
                             locate=lambda sdef: paths[sdef.name])
 
 
@@ -241,6 +265,71 @@ def test_clock_pings_due_idle_window_sessions_only(tmp_path):
     assert clock.view("d")["state"] == "off"
     # The ping restarts the interval: the next tick sends nothing.
     assert asyncio.run(clock.tick(now=NOW + 15)) == []
+
+
+def test_clock_holds_ping_after_session_restart_until_model_activity(tmp_path):
+    import time
+    from datetime import datetime, timezone
+
+    t = time.time()
+    s = _Session(_sdef(name="a", window_keepwarm=True))
+    # The current process started 100 s ago; the transcript's last assistant
+    # entry (280 s ago) belongs to the previous process.
+    s._started_mono = time.monotonic() - 100
+    clock = _clock(tmp_path, [s], {"a": t - 600}, {"a": t - 280})
+    assert asyncio.run(clock.tick(now=t)) == []
+    assert s.typed == []
+    view = clock.view("a")
+    assert view["state"] == "on" and view["deferred"] and not view["due"]
+    # The restored process finishes a model turn 10 s ago: the hold releases
+    # and the normal interval resumes from that activity.
+    with (tmp_path / "a.jsonl").open("a", encoding="utf-8") as fh:
+        iso = datetime.fromtimestamp(t - 10, timezone.utc).isoformat()
+        fh.write(_assistant(iso, five=1) + "\n")
+    assert asyncio.run(clock.tick(now=t)) == []
+    assert not clock.view("a")["deferred"]
+    assert asyncio.run(clock.tick(now=t + 261)) == ["a"]
+    assert s.typed == [kw.PING_TEXT]
+
+
+def test_clock_pings_an_adopted_process_across_a_daemon_restart(tmp_path):
+    import time
+
+    t = time.time()
+    s = _Session(_sdef(name="a", window_keepwarm=True))
+    # Adoption resets the process mark although the process itself survived.
+    s._started_mono = time.monotonic() - 100
+    s.adopted_process = True
+    clock = _clock(tmp_path, [s], {"a": t - 600}, {"a": t - 280}, adopted=("a",))
+    assert asyncio.run(clock.tick(now=t)) == ["a"]
+    assert not clock.view("a")["deferred"]
+
+
+def test_clock_defers_a_respawn_under_an_adopted_sessions_name(tmp_path):
+    import time
+    from datetime import datetime, timezone
+
+    t = time.time()
+    # The earlier incarnation was adopted across a daemon restart, so its name
+    # stays in manager.adopted for the rest of the daemon's life. When it
+    # exits and the same name respawns, the fresh process has no instance mark
+    # and must still be held until its first model activity.
+    respawned = _Session(_sdef(name="a", window_keepwarm=True))
+    respawned._started_mono = time.monotonic() - 100
+    clock = _clock(tmp_path, [respawned], {"a": t - 600}, {"a": t - 280},
+                   adopted=("a",))
+    assert asyncio.run(clock.tick(now=t)) == []
+    assert respawned.typed == []
+    view = clock.view("a")
+    assert view["state"] == "on" and view["deferred"] and not view["due"]
+    # The respawned process finishes a model turn 10 s ago: the hold releases.
+    with (tmp_path / "a.jsonl").open("a", encoding="utf-8") as fh:
+        iso = datetime.fromtimestamp(t - 10, timezone.utc).isoformat()
+        fh.write(_assistant(iso, five=1) + "\n")
+    assert asyncio.run(clock.tick(now=t)) == []
+    assert not clock.view("a")["deferred"]
+    assert asyncio.run(clock.tick(now=t + 261)) == ["a"]
+    assert respawned.typed == [kw.PING_TEXT]
 
 
 def test_clock_refresh_reflects_a_new_timer_without_a_ping(tmp_path):
