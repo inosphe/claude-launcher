@@ -1,0 +1,53 @@
+# What a merge to master needs before the live daemon serves it
+# (claunch-bw57j; parser and rules: src/claude_launcher/deploy_decl.py).
+#
+# A changed path takes the highest grade among the rules that match it
+# (none < reload < restart; rule order means nothing). A path no rule matches
+# takes `default`. Patterns are anchored at the repository root; `*` stays in
+# one segment, `**` spans segments -- so `*.md` is the root's markdown only.
+#
+# `.claunch/**` (project-layer workflows, prompts, pool.yaml) and
+# `.python-version` are left to the default on purpose: whether the daemon
+# pins them at boot is not established. A new top-level entry restarts too.
+version: 1
+targets:
+  daemon:
+    kind: claunch-daemon
+    branch: master
+    default: restart
+    rules:
+      # The daemon does not read these. tools/ is read from the checkout on
+      # every run; v1 workflow YAMLs reach sessions through
+      # `claunch cflow update`. .gitignore matters to a wheel build only --
+      # the daemon imports src/ through an editable install.
+      - grade: none
+        paths:
+          - "tests/**"
+          - "docs/**"
+          - "docs4users/**"
+          - "*.md"
+          - "tools/**"
+          - "misc/**"
+          - "stubs/**"
+          - ".beads/**"
+          - "src/claude_launcher/workflows/*.yaml"
+          - ".gitignore"
+          - ".gitattributes"
+          - "make-claude-md.bat"
+          - ".claunch/deploy.yaml"
+      # Read from disk per request; only the open tabs' refresh fingerprint is
+      # computed at boot (claunch-bw57j.3 adds the reload that recomputes it).
+      - grade: reload
+        paths:
+          - "src/claude_launcher/web/static/**"
+      # Imported once at boot, or pinned at boot (workflows/v2, prompt packs).
+      # Not "src/**": a path takes the HIGHEST grade of the rules matching it,
+      # so "src/**" here would make web/static restart too. The rest of src/
+      # restarts through `default`; this rule names what restarts on purpose.
+      - grade: restart
+        paths:
+          - "src/**/*.py"
+          - "src/claude_launcher/workflows/v2/**"
+          - "src/claude_launcher/prompt_packs/**"
+          - "pyproject.toml"
+          - "uv.lock"
