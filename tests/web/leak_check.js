@@ -3,7 +3,7 @@
    Every other harness here slices one function out of app.js and drives it.
    This one does the opposite: it boots the WHOLE shipped file against a stub
    browser built from the shipped index.html, then runs the page the way an
-   unattended tab runs it — the 2s poll, over and over — and measures what is
+   unattended tab runs it — the 5s poll, over and over — and measures what is
    bigger afterwards.
 
    That is the only way to see this class of bug. A leak is not a wrong
@@ -20,7 +20,35 @@
    of patterns app.js actually writes, and sockets/terminals that do nothing
    but count themselves. Nothing here simulates a browser well enough to
    catch a rendering bug — that is what the other harnesses are for. It is
-   only good enough to answer "does this grow?", which is the question. */
+   only good enough to answer "does this grow?", which is the question.
+
+   WHAT THIS CENSUS CANNOT SEE (limitation record, claunch-h7zge). Every
+   number above is a live-object count in the stub world; none of them is a
+   byte count, and the stub does nothing a real renderer does:
+
+   - JS heap bytes and the size of one entry: a cache whose entry count held
+     steady while each entry grew (a longer string, an ArrayBuffer, a Map
+     value appended to every tick) passes every check here. Strings and
+     ArrayBuffers are in no counter at all.
+   - xterm internals: the stub terminal counts itself and nothing else, so
+     scrollback lines, the write buffer behind term.write() and the WebGL
+     add-on's textures never exist in this world.
+   - WebGL and GPU memory: attachGpuRenderer is a stub; contexts, textures
+     and the GPU process's private commit are not modelled.
+   - Browser extension scripts: a real browser's content scripts and the
+     cross-compartment wrappers they hold are absent. The 2026-10-07 heap
+     snapshot on claunch-h7zge (s862) found 3.0M HTMLButtonElement wrapper
+     targets held from another compartment by 1Password's content script
+     while the rail rebuilt its rows per poll — the retainer lived in the
+     extension, outside this page.
+   - Timer throttling and tab lifecycle: ticks() drives the poll and the
+     timers by hand, so a hidden tab's Chrome throttling (1 Hz, then 1/min)
+     and freezing are not played out.
+   - Blink layout, paint and allocator caches: nothing is laid out or painted.
+
+   Those were measured out of tree in a real Chrome (Playwright / raw CDP)
+   against a live daemon; the conditions, the sample interval and the numbers
+   are in claunch-h7zge's comments. */
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
