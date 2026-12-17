@@ -16,6 +16,9 @@
      that worked it (assignee, then linked sessions, then its parent issue's
      band), so many child issues handled by one session read as one smooth
      time line;
+   - repeated 1:1 messages between the same two sessions stack into one
+     `msgstack` node (badge ×N, newest time position); clicking it lists
+     every message and any competing directions in the detail panel;
    - lines show the categorized work order, not the exact directed graph: a
      horizontal time spine between consecutive nodes of each band and one
      entry line from the root to the first node of every non-root band.
@@ -187,6 +190,84 @@ globalThis.WorkboardPage = (() => {
     return e.interested != null ? !!e.interested : !!e.pinned;
   }
 
+  /* Repeated one-to-one session messages are stacked into one flow node.
+     A direct message between the same two sessions (in either direction)
+     joins the pair's stack when there are two or more; the stack keeps the
+     newest message's time position and carries every member for the detail
+     panel, so competing directions are read there instead of as separate
+     nodes. Broadcasts (more than one recipient) stay individual nodes. */
+  function messagePairOf(e) {
+    if (!e || e.kind !== "message" || !e.id) return null;
+    const from = String(e.from_ || e.session || "");
+    const to = Array.isArray(e.to) ? e.to.map(String).filter(Boolean)
+      : (e.to ? [String(e.to)] : []);
+    if (!from || to.length !== 1 || !to[0] || to[0] === from) return null;
+    return [from, to[0]].sort();
+  }
+
+  function stackMessageEvents(events) {
+    const groups = new Map();
+    for (const e of events) {
+      const pair = messagePairOf(e);
+      if (!pair) continue;
+      const key = pair.join("\u0000");
+      if (!groups.has(key)) groups.set(key, { pair, list: [] });
+      groups.get(key).list.push(e);
+    }
+    const byMember = new Map();
+    const stackList = [];
+    for (const { pair, list } of groups.values()) {
+      if (list.length < 2) continue;
+      const ordered = list.slice().sort((a, b) => {
+        const ta = Number.isFinite(a.at) ? a.at : Infinity;
+        const tb = Number.isFinite(b.at) ? b.at : Infinity;
+        if (ta !== tb) return ta - tb;
+        return String(a.id).localeCompare(String(b.id));
+      });
+      const newest = ordered[ordered.length - 1];
+      const directions = [];
+      const dirSeen = new Set();
+      const sessions = [];
+      for (const m of ordered) {
+        const dir = `${m.from_ || m.session || "?"} → `
+          + `${(Array.isArray(m.to) ? m.to : (m.to ? [m.to] : [])).join(", ") || "?"}`;
+        if (!dirSeen.has(dir)) { dirSeen.add(dir); directions.push(dir); }
+        const ms = Array.isArray(m.sessions) && m.sessions.length
+          ? m.sessions : (m.session ? [m.session] : []);
+        for (const name of ms) if (name && !sessions.includes(name)) sessions.push(name);
+      }
+      const title = directions.length === 1 ? directions[0] : `${pair[0]} ↔ ${pair[1]}`;
+      const stack = {
+        ...newest,
+        id: `msgstack:${pair[0]}|${pair[1]}`,
+        title,
+        detail: newest.detail || "",
+        at: newest.at,
+        stack: true,
+        stack_count: ordered.length,
+        stack_first_at: ordered[0].at != null ? ordered[0].at : null,
+        stack_last_at: newest.at != null ? newest.at : null,
+        directions,
+        members: ordered,
+        member_ids: ordered.map((m) => m.id),
+        sessions,
+      };
+      stackList.push(stack);
+      for (const m of ordered) byMember.set(m, stack);
+    }
+    if (!stackList.length) return events;
+    const out = [];
+    const emitted = new Set();
+    for (const e of events) {
+      const stack = byMember.get(e);
+      if (!stack) { out.push(e); continue; }
+      if (emitted.has(stack.id)) continue;
+      emitted.add(stack.id);
+      out.push(stack);
+    }
+    return out;
+  }
+
   /* A node's class list, shared by the canvas node and the detail card. */
   function nodeClass(e, selectedNow) {
     const cls = ["wb-node", `k-${e.kind || "unknown"}`];
@@ -197,6 +278,7 @@ globalThis.WorkboardPage = (() => {
     if (e.pinned) cls.push("pinned");
     if (isInterested(e)) cls.push("interested");
     if (isInterested(e) && e.needs_user && !e.parked && !e.for_parent) cls.push("hot");
+    if (e.stack) cls.push("stacked");
     if (e.waiting) cls.push("waiting");
     if (e.sync) cls.push("sync");
     if (e.bottleneck) cls.push("bottleneck");
@@ -225,7 +307,7 @@ globalThis.WorkboardPage = (() => {
      session; a thread with no session follows its issue. Cyclic parent
      links do not loop. */
   function layoutRow(row) {
-    const events = (row && row.events) || [];
+    const events = stackMessageEvents((row && row.events) || []);
     const rowId = (row && row.id) || "";
     const rootId = (row && row.issue_id) || null;
     const rootKey = rootId ? `epic:${rootId}` : null;
@@ -1011,7 +1093,31 @@ globalThis.WorkboardPage = (() => {
     }
     card.appendChild(head);
 
-    if (e.kind === "session") {
+    if (e.stack) {
+      const dirs = Array.isArray(e.directions) ? e.directions : [];
+      card.appendChild(node("div", "wb-ev-detail",
+        `세션 간 메시지 ${e.stack_count}건 · 방향 ${dirs.length}개`
+        + (dirs.length > 1 ? ` (${dirs.join(" / ")})` : "")));
+      const list = node("div", "wb-msg-stack");
+      for (const m of (Array.isArray(e.members) ? e.members : []).slice().reverse()) {
+        const item = node("div", "wb-msg-stack-item");
+        const mh = node("div", "wb-msg-stack-head");
+        const to = Array.isArray(m.to) ? m.to : (m.to ? [m.to] : []);
+        mh.appendChild(node("span", "wb-msg-dir",
+          `${m.from_ || m.session || "?"} → ${to.join(", ") || "?"}`));
+        if (m.msg_type) mh.appendChild(node("span", "wb-msg-type", m.msg_type));
+        if (m.mesh) mh.appendChild(node("span", "wb-mesh", m.mesh));
+        if (m.at != null) {
+          const when = node("span", "wb-when", ago(m.at, nowS));
+          when.title = new Date(m.at * 1000).toLocaleString();
+          mh.appendChild(when);
+        }
+        item.appendChild(mh);
+        if (m.detail) item.appendChild(node("div", "wb-msg-body", m.detail));
+        list.appendChild(item);
+      }
+      card.appendChild(list);
+    } else if (e.kind === "session") {
       const line = node("div", "wb-session-state");
       const st = stateOf(e);
       const dot = node("span", `wb-dot st-${st.cls}`);
@@ -1043,7 +1149,7 @@ globalThis.WorkboardPage = (() => {
         card.appendChild(waitBlock(
           `이 일감을 기다리는 일감 ${e.waiter_count}`, e.waiters, e.waiter_count));
       }
-    } else if (e.kind === "message") {
+    } else if (e.kind === "message" && !e.stack) {
       const meta = node("div", "wb-ev-meta");
       if (e.mesh) meta.appendChild(node("span", "wb-mesh", e.mesh));
       if (e.msg_type) meta.appendChild(node("span", "wb-msg-type", e.msg_type));
@@ -1164,6 +1270,11 @@ globalThis.WorkboardPage = (() => {
     const head = node("div", "wb-node-head");
     let label = n.kind === "epic" ? "에픽" : (e.kind_label || e.kind);
     head.appendChild(node("span", "wb-node-kind", label));
+    if (e && e.stack) {
+      const b = node("span", "wb-node-stack", `×${e.stack_count}`);
+      b.title = `반복 메시지 ${e.stack_count}건 · 방향 ${e.directions.length} — 클릭해 상세 보기`;
+      head.appendChild(b);
+    }
     if (n.kind !== "epic" && isInterested(e)
         && e.needs_user && !e.parked && !e.for_parent) {
       head.appendChild(node("span", "wb-node-nudge", "관심 · 결정"));
@@ -1217,6 +1328,10 @@ globalThis.WorkboardPage = (() => {
       const st = stateOf(e);
       sub.appendChild(node("span", `wb-dot st-${st.cls}`));
       sub.appendChild(node("span", "wb-state", st.text));
+      if (e.at != null) sub.appendChild(node("span", "wb-when", ago(e.at, nowS)));
+    } else if (e.kind === "message" && e.stack) {
+      sub.appendChild(node("span", "wb-state",
+        e.directions.length > 1 ? `방향 ${e.directions.length}` : `${e.stack_count}건`));
       if (e.at != null) sub.appendChild(node("span", "wb-when", ago(e.at, nowS)));
     } else if (e.kind === "issue") {
       if (e.status) sub.appendChild(node("span", `wb-issue-status s-${e.status}`, e.status));
@@ -1434,7 +1549,9 @@ globalThis.WorkboardPage = (() => {
       panel.appendChild(box);
       return panel;
     }
-    const e = (row.events || []).find((x) => x.id === selKey);
+    const selNode = (layout.nodes || []).find((n) => n.key === selKey);
+    const e = (selNode && selNode.event)
+      || (row.events || []).find((x) => x.id === selKey);
     if (!e) {
       panel.appendChild(node("div", "wb-detail-hint",
         "노드를 누르면 상세와 세션 입력이 여기에 표시됩니다."));
