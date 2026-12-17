@@ -399,6 +399,18 @@ def read_output(path: Path, offset: int = 0) -> Tuple[bytes, int, int]:
 # ---- the task process ----------------------------------------------------- #
 
 
+def _hidden_creationflags() -> int:
+    """Windows: a console child of the task process gets no console.
+
+    The daemon starts the task process with ``DETACHED_PROCESS`` (no console).
+    A console program started from it without ``CREATE_NO_WINDOW`` is given a
+    new console; with Windows Terminal as the default terminal that opens a
+    window which fails with ``ERROR_NO_DATA`` (0x800700e8)."""
+    if os.name != "nt":
+        return 0
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
 def run_argv(spec: dict) -> List[str]:
     """The ``claunch window run`` the task process runs for ``spec``."""
     opts = spec.get("options") or {}
@@ -482,10 +494,13 @@ def run(spec_path: Path) -> int:
         env[TASK_ENV] = task_id
         env.setdefault(RETRY_ENV, str(float(spec.get("retry") or DEFAULT_RETRY)))
         writer = OutputWriter(f["out"], int(spec.get("output_cap") or 0) or None)
+        kw: dict = {}
+        if os.name == "nt":
+            kw["creationflags"] = _hidden_creationflags()
         try:
             proc = subprocess.Popen(run_argv(spec), cwd=spec.get("cwd") or None, env=env,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT)
+                                    stderr=subprocess.STDOUT, **kw)
         except OSError as exc:
             _finish(f, outcome="error", reason=f"window run did not start: {exc}",
                     exit_code=127)
