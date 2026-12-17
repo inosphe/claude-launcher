@@ -319,6 +319,75 @@ def test_restarting_an_unknown_board_is_404(tmp_path, ws, repo):
     _run(run)
 
 
+def test_an_operator_stop_keeps_a_board_from_restarting_on_a_read(
+        tmp_path, ws, repo):
+    """``enabled: false`` marks the board off; a later read does not wake it."""
+    serve = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45199\n"])
+    spawned = []
+
+    manager = bd_serve.ServeManager(
+        spawn=lambda argv, cwd, env: (spawned.append(argv), serve)[1],
+        dial=lambda _u: True, binary="bd", kill_group=lambda pgid: True,
+        identity=lambda record, beads_dir: "")
+    ref = beads_db.BoardRef(
+        name="alpha", db=str(Path(ws.path) / ".beads" / "beads.db"),
+        root=ws.path)
+
+    async def run():
+        client = await _serve_app(tmp_path, _board(FakeBr(), repo), manager)
+        try:
+            on = await client.put(
+                "/api/beads/serve/alpha", json={"enabled": True},
+                headers=BEARER)
+            assert on.status == 200, await on.text()
+            off = await client.put(
+                "/api/beads/serve/alpha", json={"enabled": False},
+                headers=BEARER)
+            assert off.status == 200, await off.text()
+            assert beads_db.bd_serve_url("alpha") is None
+            state = manager.ensure("alpha", ref)
+            assert state.state == "stopped", state
+            assert "operator" in state.detail, state.detail
+            assert len(spawned) == 1
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_clearing_an_external_address_keeps_the_board_stopped(
+        tmp_path, ws, repo):
+    spawned = []
+    manager = bd_serve.ServeManager(
+        spawn=lambda argv, cwd, env: (spawned.append(argv), FakeServe())[1],
+        dial=lambda url: url == "http://127.0.0.1:45200",
+        binary="bd", kill_group=lambda pgid: True,
+        identity=lambda record, beads_dir: "")
+    ref = beads_db.BoardRef(
+        name="alpha", db=str(Path(ws.path) / ".beads" / "beads.db"),
+        root=ws.path)
+
+    async def run():
+        client = await _serve_app(tmp_path, _board(FakeBr(), repo), manager)
+        try:
+            given = await client.put(
+                "/api/beads/serve/alpha",
+                json={"addr": "http://127.0.0.1:45200"}, headers=BEARER)
+            assert given.status == 200, await given.text()
+            cleared = await client.put(
+                "/api/beads/serve/alpha", json={"addr": None}, headers=BEARER)
+            assert cleared.status == 200, await cleared.text()
+            assert beads_db.bd_serve_url("alpha") is None
+            state = manager.ensure("alpha", ref)
+            assert state.state == "stopped", state
+            assert "operator" in state.detail, state.detail
+            assert spawned == []
+        finally:
+            await client.close()
+
+    _run(run)
+
+
 def test_a_board_that_cannot_serve_reports_failed_with_its_own_words(tmp_path, ws, repo):
     """A restart that fails is 200 with upstream's sentence, like a start."""
     serve = FakeServe(

@@ -1228,6 +1228,14 @@ async def _serve(
     keepalive()
     hold_clock = hold_mod.HoldClock(manager, before=keepalive)
     hold_clock.start()
+    # Idle ``bd serve`` children are stopped and started again on the next
+    # read (claunch-k0cs6.1). The manager was built by the boot bootstrap.
+    serve_manager = app.get("bd_serve")
+    serve_idle_clock = (
+        bd_serve_mod.IdleClock(serve_manager) if serve_manager is not None else None
+    )
+    if serve_idle_clock is not None:
+        serve_idle_clock.start()
     # A session stopped on a usage limit is paused (claunch-ijot0).
     fault_pause_clock = fault_pause.FaultPauseClock(manager)
     fault_pause_clock.start()
@@ -1267,6 +1275,8 @@ async def _serve(
         except (asyncio.CancelledError, Exception):
             pass
         await teardown.step("hold_clock", hold_clock.stop())
+        if serve_idle_clock is not None:
+            await teardown.step("bd_serve_idle_clock", serve_idle_clock.stop())
         await teardown.step("fault_pause_clock", fault_pause_clock.stop())
         await teardown.step("overload_continue_clock", overload_continue_clock.stop())
         await teardown.step("restore_queue", queue.stop())

@@ -1266,6 +1266,13 @@ DAEMON_DEFAULTS = {
     # launch or /api/routing/ensure starts it again on demand. 0 turns the
     # idle stop off. Read live on every reconcile pass.
     "routing_shim_idle_minutes": 10.0,
+    # Idle stop for the daemon's ``bd serve`` children (daemon/bd_serve.py,
+    # claunch-k0cs6.1): a board's serve this daemon owns that no local graph
+    # read and no peer relay call has used for this many minutes is stopped
+    # and its record and address dropped; the next read starts it again
+    # (``ServeManager.ensure``). 0 turns the idle stop off. Read on every
+    # pass.
+    "bd_serve_idle_minutes": 10.0,
     # Fault pause (daemon/fault_pause.py, claunch-ijot0): an idle session
     # whose harness painted a usage limit (session fault kind usage_limit,
     # active until its reset) is paused by the daemon, so typed notices stop
