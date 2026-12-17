@@ -74,6 +74,49 @@ def common_dir(repo: str) -> Optional[str]:
     return os.path.normcase(os.path.normpath(proc.stdout.strip()))
 
 
+#: How long :func:`common_dir_cached` may answer from an earlier reading.
+#: The landing Router asks ``common_dir`` for every live session's directory
+#: once per leader it walks (claunch-9hb8z): with ~40 live directories and the
+#: wide pass over every mesh's leaders that was hundreds of ``git rev-parse``
+#: spawns per ``GET /api/cflow2/landing-target``, 56-144 s on 2026-12-17 under
+#: memory pressure -- past the gate's 30 s read, so ``landing-target`` exited
+#: 2 and ``landing-review`` asked a person every round. A checkout's common
+#: directory changes only when the checkout is removed or re-created, and a
+#: routing answer is already a prediction, so a short reuse loses nothing.
+COMMON_DIR_TTL = 30.0
+
+_COMMON_DIR_CACHE: Dict[str, Tuple[float, Optional[str]]] = {}
+
+
+def clear_common_dir_cache() -> None:
+    """Forget every :func:`common_dir_cached` reading (tests start clean)."""
+    _COMMON_DIR_CACHE.clear()
+
+
+def common_dir_cached(repo: str, *, ttl: float = COMMON_DIR_TTL,
+                      now: Optional[float] = None) -> Optional[str]:
+    """:func:`common_dir`, reusing a reading of the same directory taken
+    within ``ttl`` seconds. For readers that ask the same directories many
+    times in one pass (the landing Router and its slot readers); a caller
+    that must see a checkout created a moment ago calls :func:`common_dir`.
+    ``None`` answers are reused too: an unreadable directory stays
+    unreadable for the pass, which is what the uncached loop concluded
+    anyway, only slower."""
+    import time
+
+    key = os.path.normcase(os.path.normpath(str(repo)))
+    t = time.monotonic() if now is None else now
+    hit = _COMMON_DIR_CACHE.get(key)
+    if hit is not None and t - hit[0] < ttl:
+        return hit[1]
+    value = common_dir(repo)
+    _COMMON_DIR_CACHE[key] = (t, value)
+    if len(_COMMON_DIR_CACHE) > 4096:
+        for k in [k for k, (at, _v) in _COMMON_DIR_CACHE.items() if t - at >= ttl]:
+            _COMMON_DIR_CACHE.pop(k, None)
+    return value
+
+
 def landed(repo: str, tip: str, target: str) -> Optional[bool]:
     """Whether ``tip`` is an ancestor of ``target`` in ``repo``.
 

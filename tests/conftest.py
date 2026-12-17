@@ -594,6 +594,18 @@ def run_state_cache():
     thread_gates.clear_run_state_cache()
 
 
+@pytest.fixture(autouse=True)
+def common_dir_cache():
+    """Start every test with an empty ``common_dir_cached`` cache
+    (claunch-9hb8z): a test that monkeypatches ``common_dir`` or builds a
+    repository at a path an earlier test read must not get that reading."""
+    from claude_launcher.cflow import landing as cflow_landing
+
+    cflow_landing.clear_common_dir_cache()
+    yield
+    cflow_landing.clear_common_dir_cache()
+
+
 #: This test process's mark on every PTY host started under it, directly or
 #: by a daemon subprocess (``ptyhost.OWNER_ENV``, inherited through the
 #: environment): the leak check below ends only hosts that carry it.
