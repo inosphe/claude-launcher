@@ -98,9 +98,13 @@ vm.runInContext(`
   ${sliceLine("const keepwarmSpans")}
   ${["keepwarmRisk", "keepwarmRiskColor", "keepwarmRiskBand", "termKeepwarmRow",
      "keepwarmTimerFill", "keepwarmLine", "keepwarmApply", "keepwarmPost",
-     "keepwarmSetTimer", "keepwarmSetWindow", "applyRailCacheRisk"].map(slice).join("\n")}
+     "keepwarmSetTimer", "keepwarmSetWindow", "applyRailCacheRisk", "keepwarmRiskKey",
+     "keepwarmCacheLeft", "keepwarmLeftShort", "sessionTabKeepwarm", "keepwarmQuietFlag",
+     "railKeepwarmSignature"].map(slice).join("\n")}
   globalThis.fns = { keepwarmRisk, keepwarmRiskColor, keepwarmRiskBand, termKeepwarmRow,
-                     keepwarmTimerFill, keepwarmLine, applyRailCacheRisk };
+                     keepwarmTimerFill, keepwarmLine, applyRailCacheRisk, keepwarmCacheLeft,
+                     keepwarmLeftShort, sessionTabKeepwarm, keepwarmQuietFlag,
+                     railKeepwarmSignature };
   globalThis.state = () => ({ sessionsCache, termWindowError });
   globalThis.setCache = (rows) => { sessionsCache = rows; };
 `, ctx);
@@ -150,6 +154,66 @@ check("...and low near a fresh activity", li.dataset.cacheRisk, "low");
 f.applyRailCacheRisk(li, { status: "exited", keepwarm: { last_activity: NOW - 60, ttl_seconds: 300 } }, NOW);
 check("an exited card loses the marking",
       [li.dataset.cacheRisk, li.props["--cache-risk-color"]], [undefined, undefined]);
+
+/* ---- the cache time left (claunch-uz50d.4) ---- */
+check("the time left is the TTL less the time since the last activity",
+      [f.keepwarmCacheLeft({ last_activity: NOW - 100, ttl_seconds: 300 }, NOW),
+       f.keepwarmCacheLeft({ last_activity: NOW - 400, ttl_seconds: 300 }, NOW),
+       f.keepwarmCacheLeft({ last_activity: NOW - 60 }, NOW),
+       f.keepwarmCacheLeft({ last_activity: null }, NOW), f.keepwarmCacheLeft(null, NOW)],
+      [200, 0, 240, null, null]);
+check("the chips' short form: whole minutes, under a minute, hours, past the TTL",
+      [200, 59, 3900, 0, null].map(f.keepwarmLeftShort), ["3m", "<1m", "1h05m", "만료", ""]);
+
+/* ---- the rail card's ♨ line ---- */
+const kwCard = (kw) => f.keepwarmQuietFlag({ status: "idle", keepwarm: kw }, NOW);
+check("♨ leads with the cache time left, then the timer",
+      kwCard({ state: "on", last_activity: NOW - 100, ttl_seconds: 300, timer_until: NOW + 1500 }).text,
+      "3m · 25m00s");
+check("...or the window",
+      kwCard({ state: "on", last_activity: NOW - 100, ttl_seconds: 300, modes: ["window"] }).text,
+      "3m · window");
+check("...and alone without either",
+      kwCard({ state: "on", last_activity: NOW - 100, ttl_seconds: 300 }).text, "3m");
+check("without a known last activity the line is what it was",
+      kwCard({ state: "on", modes: ["window"] }).text, "window");
+check("a stopped clock keeps its words",
+      kwCard({ state: "stopped", last_activity: NOW - 400, ttl_seconds: 300 }).text, "만료 추정 — 정지");
+check("the tooltip names the time left",
+      kwCard({ state: "on", last_activity: NOW - 100, ttl_seconds: 300 }).title.includes(
+        "Prompt cache: expires in about 3m20s."), true);
+
+/* ---- the top bar's tab ---- */
+const tabOn = f.sessionTabKeepwarm({ status: "idle", keepwarm: {
+  state: "on", ttl: "5m", ttl_source: "transcript", last_activity: NOW - 270, ttl_seconds: 300 } }, NOW);
+check("a keep-warm tab gets the ♨ chip with the time left and the risk colour",
+      [tabOn.chip, tabOn.key, tabOn.color],
+      [{ cls: "session-tab-kw", text: "♨ <1m" }, "high", "hsl(12, 70%, 48%)"]);
+check("...and its tooltip lines",
+      tabOn.title, "keep-warm: on (TTL 5m, transcript)\nPrompt cache: expires in about 30s (80–100% of TTL)");
+const tabOff = f.sessionTabKeepwarm({ status: "idle", keepwarm: {
+  state: "off", last_activity: NOW - 60, ttl_seconds: 300 } }, NOW);
+check("keep-warm off: no chip, but the risk colour and the time left",
+      [tabOff.chip, tabOff.key, tabOff.title], [null, "low", "Prompt cache: expires in about 4m00s (0–50% of TTL)"]);
+const tabStop = f.sessionTabKeepwarm({ status: "idle", keepwarm: {
+  state: "stopped", last_activity: NOW - 400, ttl_seconds: 300 } }, NOW);
+check("a stopped clock: the grey chip, expired",
+      [tabStop.chip, tabStop.key], [{ cls: "session-tab-kw stopped", text: "♨ 정지" }, "expired"]);
+check("nothing known, keep-warm off, or exited: nothing to show",
+      [f.sessionTabKeepwarm({ status: "idle", keepwarm: { state: "off" } }, NOW),
+       f.sessionTabKeepwarm({ status: "idle" }, NOW),
+       f.sessionTabKeepwarm({ status: "exited", keepwarm: { state: "on", last_activity: NOW } }, NOW)],
+      [null, null, null]);
+check("the repaint signature moves with the minute, not the second",
+      [f.sessionTabKeepwarm({ status: "idle", keepwarm: { state: "on", last_activity: NOW - 100, ttl_seconds: 300 } }, NOW).sig,
+       f.sessionTabKeepwarm({ status: "idle", keepwarm: { state: "on", last_activity: NOW - 110, ttl_seconds: 300 } }, NOW).sig,
+       f.sessionTabKeepwarm({ status: "idle", keepwarm: { state: "on", last_activity: NOW - 130, ttl_seconds: 300 } }, NOW).sig],
+      ["low|3m|on", "low|3m|on", "low|2m|on"]);
+ctx.setCache([{ name: "a", status: "idle", keepwarm: { state: "on", last_activity: NOW - 100, ttl_seconds: 300 } },
+              { name: "b", status: "idle" }]);
+check("the rail's signature joins the sessions that show something",
+      f.railKeepwarmSignature(NOW), "a:low|3m|on,");
+ctx.setCache([]);
 
 /* ---- the strip row ---- */
 const kwOn = { state: "on", ttl: "5m", ttl_source: "transcript", next_ping_at: NOW + 90,

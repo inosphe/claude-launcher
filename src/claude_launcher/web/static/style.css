@@ -3427,6 +3427,16 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
   white-space: nowrap; padding: 0 5px; border-radius: 8px; font-size: 10px;
   line-height: 15px; color: #d2a8ff; background: #2a1f3d; border: 1px solid #4b3470;
 }
+/* Keep-warm on a tab (claunch-uz50d.4): the ♨ chip with the cache time left,
+   and the cache-expiry risk colour as a line under the tab, the same colour
+   the rail card's edge carries. */
+.session-tab[data-cache-risk] { box-shadow: inset 0 -2px 0 var(--cache-risk-color, transparent); }
+.session-tab-kw {
+  flex: none; white-space: nowrap; padding: 0 5px; border-radius: 8px;
+  font-size: 10px; line-height: 15px; color: #f0883e; background: #2d1f12;
+  border: 1px solid #5a3a1e;
+}
+.session-tab-kw.stopped { color: #8b949e; background: #1c2128; border-color: #3d434d; }
 .session-tab-open {
   display: flex; align-items: center; gap: 5px; padding: 5px 7px;
   min-width: 0; color: #c9d1d9; text-decoration: none; font-size: 12px;
