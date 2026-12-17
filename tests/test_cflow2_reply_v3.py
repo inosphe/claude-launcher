@@ -74,6 +74,22 @@ SUB = textwrap.dedent("""
       - look
 """)
 
+INPUTS_DEF = textwrap.dedent("""
+    cflow: 2
+    name: inputs3
+    description: v3 sections demo
+    inputs:
+      note: {type: string, default: "hello"}
+    nodes:
+      first:
+        prompt: "first task"
+        returns: {ok: {n: int}}
+        done_when: "done when n is reported"
+    body:
+      seq:
+        - first
+""")
+
 
 @pytest.fixture
 def project(tmp_path, monkeypatch, home):
@@ -83,6 +99,7 @@ def project(tmp_path, monkeypatch, home):
     (v2 / "demo3.yaml").write_text(DEF, encoding="utf-8")
     (v2 / "caller3.yaml").write_text(CALL_MAIN, encoding="utf-8")
     (v2 / "sub.yaml").write_text(SUB, encoding="utf-8")
+    (v2 / "inputs3.yaml").write_text(INPUTS_DEF, encoding="utf-8")
     monkeypatch.chdir(d)
     monkeypatch.setenv("CLAUNCH_SESSION", "s1")
     monkeypatch.delenv("CLAUNCH_MCP_SURFACE", raising=False)
@@ -188,6 +205,37 @@ def test_v3_summary_is_smaller_than_full_and_sections_return_current_state(proje
     # unknown section refused with the allowed list
     bad, err = _call("flow_status", {"sections": ["nope"]})
     assert bad is None and "unknown section" in err
+
+
+def test_v3_sections_return_only_requested_and_tasks_must_be_requested(project):
+    _v3()
+    st, err = _call("flow_start", {"workflow": "inputs3"})
+    assert err is None, err
+    # the default summary carries the current task's prompt, returns and done_when
+    assert st["tasks"][0]["prompt"] == "first task"
+    assert st["tasks"][0]["done_when"] == "done when n is reported"
+    assert "returns" in st["tasks"][0]
+    # sections=[...] returns only the requested sections beside the common
+    # metadata and open: tasks is not added automatically
+    only, err = _call("flow_status", {"sections": ["inputs"]})
+    assert err is None, err
+    assert only["schema"] == "cflow2.mcp.v3"
+    assert {"run", "scope", "status", "next", "open", "as_of",
+            "changed_since_reference", "reference"} <= set(only)
+    assert only["inputs"] == {"note": "hello"}
+    assert "tasks" not in only
+    assert "data" not in only and "result" not in only
+    # task guidance comes back only when "tasks" is named with the other section
+    both, err = _call("flow_status", {"sections": ["tasks", "inputs"]})
+    assert err is None, err
+    assert both["inputs"] == {"note": "hello"}
+    assert both["tasks"][0]["prompt"] == "first task"
+    assert both["tasks"][0]["done_when"] == "done when n is reported"
+    # full=true returns every section
+    full, err = _call("flow_status", {"full": True})
+    assert err is None, err
+    assert full["tasks"][0]["prompt"] == "first task"
+    assert full["inputs"] == {"note": "hello"}
 
 
 def test_v3_select_receipt_and_sections_reflect_current_state(project):

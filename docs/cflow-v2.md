@@ -5123,8 +5123,15 @@ waits·asks·loop/visit limit·verifying, 종료·오류 상태(outcome/value/no
 halted)만 싣는다. `data`·`result`·`collections`·`inputs`·`context`·`active` 등 나머지
 섹션은 뺀다. 내용이 있는데 빠진 섹션은 구조화된 `truncated.omitted_sections`에
 이름이 오른다. `sections=[...]`는 현재 run 상태에서 요청한 섹션을 통째로 계산해
-싣고, `results=[키]`는 그 result 레코드를 전문으로 싣고, `full=true`는 모든 섹션을
-봉투 안에 싣는다. 오래된 호출 시점 스냅샷은 저장하지 않는다 — `flow_*`에는 응답
+싣는다. `sections`를 지정하면 공통 메타(`schema`·`run`·`scope`·`status`·`next`·
+`as_of`·`changed_since_reference`·`reference`)와 `open`은 함께 실리고 요청한
+섹션만 추가되며, `tasks`는 자동으로 포함되지 않는다 — task 안내(`prompt`·
+`returns`·`done_when`)가 필요하면 `sections`에 `"tasks"`를 넣어
+`sections=["tasks","inputs"]`처럼 호출한다. 실측(s1463)에서 기본 `flow_status`
+응답이 7,908 chars일 때 `sections=["inputs"]`는 `tasks`를 빼고 `inputs`(627 chars)
+만 실어 3,184 chars로 줄었다. `results=[키]`는 그 result 레코드를 전문으로 싣고,
+`full=true`는 모든 섹션을 봉투 안에 싣는다. 오래된 호출 시점 스냅샷은 저장하지
+않는다 — `flow_*`에는 응답
 객체 저장소가 없고, 모든 상세 조회는 그 순간의 현재 run 상태를 읽는다. 응답 객체
 저장소(5단계)는 실측과 coordinator 승인 전까지 보류하고 `flow_*`에 적용하지 않는다.
 
