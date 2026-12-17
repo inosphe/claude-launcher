@@ -21,6 +21,7 @@ from . import (
     borrowing,
     config,
     credentials,
+    dsh_provider,
     harness_policy,
     harnesses,
     lineage,
@@ -1158,7 +1159,12 @@ def harness_translation(
         except pi_provider.PiProviderError as exc:
             raise RunnerError(str(exc)) from exc
         spec = replace(spec, reasoning_effort=projected)
-    translation = translators.for_harness(harness.name, spec)
+    if harness.provider_adapter == dsh_provider.ADAPTER:
+        # The dsh provider, model list and effort ride in the overlay file
+        # written by dsh_provider; only the declared option env stays here.
+        translation = translators.Translation(env=spec.option_env(harness.name))
+    else:
+        translation = translators.for_harness(harness.name, spec)
     if translation.missing:
         raise RunnerError(
             f"harness {harness.name!r} cannot translate configured provider "
@@ -1192,7 +1198,7 @@ def harness_launch_args(
         profile, harness, borrow=borrow, effort=effort
     ).args
     try:
-        return pi_provider.launch_args(
+        args_out = pi_provider.launch_args(
             profile,
             harness,
             [*translated, *args],
@@ -1200,7 +1206,15 @@ def harness_launch_args(
             effort=effort,
             borrow=borrow,
         )
-    except pi_provider.PiProviderError as exc:
+        return dsh_provider.launch_args(
+            profile,
+            harness,
+            args_out,
+            tools=tools,
+            effort=effort,
+            borrow=borrow,
+        )
+    except (pi_provider.PiProviderError, dsh_provider.DshProviderError) as exc:
         raise RunnerError(str(exc)) from exc
 
 
@@ -1305,7 +1319,14 @@ def finalize_harness_env(
             )
             routing.apply_session(env, env.get("CLAUNCH_SESSION"))
             pi_provider.apply_tools_env(profile, harness, env, tools=tools)
-    except pi_provider.PiProviderError as exc:
+        if harness.provider_adapter == dsh_provider.ADAPTER:
+            dsh_provider.apply_env(
+                profile, harness, env, borrow=borrow, effort=effort
+            )
+    except (
+        pi_provider.PiProviderError,
+        dsh_provider.DshProviderError,
+    ) as exc:
         raise RunnerError(str(exc)) from exc
     if frozen_settings is not None:
         extra_auth = harness_auth_keys(harness)

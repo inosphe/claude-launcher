@@ -137,6 +137,38 @@ harnesses:
       The pi CLI agent using the packaged Anthropic API-key route and claunch
       provider projection.
 
+  dsh-acp:
+    # dsh boots a profile from $DSH_HOME/profiles/<name>; the shipped acp
+    # template is created on first boot.  dsh_provider writes the provider
+    # route overlay into this harness's profile home and prepends
+    # `--patch <overlay>` before any app arguments.
+    command: [dsh, --profile, acp]
+    home_env: DSH_HOME
+    auth: api-key
+    token_env: DEEPSEEK_API_KEY
+    provider_adapter: dsh
+    # The session model and effort reach the dsh overlay (agent-default-model
+    # and model reasoningEfforts), not the command line.
+    efforts: [low, medium, high]
+    description: >-
+      DeepSeek Harness over its ACP (Agent Client Protocol) profile, with
+      claunch's provider projection written as a dsh patch overlay.
+
+  dsh-tui:
+    # The dsh-tui launcher delegates to `dsh --profile dsh-tui` and forwards
+    # leading DSH options such as `--patch` unchanged.  Its profile is not a
+    # shipped dsh template: the launcher bootstraps it into
+    # $DSH_HOME/profiles/dsh-tui on first run.
+    command: [dsh-tui]
+    home_env: DSH_HOME
+    auth: api-key
+    token_env: DEEPSEEK_API_KEY
+    provider_adapter: dsh
+    efforts: [low, medium, high]
+    description: >-
+      DeepSeek Harness terminal UI (`@deepseek-harness-tui/dsh-tui`), with
+      claunch's provider projection written as a dsh patch overlay.
+
   kimi:
     command: kimi
     home_env: KIMI_CODE_HOME

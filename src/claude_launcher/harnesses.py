@@ -612,14 +612,15 @@ def _parse_entry(name: str, body) -> Harness:
             f"harness {name!r} uses oauth auth and cannot declare token_env"
         )
     provider_adapter = str(body.get("provider_adapter") or "").strip()
-    if provider_adapter not in {"", "pi"}:
+    if provider_adapter not in {"", "pi", "dsh"}:
         raise HarnessConfigError(
-            f"harness {name!r} provider_adapter must be pi, got "
+            f"harness {name!r} provider_adapter must be pi or dsh, got "
             f"{provider_adapter!r}"
         )
-    if provider_adapter == "pi" and auth != "api-key":
+    if provider_adapter in {"pi", "dsh"} and auth != "api-key":
         raise HarnessConfigError(
-            f"harness {name!r} provider_adapter pi requires api-key auth"
+            f"harness {name!r} provider_adapter {provider_adapter} requires "
+            "api-key auth"
         )
     strategies = {
         "opening_transport": (
