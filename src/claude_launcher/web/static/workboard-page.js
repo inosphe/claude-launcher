@@ -379,6 +379,56 @@ globalThis.WorkboardPage = (() => {
     return out;
   }
 
+  /* Evidence shapes for relation lines: the concrete event (or issue origin)
+     that put a line on the canvas. */
+  const RELATION_LABELS = {
+    parent: "부모 일감", dep: "일감 의존", works: "일감 작업", spawn: "세션 생성",
+    thread: "스레드 연결", pin: "pin 연결", attach: "연결 이벤트", wait: "일감 대기",
+    flow: "밴드 시간 순서", entry: "밴드 진입 연결",
+  };
+
+  function relationLabel(type) {
+    return RELATION_LABELS[type] || type || "관계";
+  }
+
+  function eventEvidence(e, nodeKey) {
+    if (!e) return null;
+    return {
+      eventId: e.id || null,
+      nodeKey: nodeKey || e.id || null,
+      kind: e.kind || "",
+      kind_label: e.kind_label || e.kind || "이벤트",
+      title: e.title || e.id || "",
+      detail: e.detail || "",
+      at: e.at != null ? e.at : null,
+      href: e.href || null,
+      status: e.status || null,
+    };
+  }
+
+  function nodeEvidence(n) {
+    if (!n) return null;
+    if (n.event) return eventEvidence(n.event, n.key);
+    const epicId = n.kind === "epic" && String(n.key).startsWith("epic:")
+      ? String(n.key).slice("epic:".length) : null;
+    return {
+      eventId: null, nodeKey: n.key, kind: n.kind || "node",
+      kind_label: n.kind === "epic" ? "에픽" : "일감",
+      title: n.title || n.key,
+      detail: epicId || "",
+      at: n.at != null ? n.at : null,
+      href: epicId ? `#/beads/${encodeURIComponent(epicId)}` : null,
+      status: null,
+    };
+  }
+
+  function evidenceKey(item) {
+    if (!item) return "";
+    if (item.eventId) return `ev:${item.eventId}`;
+    if (item.nodeKey) return `node:${item.nodeKey}`;
+    return `${item.kind_label || item.kind || ""}:${item.title || ""}:${item.detail || ""}`;
+  }
+
   /* Pure layout of one row's time-flow graph.
 
      Returns:
@@ -621,16 +671,27 @@ globalThis.WorkboardPage = (() => {
 
     const edges = [];
     const edgePairs = new Map();
-    const addEdge = (from, to, type) => {
+    const evRef = (e) => eventEvidence(e, e && e.id && nodeByKey.has(e.id) ? e.id : null);
+    const addEvidence = (edge, evidence) => {
+      const list = Array.isArray(evidence) ? evidence : (evidence ? [evidence] : []);
+      for (const item of list) {
+        if (!item) continue;
+        const sig = evidenceKey(item);
+        if (!edge.evidence.some((x) => evidenceKey(x) === sig)) edge.evidence.push(item);
+      }
+    };
+    const addEdge = (from, to, type, evidence) => {
       if (!from || !to || from === to) return;
       if (!nodeByKey.has(from) || !nodeByKey.has(to)) return;
       const sig = `${from}\u0000${to}`;
       const prev = edgePairs.get(sig);
       if (prev) {
         if (EDGE_TYPE_RANK[type] < EDGE_TYPE_RANK[prev.type]) prev.type = type;
+        addEvidence(prev, evidence);
         return;
       }
-      const edge = { from, to, type };
+      const edge = { from, to, type, evidence: [] };
+      addEvidence(edge, evidence);
       edgePairs.set(sig, edge);
       edges.push(edge);
     };
@@ -646,8 +707,22 @@ globalThis.WorkboardPage = (() => {
       const a = issueKeyOf(ed.from);
       const b = issueKeyOf(ed.to);
       if (!a || !b) continue;
-      if (ed.type === "parent-child") addEdge(b, a, "parent");
-      else addEdge(a, b, "dep");
+      const evs = [];
+      const childEv = issueEvents.get(ed.from);
+      if (childEv) evs.push(evRef(childEv));
+      if (ed.type !== "parent-child") {
+        const parentEv = issueEvents.get(ed.to);
+        if (parentEv) evs.push(evRef(parentEv));
+      }
+      if (!evs.length) {
+        evs.push({
+          eventId: null, nodeKey: null, kind: "issue_edge", kind_label: "일감 관계",
+          title: `${ed.from} → ${ed.to}`, detail: `${ed.type || "relation"}`,
+          at: null, href: `#/beads/${encodeURIComponent(ed.from)}`, status: null,
+        });
+      }
+      if (ed.type === "parent-child") addEdge(b, a, "parent", evs);
+      else addEdge(a, b, "dep", evs);
     }
     for (const e of events) {
       if (e.kind !== "issue" || !e.issue_id) continue;
@@ -655,16 +730,18 @@ globalThis.WorkboardPage = (() => {
       if (!nodeByKey.has(kidKey)) continue;
       if (e.created_by_session) {
         const creator = `session:${e.created_by_session}`;
-        if (nodeByKey.has(creator)) addEdge(creator, kidKey, "attach");
-        else if (rootKey) addEdge(rootKey, kidKey, "attach");
+        const creatorEv = sessionEvents.get(e.created_by_session);
+        const evs = [evRef(e), creatorEv ? evRef(creatorEv) : null].filter(Boolean);
+        if (nodeByKey.has(creator)) addEdge(creator, kidKey, "attach", evs);
+        else if (rootKey) addEdge(rootKey, kidKey, "attach", evs);
         continue;
       }
       const parented = edges.some((x) => x.to === kidKey && x.type === "parent");
       if (parented) continue;
       const parentKey = e.parent_issue && e.parent_issue !== e.issue_id
         ? issueKeyOf(e.parent_issue) : null;
-      if (parentKey) addEdge(parentKey, kidKey, "parent");
-      else if (rootKey) addEdge(rootKey, kidKey, "parent");
+      if (parentKey) addEdge(parentKey, kidKey, "parent", evRef(e));
+      else if (rootKey) addEdge(rootKey, kidKey, "parent", evRef(e));
     }
     for (const e of events) {
       if (e.kind !== "session" || !e.session) continue;
@@ -672,31 +749,37 @@ globalThis.WorkboardPage = (() => {
       const linked = Array.isArray(e.issues) ? e.issues.slice() : [];
       for (const iid of linked) {
         const ik = issueKeyOf(iid);
-        if (ik) addEdge(ik, sk, "works");
+        if (ik) {
+          const issueEv = issueEvents.get(iid);
+          addEdge(ik, sk, "works", [evRef(e), issueEv ? evRef(issueEv) : null].filter(Boolean));
+        }
       }
       if (e.parent && nodeByKey.has(`session:${e.parent}`)) {
-        addEdge(`session:${e.parent}`, sk, "spawn");
+        const parentEv = sessionEvents.get(e.parent);
+        addEdge(`session:${e.parent}`, sk, "spawn",
+          [evRef(e), parentEv ? evRef(parentEv) : null].filter(Boolean));
       }
     }
     for (const e of events) {
       if (!e.id || e.kind === "issue" || e.kind === "session") continue;
       const ek = e.id;
+      const ev = evRef(e);
       const sk = e.session && nodeByKey.has(`session:${e.session}`) ? `session:${e.session}` : null;
       if (e.kind === "thread") {
         let linked = false;
         for (const iid of (Array.isArray(e.issues) ? e.issues : [])) {
           const ik = issueKeyOf(iid);
-          if (ik) { addEdge(ik, ek, "thread"); linked = true; }
+          if (ik) { addEdge(ik, ek, "thread", ev); linked = true; }
         }
-        if (sk) addEdge(sk, ek, "attach");
-        else if (!linked && rootKey) addEdge(rootKey, ek, "attach");
+        if (sk) addEdge(sk, ek, "attach", ev);
+        else if (!linked && rootKey) addEdge(rootKey, ek, "attach", ev);
         continue;
       }
       if (e.kind === "pin") {
         const ik = e.pin_issue ? issueKeyOf(e.pin_issue) : null;
-        if (ik) addEdge(ik, ek, "pin");
-        if (sk) addEdge(sk, ek, "attach");
-        else if (!ik && rootKey) addEdge(rootKey, ek, "attach");
+        if (ik) addEdge(ik, ek, "pin", ev);
+        if (sk) addEdge(sk, ek, "attach", ev);
+        else if (!ik && rootKey) addEdge(rootKey, ek, "attach", ev);
         continue;
       }
       if (e.kind === "message") {
@@ -705,15 +788,15 @@ globalThis.WorkboardPage = (() => {
         let linked = false;
         for (const name of senders) {
           if (nodeByKey.has(`session:${name}`)) {
-            addEdge(`session:${name}`, ek, "attach");
+            addEdge(`session:${name}`, ek, "attach", ev);
             linked = true;
           }
         }
-        if (!linked && rootKey) addEdge(rootKey, ek, "attach");
+        if (!linked && rootKey) addEdge(rootKey, ek, "attach", ev);
         continue;
       }
-      if (sk) addEdge(sk, ek, "attach");
-      else if (rootKey) addEdge(rootKey, ek, "attach");
+      if (sk) addEdge(sk, ek, "attach", ev);
+      else if (rootKey) addEdge(rootKey, ek, "attach", ev);
     }
 
     /* Wait edges: issue nodes in this row that wait on another node of the
@@ -730,7 +813,20 @@ globalThis.WorkboardPage = (() => {
       const sig = `${a}\u0000${b}`;
       if (waitSeen.has(sig)) continue;
       waitSeen.add(sig);
-      waits.push({ from: a, to: b, type: "wait" });
+      const evs = [];
+      const fromEv = issueEvents.get(w.from);
+      const toEv = issueEvents.get(w.to);
+      if (fromEv) evs.push(evRef(fromEv));
+      if (toEv) evs.push(evRef(toEv));
+      if (!evs.length) {
+        evs.push({
+          eventId: null, nodeKey: a, kind: "wait", kind_label: "일감 대기",
+          title: `${w.from_title || w.from} → ${w.to_title || w.to}`,
+          detail: `beads blocks: ${w.from} → ${w.to}`,
+          at: null, href: `#/beads/${encodeURIComponent(w.from)}`, status: null,
+        });
+      }
+      waits.push({ from: a, to: b, type: "wait", evidence: evs });
     }
 
     return {
@@ -804,9 +900,19 @@ globalThis.WorkboardPage = (() => {
         cur = next.to;
       }
       if (chainEdges.length >= 2) {
+        const evidence = [];
+        const seenEv = new Set();
+        for (const ce of chainEdges) {
+          for (const item of ce.evidence || []) {
+            const k = evidenceKey(item);
+            if (seenEv.has(k)) continue;
+            seenEv.add(k);
+            evidence.push(item);
+          }
+        }
         replacement.set(startEdge, {
           from: chainNodes[0], to: chainNodes[chainNodes.length - 1], type: "dep",
-          via: chainNodes.slice(1, -1), chain: true,
+          via: chainNodes.slice(1, -1), chain: true, evidence,
         });
         for (let i = 1; i < chainEdges.length; i++) dropped.add(chainEdges[i]);
       }
@@ -1027,6 +1133,75 @@ globalThis.WorkboardPage = (() => {
         out.push({ ...r, type: "wait" });
       }
     }
+    return out;
+  }
+
+  /* The relations that touch one selected node, with the concrete events
+     that put each line on the canvas. Exact relation edges and wait edges
+     carry their evidence from layoutRow; synthesized band flow lines carry
+     the two endpoint events they sequence. */
+  function relatedRelations(layout, key) {
+    if (!layout || !key) return [];
+    const nodeByKey = new Map((layout.nodes || []).map((n) => [n.key, n]));
+    if (!nodeByKey.has(key)) return [];
+    const out = [];
+    const seen = new Map();
+    const add = (ed, evidence) => {
+      if (!ed || !ed.from || !ed.to || ed.from === ed.to) return;
+      if (ed.from !== key && ed.to !== key) return;
+      if (!nodeByKey.has(ed.from) || !nodeByKey.has(ed.to)) return;
+      const sig = `${ed.from}\u0000${ed.to}\u0000${ed.type}`;
+      let rel = seen.get(sig);
+      if (!rel) {
+        const outgoing = ed.from === key;
+        const peerKey = outgoing ? ed.to : ed.from;
+        const peerNode = nodeByKey.get(peerKey);
+        rel = {
+          type: ed.type,
+          direction: outgoing ? "out" : "in",
+          from: ed.from, to: ed.to,
+          peerKey,
+          peerTitle: (peerNode && (peerNode.title || peerNode.key)) || peerKey,
+          peerKind: (peerNode && peerNode.kind) || "",
+          evidence: [],
+        };
+        seen.set(sig, rel);
+        out.push(rel);
+      }
+      const list = Array.isArray(evidence) ? evidence : (evidence ? [evidence] : []);
+      for (const item of list) {
+        if (!item) continue;
+        const ek = evidenceKey(item);
+        if (!rel.evidence.some((x) => evidenceKey(x) === ek)) rel.evidence.push(item);
+      }
+      const peerEv = nodeEvidence(nodeByKey.get(rel.peerKey));
+      if (peerEv && !rel.evidence.some((x) => evidenceKey(x) === evidenceKey(peerEv))) {
+        if (!rel.evidence.length) rel.evidence.push(peerEv);
+      }
+    };
+    for (const ed of layout.edges || []) add(ed, ed.evidence);
+    for (const ed of layout.waits || []) add(ed, ed.evidence);
+    let drawn = [];
+    try { drawn = flowGraph(layout) || []; } catch { drawn = []; }
+    for (const ed of drawn) {
+      if (!ed || (ed.type !== "flow" && ed.type !== "entry")) continue;
+      if (ed.from !== key && ed.to !== key) continue;
+      const evs = [
+        nodeEvidence(nodeByKey.get(ed.from)),
+        nodeEvidence(nodeByKey.get(ed.to)),
+      ].filter(Boolean);
+      add(ed, evs);
+    }
+    const rank = {
+      parent: 0, dep: 1, works: 2, spawn: 3, wait: 4, thread: 5, pin: 6,
+      attach: 7, flow: 8, entry: 9,
+    };
+    out.sort((a, b) => {
+      const ra = rank[a.type] != null ? rank[a.type] : 20;
+      const rb = rank[b.type] != null ? rank[b.type] : 20;
+      if (ra !== rb) return ra - rb;
+      return String(a.peerKey).localeCompare(String(b.peerKey));
+    });
     return out;
   }
 
@@ -1627,6 +1802,67 @@ globalThis.WorkboardPage = (() => {
     return flow;
   }
 
+  function relatedSection(row, layout, selKey, nowS) {
+    const relations = relatedRelations(layout, selKey);
+    if (!relations.length) return null;
+    const box = node("div", "wb-related");
+    const head = node("div", "wb-related-head");
+    head.appendChild(node("span", "wb-related-title",
+      `연관 이벤트 · 관계 ${relations.length}`));
+    head.appendChild(node("span", "wb-related-hint",
+      "선택한 노드에 닿은 선의 종류와 그 선을 만든 구체적인 이벤트입니다."));
+    box.appendChild(head);
+    const nodeKeys = new Set((layout.nodes || []).map((n) => n.key));
+    for (const rel of relations) {
+      const item = node("div", `wb-related-item rel-${rel.type}`);
+      const line = node("div", "wb-related-line");
+      line.appendChild(node("span", `wb-rel-type t-${rel.type}`, relationLabel(rel.type)));
+      line.appendChild(node("span", "wb-rel-dir", rel.direction === "out" ? "→" : "←"));
+      const peer = node("button", "wb-rel-peer", rel.peerTitle || rel.peerKey);
+      peer.type = "button";
+      peer.title = "이 노드로 이동";
+      if (nodeKeys.has(rel.peerKey)) {
+        peer.addEventListener("click", () => selectNode(row.id, rel.peerKey));
+      } else {
+        peer.disabled = true;
+      }
+      line.appendChild(peer);
+      item.appendChild(line);
+      if (rel.evidence.length) {
+        const list = node("div", "wb-rel-evs");
+        for (const ev of rel.evidence) {
+          const evEl = node("div", "wb-rel-ev");
+          evEl.appendChild(node("span", `wb-rel-ev-kind k-${ev.kind || "event"}`,
+            ev.kind_label || ev.kind || "이벤트"));
+          const titleText = ev.title || ev.eventId || ev.nodeKey || "";
+          if (ev.nodeKey && nodeKeys.has(ev.nodeKey)) {
+            const btn = node("button", "wb-rel-ev-title link", titleText);
+            btn.type = "button";
+            btn.title = "이 이벤트 노드로 이동";
+            btn.addEventListener("click", () => selectNode(row.id, ev.nodeKey));
+            evEl.appendChild(btn);
+          } else if (ev.href) {
+            const a = node("a", "wb-rel-ev-title", titleText);
+            a.href = ev.href;
+            evEl.appendChild(a);
+          } else {
+            evEl.appendChild(node("span", "wb-rel-ev-title", titleText));
+          }
+          if (ev.detail) evEl.appendChild(node("span", "wb-rel-ev-detail", ev.detail));
+          if (ev.at != null) {
+            const when = node("span", "wb-when", ago(ev.at, nowS));
+            when.title = new Date(ev.at * 1000).toLocaleString();
+            evEl.appendChild(when);
+          }
+          list.appendChild(evEl);
+        }
+        item.appendChild(list);
+      }
+      box.appendChild(item);
+    }
+    return box;
+  }
+
   function detailPanel(row, layout, nowS) {
     const panel = node("div", "wb-detail");
     const selKey = selected && selected.rowId === row.id ? selected.key : null;
@@ -1681,6 +1917,8 @@ globalThis.WorkboardPage = (() => {
         box.appendChild(ext);
       }
       panel.appendChild(box);
+      const rootRelated = relatedSection(row, layout, selKey, nowS);
+      if (rootRelated) panel.appendChild(rootRelated);
       return panel;
     }
     const selNode = (layout.nodes || []).find((n) => n.key === selKey);
@@ -1692,6 +1930,8 @@ globalThis.WorkboardPage = (() => {
       return panel;
     }
     panel.appendChild(eventCard(e, nowS, true));
+    const related = relatedSection(row, layout, selKey, nowS);
+    if (related) panel.appendChild(related);
     return panel;
   }
 
@@ -2074,7 +2314,7 @@ globalThis.WorkboardPage = (() => {
   return {
     open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges, flowGraph,
     nodeClass, isDecision, isRecentRow, isLongTailRow, rowMatchesFilter,
-    isClosedRow, arrangeGroups,
+    isClosedRow, arrangeGroups, relatedRelations,
     COL_W, NODE_W, LANE_H, GUTTER,
   };
 })();
