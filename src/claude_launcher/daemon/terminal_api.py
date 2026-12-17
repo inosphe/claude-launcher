@@ -281,12 +281,14 @@ def install(app, router, *, hub: Optional[TerminalHub] = None, notify=None,
         return 200, {"request": hub.withdraw_request(request.match_info["rid"], who)}
 
     async def h_exec(request, who, body):
-        job = hub.exec(who, request.match_info["tid"], body.get("command"),
-                       cwd=body.get("cwd"), shell=body.get("shell"), timeout=body.get("timeout"))
+        # The wait is read before the job exists: a bad value is refused with
+        # nothing queued (sched re-review 3).
         try:
             wait = DEFAULT_EXEC_WAIT if body.get("wait") is None else float(body["wait"])
         except (TypeError, ValueError):
             raise TerminalError(400, "bad_request", "wait must be a number of seconds") from None
+        job = hub.exec(who, request.match_info["tid"], body.get("command"),
+                       cwd=body.get("cwd"), shell=body.get("shell"), timeout=body.get("timeout"))
         if wait > 0:
             job = await hub.wait_job(job["job_id"], wait)
         return 200, {"job": job}

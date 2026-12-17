@@ -26,7 +26,7 @@ import shutil
 import socket
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from . import __version__
 from . import terminal_config as tc
@@ -59,8 +59,17 @@ def platform_doc() -> dict:
 
 
 def shell_argv(shell: str, command: str, *, os_name: Optional[str] = None,
-               which: Callable[[str], Optional[str]] = shutil.which) -> List[str]:
-    """The argv that runs ``command`` in ``shell`` on this OS."""
+               which: Callable[[str], Optional[str]] = shutil.which) -> Union[List[str], str]:
+    """The argv that runs ``command`` in ``shell`` on this OS.
+
+    For ``cmd`` it is a string instead: the command line cmd itself reads,
+    which the runner hands to the shell path of the subprocess module
+    (``<ComSpec> /c "<line>"``, passed to CreateProcess as it is). An argv
+    list would go through ``list2cmdline``, which writes an inner ``"`` as
+    ``\\"`` -- cmd knows no backslash escape, so ``echo "a b"`` would run as
+    ``echo \\"a b\\"`` (review 9). cmd strips the outer pair of quotes
+    because the line holds ``&``; ``/d`` (skip AutoRun) is not passed on
+    that path (docs/remote-terminal.md section 4)."""
     windows = (os_name or ("windows" if os.name == "nt" else "posix")) == "windows"
     if shell in ("powershell", "pwsh"):
         exe = which("pwsh") or ("powershell.exe" if shell == "powershell" and windows else None)
@@ -73,7 +82,7 @@ def shell_argv(shell: str, command: str, *, os_name: Optional[str] = None,
         script = base64.b64encode((_PS_PRELUDE + command).encode("utf-16-le")).decode("ascii")
         return [exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", script]
     if shell == "cmd":
-        return ["cmd.exe", "/d", "/s", "/c", "chcp 65001 >nul & " + command]
+        return "chcp 65001 >nul & " + command
     exe = which(shell)
     if exe is None and shell == "bash":
         exe = which("sh")
@@ -297,10 +306,13 @@ class TerminalProcess:
             if not os.path.isdir(cwd):
                 raise RuntimeError(f"cwd {cwd} is not a directory on this machine")
             argv = shell_argv(job.get("shell") or "", job["command"])
-            proc = await asyncio.create_subprocess_exec(
-                *argv, cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                **_proc_group_kwargs())
+            spawn = dict(cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
+                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                         **_proc_group_kwargs())
+            if isinstance(argv, str):
+                proc = await asyncio.create_subprocess_shell(argv, **spawn)
+            else:
+                proc = await asyncio.create_subprocess_exec(*argv, **spawn)
             run["proc"] = proc
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             loop = asyncio.get_running_loop()

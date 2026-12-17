@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from typing import Iterable, Optional
 
+from . import log_redact
 from .log_redact import MASK, Redactor
 
 _GITHUB = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
@@ -30,10 +31,18 @@ KEEP_TAIL = 256
 #: Where a long line may be cut: after a separator, so a credential is not
 #: split between the part sent and the part held.
 _SEPARATORS = " \t,;\"'&"
-#: A lead-in whose value follows it (``Authorization: Bearer <token>``): a cut
-#: right after one would send the name without the value it masks.
+#: A lead-in whose value follows it (``Authorization: Bearer <token>``,
+#: ``password = ``, ``"api_key": "``): a cut right after one would send the
+#: name without the value it masks. The names and separators are
+#: :mod:`log_redact`'s own (``_SECRET_NAME``, the ``=`` / ``: `` of ``_NAMED``).
 _LEAD_IN = re.compile(r"(?i)(?:\bauthorization\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?"
-                      r"|\b(?:bearer|basic|token)\s+)$")
+                      r"|\b(?:bearer|basic|token)\s+"
+                      r"|\b" + log_redact._SECRET_NAME + r"\"?(?:\s*=\s*|:\s+)[\"']?)$")
+#: The shapes a cut must not fall inside: a match that starts before the cut
+#: and ends after it would be sent as a name and a value in two parts, and
+#: the part with the value alone matches nothing (sched re-review 2).
+_WHOLE = (log_redact._AUTH_HEADER, log_redact._BEARER, log_redact._NAMED,
+          log_redact._URL_USERINFO, _GITHUB)
 
 
 def redact(text: str, redactor: Optional[Redactor] = None) -> str:
@@ -70,7 +79,11 @@ class LineRedactor:
             if len(text) <= self._max:
                 self._pending = text
                 return ""
-            cut = _long_cut(text, min(KEEP_TAIL, self._max // 4)) - 1
+            size = _long_cut(text, min(KEEP_TAIL, self._max // 4), 2 * self._max)
+            if size <= 0:
+                self._pending = text
+                return ""
+            cut = size - 1
         done, self._pending = text[:cut + 1], text[cut + 1:]
         return redact(done, self._redactor)
 
@@ -79,7 +92,7 @@ class LineRedactor:
         return redact(rest, self._redactor)
 
 
-def _long_cut(text: str, keep: int = KEEP_TAIL) -> int:
+def _long_cut(text: str, keep: int = KEEP_TAIL, hard: int = 2 * MAX_PENDING) -> int:
     """Where to cut a line with no line end that grew past the limit: the
     length of the part to send now.
 
@@ -92,7 +105,21 @@ def _long_cut(text: str, keep: int = KEEP_TAIL) -> int:
     limit = max(1, len(text) - keep)
     sep = max(text.rfind(ch, 0, limit) for ch in _SEPARATORS)
     cut = sep + 1 if sep >= 0 else limit
-    lead = _LEAD_IN.search(text, 0, cut)
-    if lead is not None and lead.start() > 0:
-        cut = lead.start()
+    while True:
+        moved = cut
+        lead = _LEAD_IN.search(text, 0, moved)
+        if lead is not None:
+            moved = lead.start()
+        for pattern in _WHOLE:
+            for m in pattern.finditer(text):
+                if m.start() < moved < m.end():
+                    moved = m.start()
+        if moved == cut:
+            break
+        cut = moved
+    # The whole line is one credential's shape so far: send nothing yet.
+    # Past ``hard`` characters the hold ends and the line is cut at the
+    # fixed point, so the memory a line can hold stays bounded.
+    if cut <= 0:
+        return limit if len(text) > hard else 0
     return cut

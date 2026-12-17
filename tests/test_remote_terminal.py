@@ -15,6 +15,7 @@ import pytest
 from claude_launcher import terminal_redact
 from claude_launcher.daemon import terminal_hub
 from claude_launcher.daemon.terminal_hub import TerminalError, TerminalHub
+from claude_launcher.terminal_process import shell_argv as _REAL_SHELL_ARGV
 
 SECRET = "s" * 40
 WIN = {"os": "windows", "arch": "amd64", "release": "11"}
@@ -393,6 +394,81 @@ def test_line_redactor_cut_keeps_the_lead_in_with_its_value():
     assert TOKEN not in out and out.endswith("***\n")
 
 
+@pytest.mark.parametrize("lead", ["password = ", '"api_key": "', "client_secret: ", "token="])
+def test_line_redactor_cut_keeps_a_named_value_with_its_name(lead):
+    """sched re-review 2: a log_redact._NAMED pair at the forced cut (a one-line
+    JSON over the limit) is sent whole, so its value is masked."""
+    red = terminal_redact.LineRedactor(max_pending=300)
+    head = '{"a": 1, ' * 40
+    first = red.feed(head + lead)
+    assert lead.strip(' "') not in first
+    out = first + red.feed('hunter2hunter2xyz", "b": 2}\n') + red.flush()
+    assert "hunter2" not in out and "***" in out
+
+
+def test_line_redactor_cut_never_splits_a_whole_match():
+    red = terminal_redact.LineRedactor(max_pending=300)
+    head = "a " * 140
+    # The default cut would fall inside the quoted value; it moves before the name.
+    line = head + 'password="x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 x16 x17"'
+    out = red.feed(line) + red.flush()
+    assert "x1 " not in out and "x17" not in out
+
+
+def test_line_redactor_hold_stays_bounded():
+    """A line that is one credential shape from its start is held, but only
+    up to twice the limit; then it is cut at the fixed point."""
+    red = terminal_redact.LineRedactor(max_pending=100)
+    assert red.feed("password=" + "v" * 150) == ""
+    out = red.feed("v" * 100)
+    assert out and len(out) < 260
+
+
+def test_runner_hands_cmd_its_own_command_line(tmp_path, monkeypatch):
+    """sched re-review 1: cmd gets the quotes as written (no list2cmdline
+    backslash), on the subprocess module's shell path."""
+    from claude_launcher import terminal_process as tp
+
+    seen = {}
+
+    async def fake_shell(line, **kw):
+        seen["line"] = line
+        raise OSError("not started in this test")
+
+    async def fake_exec(*argv, **kw):
+        seen["argv"] = argv
+        raise OSError("not started in this test")
+
+    monkeypatch.setattr(tp.asyncio, "create_subprocess_shell", fake_shell)
+    monkeypatch.setattr(tp.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(tp, "shell_argv", lambda shell, command, **kw:
+                        _REAL_SHELL_ARGV(shell, command, os_name="windows"))
+    transport = FakeTransport()
+    cfg = {"name": "pc1", "daemons": {"d1": {"url": "http://x", "token": "tok-" + "z" * 20}}}
+    proc = tp.TerminalProcess(cfg, cfg_file=tmp_path / "t.json",
+                              transport_factory=lambda key, entry: transport, say=lambda s: None)
+    asyncio.run(proc.run_job(proc.conns["d1"], {"job_id": "tj-9", "command": 'echo "a b" & ver',
+                                                "shell": "cmd", "cwd": str(tmp_path), "timeout": 5}))
+    assert seen == {"line": 'chcp 65001 >nul & echo "a b" & ver'}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs cmd.exe")
+def test_cmd_quotes_reach_cmd_unchanged(tmp_path):
+    """The real round trip on Windows: the same spawn the runner makes."""
+    from claude_launcher.terminal_process import shell_argv
+
+    async def run():
+        line = shell_argv("cmd", 'echo "a b"', os_name="windows")
+        p = await asyncio.create_subprocess_shell(line, stdout=asyncio.subprocess.PIPE,
+                                                  stderr=asyncio.subprocess.STDOUT,
+                                                  stdin=asyncio.subprocess.DEVNULL, cwd=str(tmp_path))
+        out, _ = await p.communicate()
+        return p.returncode, out.decode("utf-8", errors="replace")
+
+    code, out = asyncio.run(run())
+    assert code == 0 and out.strip() == '"a b"', out
+
+
 def test_powershell_gets_an_encoded_command():
     """Review 9: quotes and backslashes reach PowerShell unchanged."""
     import base64
@@ -476,7 +552,7 @@ def test_shell_argv_per_os():
     which = {"pwsh": None, "bash": "/bin/bash", "sh": "/bin/sh"}.get
     ps = shell_argv("powershell", "git lfs env", os_name="windows", which=which)
     assert ps[0] == "powershell.exe" and ps[-2] == "-EncodedCommand"
-    assert shell_argv("cmd", "ver", os_name="windows", which=which)[:4] == ["cmd.exe", "/d", "/s", "/c"]
+    assert shell_argv("cmd", 'echo "a b"', os_name="windows", which=which) == 'chcp 65001 >nul & echo "a b"'
     assert shell_argv("bash", "ls", os_name="linux", which=which) == ["/bin/bash", "-c", "ls"]
     with pytest.raises(RuntimeError):
         shell_argv("zsh", "ls", os_name="macos", which=which)
@@ -636,6 +712,11 @@ def test_http_only_the_dashboard_decides_and_headers_name_the_session(tmp_path):
                                     headers={**bearer, actors.SESSION_HEADER: "s2"})
             assert resp.status == 403
             assert (await client.get(f"/api/terminal-jobs/{jid}", headers=s1)).status == 200
+            # sched re-review 3: a bad wait is refused before anything is queued.
+            before = set(hub.jobs)
+            resp = await client.post(f"/api/terminals/{rec['terminal_id']}/exec", headers=s1,
+                                     json={"command": "hostname", "wait": "soon"})
+            assert resp.status == 400 and set(hub.jobs) == before
 
         finally:
             await client.close()
