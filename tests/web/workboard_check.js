@@ -341,4 +341,39 @@ const sf = page.flowGraph(slay);
 assert.deepStrictEqual(Array.from(sf, e => [e.from, e.to, e.type]),
   [['session:s9', 'gate:g9', 'flow']]);
 
+// ---- waits, synchronisation and bottlenecks --------------------------------
+assert.match(page.nodeClass({ kind: 'issue', waiting: true }, false), /\bwaiting\b/);
+assert.match(page.nodeClass({ kind: 'issue', waiting: true, sync: true }, false), /\bsync\b/);
+assert.match(page.nodeClass({ kind: 'issue', bottleneck: true }, false), /\bbottleneck\b/);
+assert.doesNotMatch(page.nodeClass({ kind: 'issue' }, false), /\b(waiting|sync|bottleneck)\b/);
+
+const WR = {
+  id: 'w-0', kind: 'epic', issue_id: 'w-0', title: 'epic',
+  issue: { id: 'w-0', title: 'epic', status: 'in_progress', updated_at: 10 },
+  issue_edges: [
+    { from: 'w-1', to: 'w-0', type: 'parent-child' },
+    { from: 'w-2', to: 'w-0', type: 'parent-child' },
+  ],
+  waits: [
+    { from: 'w-1', to: 'w-2', to_in_row: true },
+    { from: 'w-2', to: 'w-0', to_in_row: true },
+    { from: 'w-1', to: 'w-out', to_in_row: false },
+  ],
+  events: [
+    ev({ id: 'issue:w-1', kind: 'issue', issue_id: 'w-1', parent_issue: 'w-0', at: 20, title: 'w1', waiting: true }),
+    ev({ id: 'issue:w-2', kind: 'issue', issue_id: 'w-2', parent_issue: 'w-0', at: 30, title: 'w2', waiting: true, sync: true, bottleneck: true }),
+  ],
+};
+const wl = page.layoutRow(WR);
+// in-row waits become wait edges; the external blocker has no node here
+assert.deepStrictEqual(Array.from(wl.waits, e => [e.from, e.to, e.type]),
+  [['issue:w-1', 'issue:w-2', 'wait'], ['issue:w-2', 'epic:w-0', 'wait']]);
+const wf = page.flowGraph(wl);
+const waitEdges = wf.filter(e => e.type === 'wait');
+assert.strictEqual(waitEdges.length, 2);
+// wait rails sit off the band spine so they do not cover the flow line
+const rootSpine = wf.find(e => e.type === 'flow' && e.from === 'epic:w-0');
+const waitRail = waitEdges.find(e => e.from === 'issue:w-2');
+assert.notStrictEqual(waitRail.hops[0][0].y, rootSpine.hops[0][0].y);
+
 console.log('workboard_check: ok');

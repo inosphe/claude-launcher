@@ -12,6 +12,9 @@
   입력창이 붙는다.
 - 사용자 결정을 기다리는 이벤트가 관심(pin)을 건 일감 행에 있거나 그 이벤트 자체에 pin이
   걸려 있으면 `hot`으로 강조하고, 페이지 위의 「관심 대기」 띠에 모아 보여 준다.
+- 일감 사이의 대기(`blocks` 엣지)를 대기·동기화·병목으로 드러낸다: 기다리는 일감은 「대기」
+  (둘 이상을 기다리면 「동기화 N」), 둘 이상이 기다리는 일감은 「병목 N」 배지로 표시하고,
+  같은 행 안의 대기는 점선 `wait` 선으로 잇는다.
 
 claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·`#/context`는 여전히 이
 페이지를 연다.
@@ -36,7 +39,7 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 | `spawn`·`kill`·`adopt`·`restart` | 대기 중인 승인 요청 |
 | `session` | 담당 세션과 상태, 역할, `type for this session` 입력창(`input: true`) |
 | `plan` | 세션 plan의 제목, 단계 진행(`done`/`steps`), 결정 대기 수(`waiting`) |
-| `issue` | 에픽 아래의 하위 일감과 상태·담당·우선순위 |
+| `issue` | 에픽 아래의 하위 일감과 상태·담당·우선순위, 대기 관계(`waits_on`, `waiters`, `waiter_count`, `waiting`, `sync`, `bottleneck`) |
 | `thread` | 관련 thread의 제목, 주제, 마지막 메시지 요약, 열린 질문 수(`open_asks`) |
 | `message` | 관련 세션이 보내거나 받은 최근 mesh 메시지(최근 24시간) |
 | `pin` | 세션이 이 일감에 건 interest pin과 그 설명(`note`) |
@@ -94,8 +97,8 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 응답의 행은 다음 필드를 갖는다: `id`, `kind`(`epic`·`issue`·`session`), `issue_id`,
 `issue`, `title`, `project`, `pinned`, `needs_user`, `parked`, `live`, `busy`, `sessions`,
 `ended`, `progress`(`total`, `done`, `current`, `percent`), `last_activity_at`, `counts`,
-`issue_edges`, `events`. 행 정렬은 `pinned` → 사용자 결정 대기 → 실행 세션 있음 →
-최근 활동 순이다.
+`issue_edges`, `waits`, `bottlenecks`, `events`. 행 정렬은 `pinned` → 사용자 결정 대기 →
+실행 세션 있음 → 최근 활동 순이다.
 
 흐름 그래프를 그리기 위한 필드:
 
@@ -107,6 +110,22 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
   `issue`는 행의 루트 id이므로 세션 연결에는 쓰지 않는다.
 - `pin` 이벤트의 `pin_issue`: 세션이 pin을 건 일감 id.
 - 보드 응답의 `attention`과 `counts.interested_waiting`(위 「결정의 상태」 절).
+
+대기 관계(`blocks` 엣지: `from`이 `to`를 기다린다):
+
+- `issue` 이벤트의 `waits_on`: 이 일감이 기다리는 열린 blocker 목록
+  `{id, title, status, assignee, row}`(id 정렬). `waiters`: 이 일감을 기다리는 열린 일감
+  목록(최대 `WAITERS_LIMIT`건), `waiter_count`: 전체 수. `waiting`: `waits_on`이 비어 있지
+  않음, `sync`: `waits_on`이 2건 이상, `bottleneck`: 열린 waiter가 2건 이상.
+- `status`가 `closed`·`deferred`·`done`·`cancelled`인 일감과 그런 blocker는 대기 계산에서
+  빠진다(`WAIT_ENDED_STATUSES`).
+- 행의 `waits`: 행의 이슈 집합(루트와 하위 일감)이 기다리는 모든 관계
+  `{from, to, from_title, to_title, to_status, to_row, to_in_row}`. blocker가 다른 행이나
+  보드 밖에 있으면 `to_in_row: false`이고 `to_row`가 그 일감의 루트 id다.
+- 행의 `bottlenecks`: 행의 이슈 중 waiter가 2건 이상인 일감
+  `{id, title, status, assignee, row, waiter_count, waiters}`(많은 순).
+- `counts.waiting`(대기 중인 이슈 수), `counts.bottlenecks`, 보드 `counts.waiting_issues`·
+  `counts.bottlenecks`.
 
 ## 5. interest pin
 
@@ -127,12 +146,13 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
 
 ## 6. 화면 (`web/static/workboard-page.js`)
 
-- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기), 프로젝트 선택,
-  새로 읽기 버튼, 기준 시각.
+- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기·대기·병목),
+  프로젝트 선택, 새로 읽기 버튼, 기준 시각.
 - 「관심 대기」 띠: `hot` 이벤트를 종류 배지·제목·행 id·세션·경과 시간과 함께 나열한다.
   항목을 누르면 그 행의 노드로 스크롤하고 상세 패널을 연다.
-- 행 머리: 일감 id 링크(또는 세션 루트 링크), `pin` 표시, 결정 수 배지, 제목, 상태·종류·
-  우선순위·프로젝트·세션 수·최종 활동, 하위 일감 진행 막대.
+- 행 머리: 일감 id 링크(또는 세션 루트 링크), `pin` 표시, 결정 수 배지, 병목 배지, 제목,
+  상태·종류·우선순위·프로젝트·세션 수·대기 수·최종 활동, 하위 일감 진행 막대, 병목 일감
+  id 목록.
 - 흐름 그래프(`workboard-page.js`의 순수 함수 `layoutRow`가 계산): 한 열에 노드 하나가
   놓이고 열은 시간순이다(에픽 루트 노드가 있는 행은 맨 왼쪽 0열에 루트 노드). 밴드는
   에픽 루트 밴드와 세션 계보 밴드(spawn 트리 루트가 같은 세션들)가 있고, 에픽 루트
@@ -151,6 +171,10 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
     루트가 모든 하위 일감을 가리키는 별 모양의 선이 생기지 않는다.
   - **진입 연결선**: 루트 밴드가 아닌 밴드마다 에픽 루트(세션 행이면 루트 세션)에서
     그 밴드의 첫 노드로 가는 선 하나만 그린다.
+  - **대기 선**: 같은 행 안의 대기 관계(`layout.waits`, 한쪽 끝이 행 밖이면 그리지 않음)를
+    점선 `e-wait` 선으로 그린다. 대기 선의 레일은 밴드 중심에서 6px 옮겨 시간 축선과
+    겹치지 않게 한다. 행 밖 blocker를 기다리는 관계는 노드의 「대기」/「동기화」 배지와
+    상세 패널의 「막는 일감」 목록, 에픽 상세의 「행 밖 일감 대기」 목록에 나타난다.
   - 노드를 선택하면 그 노드에 실제로 연결된 관계 엣지만 상세 패널과 함께 강조해 보여
     준다(`routeEdges`, 클래스 `wb-edge sel`).
 - 엣지 선은 곡선 없이 둥근 모서리의 격자(수직·수평)로만 그린다(`routeEdges`).
@@ -170,7 +194,12 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
   4px 넘게 끌면 노드 클릭으로 처리하지 않는다.
 - 노드: 종류 배지, 제목, 상태·경과 시간. `hot`은 「관심 · 결정」 배지와 강조 테두리,
   `urgent`는 「긴급」, `needs_user`는 「결정」, `pinned`는 `pin` 배지로 표시한다.
-  `parked`는 흐리게, `for-parent`는 점선 테두리다.
+  `parked`는 흐리게, `for-parent`는 점선 테두리다. `waiting`은 「대기」, `sync`는
+  「동기화 N」(막는 일감 수), `bottleneck`은 「병목 N」(기다리는 일감 수) 배지와 테두리
+  색으로 표시한다.
+- 상세 패널의 일감 카드에는 「막는 일감」과 「이 일감을 기다리는 일감」 목록(각각 id 링크,
+  상태, 제목, 담당)이 붙는다. 에픽 루트 카드에는 그 행의 병목 일감과 행 밖 일감 대기
+  목록이 붙는다.
 - 상세 패널: 노드를 누르면 그래프 아래에 그 이벤트 카드가 열린다. 이벤트 카드는 종류 배지,
   제목 링크, 경과 시간, 본문, 선택지, 마감 시각을 담는다. 세션 노드의 패널에는
   `type for this session` 입력창이 있다. Enter는 `POST /api/sessions/<name>/keys`로 한 줄

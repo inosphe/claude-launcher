@@ -8,6 +8,15 @@ the gates and nudges that wait on a person, and the pins a session put on
 the issue as its interest -- plus the row's ``issue_edges`` for the flow
 graph the page draws (time left to right, related work in bands).
 
+Wait relations come from beads ``blocks`` edges (``from`` waits on ``to``).
+An issue event carries its open blockers (``waits_on``) and active waiters
+(``waiters``, ``waiter_count``): ``waiting`` is true when it waits on some
+issue, ``sync`` when it waits on two or more, and ``bottleneck`` when two or
+more issues wait on it. A closed or deferred issue and a closed blocker drop
+out of the waits. The row lists ``waits`` (with ``to_in_row`` so the page
+knows which wait edges have both ends on the canvas) and its
+``bottlenecks``; ``counts.waiting`` and ``counts.bottlenecks`` count them.
+
 One read, ``GET /api/workboard``, built on demand from the daemon's own
 records -- the session registry, the beads boards' issue graphs, the gate
 registry, the spawn/kill/adopt/restart gates, the QA store, the thread store,
@@ -55,6 +64,9 @@ READ_CATEGORIES = frozenset({RUNNING, "hold", "paused", "delayed", "failed"})
 #: Issue statuses that mean someone is working the issue right now.
 IN_PROGRESS_STATUSES = frozenset({"in_progress", "in_review", "blocked"})
 
+#: Statuses that end a wait (the blocker or the waiter is no longer active).
+WAIT_ENDED_STATUSES = frozenset({"closed", "deferred", "done", "cancelled"})
+
 #: How much of a decision's prompt rides the row.
 DETAIL_CHARS = 280
 
@@ -66,6 +78,9 @@ GATE_LIMIT = 5000
 ISSUE_EVENT_LIMIT = 80
 THREAD_EVENT_LIMIT = 40
 MESSAGE_EVENT_LIMIT = 25
+
+#: Waiters listed on an issue that others wait on (the count stays whole).
+WAITERS_LIMIT = 20
 
 #: Mesh log window: this many newest messages per mesh and nothing older
 #: than this age.
@@ -444,6 +459,48 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     for child, parent in parent_of.items():
         children_of.setdefault(parent, []).append(child)
 
+    # -- who waits on whom (beads ``blocks`` edges: from waits on to) -------
+    blocker_of: Dict[str, List[str]] = {}
+    waiters_of: Dict[str, List[str]] = {}
+    for e in edge_list:
+        if e["type"] != "blocks":
+            continue
+        waiter, blocker = e["from"], e["to"]
+        if waiter in by_id and blocker in by_id:
+            blocker_of.setdefault(waiter, []).append(blocker)
+            waiters_of.setdefault(blocker, []).append(waiter)
+
+    def wait_active(iid: str) -> bool:
+        it = by_id.get(iid)
+        return bool(it) and it.get("status") not in WAIT_ENDED_STATUSES
+
+    def issue_ref(iid: str) -> dict:
+        it = by_id.get(iid) or {}
+        return {
+            "id": iid,
+            "title": str(it.get("title") or iid),
+            "status": str(it.get("status") or ""),
+            "assignee": str(it.get("assignee") or ""),
+            "row": issue_root(iid) if iid in by_id else None,
+        }
+
+    def wait_summary(iid: str) -> dict:
+        if not wait_active(iid):
+            return {"waits_on": [], "waiters": [], "waiter_count": 0,
+                    "waiting": False, "sync": False, "bottleneck": False}
+        waits_on = [issue_ref(b) for b in sorted(set(blocker_of.get(iid, [])))
+                    if wait_active(b)]
+        waiters = [issue_ref(w) for w in sorted(set(waiters_of.get(iid, [])))
+                   if wait_active(w)]
+        return {
+            "waits_on": waits_on,
+            "waiters": waiters[:WAITERS_LIMIT],
+            "waiter_count": len(waiters),
+            "waiting": bool(waits_on),
+            "sync": len(waits_on) >= 2,
+            "bottleneck": len(waiters) >= 2,
+        }
+
     def issue_root(iid: str) -> str:
         seen = set()
         cur = iid
@@ -545,6 +602,8 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "counts": {},
             "events": [],
             "issue_edges": [],
+            "waits": [],
+            "bottlenecks": [],
         }
 
     # A session tree with no issue root of its own is a row of its own.
@@ -564,6 +623,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "progress": {"total": 0, "done": 0, "current": 0, "percent": 0},
             "last_activity_at": None, "counts": {}, "events": [],
             "issue_edges": [],
+            "waits": [], "bottlenecks": [],
         }
 
     # -- which sessions belong to which row --------------------------------
@@ -634,9 +694,39 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             if parent in id_set and (kid, parent) not in have_parent:
                 row_edges.append({"from": kid, "to": parent, "type": "parent-child"})
         row["issue_edges"] = row_edges
+        row_waits: List[dict] = []
+        row_bottlenecks: List[dict] = []
+        waiting_issues = 0
+        for iid in sorted(id_set):
+            if iid not in by_id:
+                continue
+            ws = wait_summary(iid)
+            if ws["waiting"]:
+                waiting_issues += 1
+            for blocker in ws["waits_on"]:
+                row_waits.append({
+                    "from": iid,
+                    "to": blocker["id"],
+                    "from_title": str(by_id[iid]["title"] or iid),
+                    "to_title": blocker["title"],
+                    "to_status": blocker["status"],
+                    "to_row": blocker["row"],
+                    "to_in_row": blocker["id"] in id_set,
+                })
+            if ws["bottleneck"]:
+                ref = issue_ref(iid)
+                ref["waiter_count"] = ws["waiter_count"]
+                ref["waiters"] = ws["waiters"]
+                row_bottlenecks.append(ref)
+        row_bottlenecks.sort(key=lambda r: (-r["waiter_count"], r["id"]))
+        row["waits"] = row_waits
+        row["bottlenecks"] = row_bottlenecks
+        row["counts"]["waiting"] = waiting_issues
+        row["counts"]["bottlenecks"] = len(row_bottlenecks)
         for kid in ordered[:ISSUE_EVENT_LIMIT]:
             itk = by_id[kid]
             who = itk.get("assignee") or ""
+            ws = wait_summary(kid)
             add_event(key, event(
                 "issue", id=f"issue:{kid}", title=itk["title"] or kid,
                 detail=f"{kid}" + (f" · {who}" if who else ""),
@@ -647,6 +737,9 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
                 parent_issue=parent_of.get(kid),
                 depth=1 + _depth_in_tree(kid, key, parent_of),
                 sessions=sorted(issue_sessions.get(kid, ())),
+                waits_on=ws["waits_on"], waiters=ws["waiters"],
+                waiter_count=ws["waiter_count"], waiting=ws["waiting"],
+                sync=ws["sync"], bottleneck=ws["bottleneck"],
             ))
 
     # -- sessions ----------------------------------------------------------
@@ -820,6 +913,8 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "threads": sum(1 for e in events if e["kind"] == "thread"),
             "messages": sum(1 for e in events if e["kind"] == "message"),
             "pins": sum(1 for e in events if e["kind"] == "pin"),
+            "waiting": row["counts"].get("waiting", 0),
+            "bottlenecks": row["counts"].get("bottlenecks", 0),
         })
         names = row_sessions.get(key, set())
         live_names = [n for n in names if sess[n]["live"]]
@@ -885,6 +980,8 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "live_sessions": sum(r["live"] for r in rows),
             "busy_sessions": sum(r["busy"] for r in rows),
             "interested_waiting": len(attention),
+            "waiting_issues": sum(r["counts"].get("waiting", 0) for r in rows),
+            "bottlenecks": sum(r["counts"].get("bottlenecks", 0) for r in rows),
         },
         "attention": attention,
         "rows": rows,
