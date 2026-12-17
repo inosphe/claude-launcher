@@ -558,6 +558,7 @@ def test_the_switch_removes_untracked_files_and_keeps_ignored_ones(repo, tmp_pat
 
 def test_the_clean_up_removes_a_link_as_itself_and_never_follows_it(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(worktree_remove, "REMOVE_LINKS", True)
+    monkeypatch.setattr(milestone, "MADE_LINK_SLACK", -3600)  # a scope's link, not the hook's
     shared = tmp_path / "shared"
     shared.mkdir()
     (shared / "keep.bin").write_text("x", encoding="utf-8")
@@ -582,6 +583,49 @@ def test_the_files_a_create_hook_brought_are_no_change_and_stay(repo):
     tip = _done(repo, first["worktree"], "b.txt")
     out = _wc(repo, issue="s2", sha=tip)
     assert (Path(out["worktree"]) / "brought.txt").read_text(encoding="utf-8") == "hook"
+
+
+def _hook_link(repo, target: Path) -> None:
+    link = ("import _winapi; _winapi.CreateJunction(%r, os.path.join(path, 'Linked'))"
+            if sys.platform == "win32" else
+            "os.symlink(%r, os.path.join(path, 'Linked'), target_is_directory=True)") \
+        % str(target)
+    _hooked(repo["main"], cow=False)
+    (repo["main"] / "hook.py").write_text(HOOK + link + "\n", encoding="utf-8")
+
+
+def test_a_hook_link_to_an_empty_target_stays_too(repo, tmp_path):
+    """The snapshot has no file below a link whose target was empty at
+    creation; the link's own creation time says it came with the checkout
+    (s1433-bl review of a10ba5c27)."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    _hook_link(repo, shared)
+    first = _wc(repo)
+    assert os.path.lexists(Path(first["worktree"]) / "Linked")
+    tip = _done(repo, first["worktree"], "b.txt")
+    (shared / "built.obj").write_text("o", encoding="utf-8")
+    out = _wc(repo, issue="s2", sha=tip)
+    wt = Path(out["worktree"])
+    assert os.path.lexists(wt / "Linked") and (shared / "built.obj").is_file()
+    assert out["cleaned"] == 0
+
+
+def test_a_link_made_after_the_checkout_is_still_cleaned(repo, tmp_path, monkeypatch):
+    """A link a scope made (born after the creation record and its slack) is
+    removed as itself; its target stays."""
+    monkeypatch.setattr(worktree_remove, "REMOVE_LINKS", True)
+    monkeypatch.setattr(milestone, "MADE_LINK_SLACK", -3600)  # everything is "later"
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "keep.bin").write_text("x", encoding="utf-8")
+    first = _wc(repo)
+    tip = _done(repo, first["worktree"], "b.txt")
+    _link(shared, Path(first["worktree"]) / "Late")
+    with pytest.raises(milestone.ScopeCheckoutRefused) as err:
+        _wc(repo, issue="s2", sha=tip)  # a scope's link with files below is a change
+    assert any("Late/" in f for f in err.value.files)
+    assert (shared / "keep.bin").is_file()
 
 
 def test_a_link_the_create_hook_made_stays_with_its_target(repo, tmp_path):

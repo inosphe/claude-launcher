@@ -3601,13 +3601,38 @@ def _made_with(path: str) -> set:
     return {str(e.get("path")) for e in entries if isinstance(e, dict) and e.get("path")}
 
 
-def _made_links(path: str, made: set) -> set:
-    """The links (relative paths) the checkout at ``path`` was made with: the
-    first link on the path of each ``??`` file of its creation snapshot (git
-    lists the files inside a junction, never the junction). What is below
-    them is the create hook's or clone's, whatever appears there later."""
+#: Seconds after the creation snapshot (taken once the create hook and the
+#: post steps are done) within which a link in the checkout counts as made
+#: with it.
+MADE_LINK_SLACK = 5
+
+
+def _link_born(link) -> Optional[float]:
+    """When the link itself was made, by ``os.lstat`` (never followed):
+    its birth time where the platform keeps one, else its own mtime."""
+    try:
+        st = os.lstat(link)
+    except OSError:
+        return None
+    born = getattr(st, "st_birthtime", None)
+    return float(born) if born else float(st.st_mtime)
+
+
+def _made_links(path: str, made: set, candidates=()) -> set:
+    """The links (relative paths) the checkout at ``path`` was made with.
+    The first link on the path of each ``??`` file of its creation snapshot
+    (git lists the files inside a junction, never the junction); and, among
+    the links on the paths of ``candidates``, those made no later than
+    :data:`MADE_LINK_SLACK` seconds after the creation snapshot was taken
+    (its ``taken_at``: after the hook and the post steps; the record's
+    ``created_at`` is stamped before the hook runs, which can take minutes)
+    -- a hook's junction whose target was empty at creation
+    left nothing in the snapshot (s1433-bl review of a10ba5c27). What is
+    below them is the create hook's or clone's, whatever appears there
+    later."""
     from pathlib import Path
 
+    from . import worktree as worktree_mod
     from .worktree_clone import links
 
     top = Path(path)
@@ -3616,6 +3641,17 @@ def _made_links(path: str, made: set) -> set:
         link = links.link_on_path(top, rel)
         if link is not None:
             out.add(link.relative_to(top).as_posix())
+    created = _when(worktree_mod.read_snapshot(top).get("taken_at"))
+    if created is None:
+        return out
+    for rel in candidates:
+        link = links.link_on_path(top, rel)
+        if link is None:
+            continue
+        name = link.relative_to(top).as_posix()
+        born = _link_born(link)
+        if name not in out and born is not None and born <= created + MADE_LINK_SLACK:
+            out.add(name)
     return out
 
 
@@ -3645,10 +3681,10 @@ def _uncommitted(path: str) -> List[str]:
     """``git status`` lines (ignored files left out) of the checkout at
     ``path``, without the ``??`` files it was made with."""
     made = _made_with(path)
-    made_links = _made_links(path, made)
     out = _git(path, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
     lines: List[str] = []
     parts = out.split("\0")
+    made_links = _made_links(path, made, [p[3:] for p in parts if p.startswith("?? ")])
     i = 0
     while i < len(parts):
         entry = parts[i]
@@ -3701,7 +3737,7 @@ def _clean_untracked(path: str) -> dict:
     declared = _declared_kept(path)
     rels = [r for r in _git(path, "ls-files", "--others", "--exclude-standard", "-z")
             .stdout.split("\0") if r]
-    made_links = _made_links(path, made)
+    made_links = _made_links(path, made, rels)
     rels = [r for r in rels if r not in made and not _below(r, declared)
             and not _below(r, made_links)]
     # git walks into a junction and lists what is inside it: name the link
