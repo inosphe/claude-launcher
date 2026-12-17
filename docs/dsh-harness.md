@@ -56,6 +56,13 @@ the provider table's first model, and a role the table does not name is
 refused at spawn with `models.<role>` in the message. Model tiers and cflow
 model inputs read the same role list (`input_options.dsh_models`).
 
+For `dsh-acp` the overlay also overrides the profile's own `acp` row with
+`{provider: claunch-profile, model: <default_model>}`. The shipped acp
+template pins `deepseek-official`/`deepseek-v4-flash` in that row, and dsh
+reads it ahead of `agent-default-model`, so without this override a real ACP
+prompt bypasses the claunch route and fails with a deepseek-official
+authentication error (measured 2026-12-17 with ds4/Fireworks).
+
 The overlay ends with the `sandbox-policy` and `approval` rows, both written
 explicitly rather than left to the profile defaults:
 
@@ -173,9 +180,31 @@ Measured caveats (2026-12-17, dsh 0.3.0-rc.3 and dsh-tui 0.21.3):
   `dsh plugin --profile dsh-tui add @deepseek-harness-tui/dsh-tui@<version>`
   before delegating. Because each claunch profile has its own `DSH_HOME`, the
   bootstrap runs once per profile/harness home and needs access to the package
-  feed. On the development machine the profile install was still in progress
-  at the time of writing (`dsh-tui --version` reported the profile as not
-  installed), so the `dsh-tui` path has not yet been exercised end to end.
+  feed. With dsh 0.3.0-rc.3 and dsh-tui 0.21.3 the plain `add` is rejected:
+  the plugin's `@deepseek-ai/dsh-*` peer ranges list up to `0.3.0-rc.2`
+  (measured 2026-12-17). Installation succeeds after an explicit
+  exact-version exemption in that profile home:
+
+  ```bash
+  DSH_HOME=<profile config dir>/dsh-tui \
+    dsh plugin --profile dsh-tui allow-version \
+      @deepseek-harness-tui/dsh-tui@0.21.3 \
+      --dsh-version 0.3.0-rc.3 --accept-risk
+  DSH_HOME=<profile config dir>/dsh-tui \
+    dsh plugin --profile dsh-tui add @deepseek-harness-tui/dsh-tui@0.21.3
+  ```
+
+  After this one-time exemption the installed profile reports
+  `profile: 0.21.3` from `dsh-tui --version` and needs no network on later
+  launches. Without the exemption the bootstrap exits 1 and `dsh-tui` stays
+  uninstalled; this is a dsh-tui/dsh version-compatibility limit, not a
+  claunch failure. On the same dsh 0.3.0-rc.3, `dsh-tui run` (the headless
+  one-shot CLI) still refuses with `ADAPTER_UNAVAILABLE: ... validates DSH
+  0.2.0-rc.2, 0.2.1-rc.2, 0.2.1-rc.3, 0.2.1-rc.4, 0.2.1-rc.5`, and the
+  interactive TUI did not produce a session id or a completed turn in the
+  PTY smoke test (`last-run.json` had an empty `sessionId`). Real dsh-tui
+  turns need a dsh-tui release that includes dsh 0.3.0-rc.3, or a matching
+  dsh 0.2.1-rc.5 runtime.
 - **`~/.dsh-tui` isolation.** dsh-tui keeps TUI preferences such as
   `model.json`, `effort.json`, `permission`, `settings.json`, `resume.txt` and
   `last-used.json` under `node:os.homedir()/.dsh-tui`, outside `DSH_HOME`, and
@@ -229,17 +258,25 @@ which needs package-feed access once per profile/harness home. A minimal ds4
   answered `dsh --profile headless --patch <overlay> "Reply with exactly: OK"`
   with exit 0 and stdout `OK` (recorded under `claunch-vhk1t.1`).
   `dsh --profile acp --dump-config` confirmed the generated overlay rows
-  (`llm-pi-ai` route, `agent-default-model`, `sandbox-policy`, `approval`)
-  compose as intended. An ACP `initialize` and `session/new` against the real
-  dsh-acp process succeeded and advertised model/effort config options; the
-  first real `session/prompt` was refused by Fireworks with an invalid API
-  key (`Authentication Fails`), so a full live model conversation over ACP
-  has not been verified yet (issue `claunch-vhk1t.5`).
+  (`llm-pi-ai` route, `agent-default-model`, `acp`, `sandbox-policy`,
+  `approval`) compose as intended.
+- Real dsh-acp prompt (2026-12-17, `claunch-vhk1t.5.1`): with the `acp` row
+  override in place, a real `AcpClient` session against
+  `dsh --profile acp --patch <overlay>` with the ds4 Fireworks token
+  advertised model config option value
+  `["claunch-profile","accounts/fireworks/models/deepseek-v4p1-flash-1214"]`,
+  and `session/prompt("Reply with exactly: OK")` returned
+  `{"stopReason": "end_turn"}` with streamed text `OK`. Before the override
+  the same path used the profile's `deepseek-official` row and Fireworks
+  answered `Authentication Fails, Your api key: ****PTbD is invalid`.
 - `dsh-tui` driver unit coverage: `tests/test_dsh_tui_session.py` (launch
   env, session-id claim from `last-run.json`/`resume.txt`, slash command
-  typing); the real TUI has not been exercised end to end on this machine
-  because the dsh-tui profile bootstrap/real ds4 prompt path is not verified
-  yet.
-- Not yet verified end to end: live daemon restart/resume, provider switch
-  and borrow on real ds4 sessions, MCP tool calls from a live dsh-acp
-  session, and a real dsh-tui TUI turn (follow-up `claunch-vhk1t.5.1`).
+  typing). The profile bootstrapped only after the `allow-version`
+  exemption above; the PTY smoke test started the TUI but did not complete a
+  turn (`last-run.json` kept `sessionId: ""`), and `dsh-tui run` reports the
+  dsh 0.3.0-rc.3 version mismatch described under Isolation.
+- Not yet verified end to end: live daemon create/conversation/restart
+  resume for either dsh harness, provider switch and borrow on live ds4
+  sessions, MCP tool calls from a live dsh-acp session, real full-auto
+  permission behavior, and a real dsh-tui TUI turn (remaining work of
+  `claunch-vhk1t.5.1`).

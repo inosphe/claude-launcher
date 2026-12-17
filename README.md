@@ -1453,9 +1453,23 @@ The first run of each profile creates its dsh profile under the harness home.
 `$DSH_HOME/profiles/acp` on first boot. `dsh-tui` bootstraps
 `$DSH_HOME/profiles/dsh-tui` by running
 `dsh plugin --profile dsh-tui add @deepseek-harness-tui/dsh-tui@<version>`,
-so that first run needs access to the package feed. claunch gives every
-profile/harness pair its own `DSH_HOME` (`<profile>/dsh-acp` or
-`<profile>/dsh-tui`), so the bootstrap runs once per profile and harness.
+so that first run needs access to the package feed. With dsh 0.3.0-rc.3 and
+dsh-tui 0.21.3 that `add` is refused because the plugin's peer ranges stop at
+`0.3.0-rc.2`; grant the exact-version exemption once in the same home, then
+install:
+
+```bash
+DSH_HOME=<profile config dir>/dsh-tui \
+  dsh plugin --profile dsh-tui allow-version \
+    @deepseek-harness-tui/dsh-tui@0.21.3 --dsh-version 0.3.0-rc.3 --accept-risk
+DSH_HOME=<profile config dir>/dsh-tui \
+  dsh plugin --profile dsh-tui add @deepseek-harness-tui/dsh-tui@0.21.3
+```
+
+claunch gives every profile/harness pair its own `DSH_HOME`
+(`<profile>/dsh-acp` or `<profile>/dsh-tui`), so the bootstrap runs once per
+profile and harness. See [docs/dsh-harness.md](docs/dsh-harness.md) for the
+measured compatibility caveat.
 
 A ds4 (Fireworks) provider connection example (see
 [API providers](#api-providers-third-party-backends) for the full schema):
@@ -1483,8 +1497,9 @@ claunch run work:dsh-acp        # or work:dsh-tui
 
 The dsh adapter writes a `--patch` overlay (`claunch-provider.patch.yml`)
 under the harness home with the `llm-pi-ai` route, `agent-default-model`,
-and explicit `sandbox-policy`/`approval` rows, plus the install-time MCP
-client row and skills. Session model choices are the provider table's role
+the `acp` row override for `dsh-acp`, and explicit
+`sandbox-policy`/`approval` rows, plus the install-time MCP client row and
+skills. Session model choices are the provider table's role
 words (`default`, `small`, `medium`, `large`, ...); dsh-tui's `~/.dsh-tui`
 preferences are redirected to a per-session home. Details, measured caveats
 and limitations are in [docs/dsh-harness.md](docs/dsh-harness.md): fork is

@@ -53,6 +53,13 @@ FULL_ACCESS_ARG = "--claunch-full-auto"
 #: outside ``DSH_HOME``; its launches redirect the home to a per-session tree.
 TUI_HARNESS = "dsh-tui"
 
+#: The dsh-acp profile's own ``acp`` row pins a default provider/model
+#: (``deepseek-official``/``deepseek-v4-flash``) ahead of
+#: ``agent-default-model``; the overlay must override that row too or every
+#: ACP session bypasses the claunch route.
+ACP_HARNESS = "dsh-acp"
+ACP_CONFIG_ROW_ID = "acp"
+
 #: dsh permission preset names accepted from ``DSH_PERMISSION_MODE``.
 _PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
 
@@ -89,6 +96,8 @@ class Projection:
     #: The dsh permission preset: sandbox mode and approval policy.
     sandbox_mode: str = "workspace-write"
     approval_policy: str = "ask"
+    #: Extra profile row whose config names the provider/model (``acp``).
+    config_row_id: Optional[str] = None
     #: Set when a profile effort could not be carried; bound at launch.
     warning: Optional[str] = None
 
@@ -231,12 +240,14 @@ def resolve(
                 "name a declared model id)"
             )
     default_model = selected_id or spec.model("default") or models[0]
+    harness_name = str(getattr(harness, "name", "") or "")
     sandbox_mode, approval_policy = permission_preset(
         full_auto=full_access(args),
-        harness_name=str(getattr(harness, "name", "") or ""),
+        harness_name=harness_name,
         platform=platform,
         env=env,
     )
+    config_row_id = ACP_CONFIG_ROW_ID if harness_name == ACP_HARNESS else None
     return Projection(
         provider_name=name,
         base_url=urls.base_url,
@@ -249,6 +260,7 @@ def resolve(
         thinking_format=thinking_format,
         sandbox_mode=sandbox_mode,
         approval_policy=approval_policy,
+        config_row_id=config_row_id,
         warning=warning,
     )
 
@@ -314,6 +326,26 @@ def model_for_role(sdef, role: str) -> Optional[str]:
     if spec is None:
         return None
     return spec.model(str(role or "").strip())
+
+
+def effort_for_session(sdef) -> Optional[str]:
+    """The reasoning effort this session launches with, if one is projected.
+
+    A session's own ``effort`` wins; without one the provider's
+    ``reasoning_effort`` applies only when it also declares an
+    ``openai_reasoning_format`` (the same rule :func:`_projected_effort` uses
+    for the overlay).  ACP has no effort field in its config row, so the
+    driver selects this value through the ``reasoning_effort`` config option.
+    """
+    explicit = str(getattr(sdef, "effort", "") or "").strip()
+    if explicit:
+        return explicit
+    spec = _session_spec(sdef)
+    if spec is None:
+        return None
+    if spec.reasoning_effort and spec.openai_reasoning_format:
+        return str(spec.reasoning_effort)
+    return None
 
 
 def fronted_base_url(
@@ -392,6 +424,16 @@ def overlay_document(
     if projection.reasoning_effort:
         default_config["reasoningEffort"] = projection.reasoning_effort
     entries.append({"id": "agent-default-model", "config": default_config})
+    if projection.config_row_id:
+        entries.append(
+            {
+                "id": projection.config_row_id,
+                "config": {
+                    "provider": ROUTE_PROVIDER,
+                    "model": projection.default_model,
+                },
+            }
+        )
     entries.append(
         {
             "id": "sandbox-policy",

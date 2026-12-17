@@ -88,10 +88,32 @@ def test_dsh_model_is_a_role_word_projected_to_the_provider_id(home, tmp_path):
         "accounts/fireworks/models/deepseek-v4p1-pro"
     )
     assert rows["agent-default-model"]["reasoningEffort"] == "high"
+    # dsh-acp's own config row pins a default provider/model ahead of
+    # agent-default-model; the overlay must override it too.
+    assert rows["acp"]["provider"] == dsh_provider.ROUTE_PROVIDER
+    assert rows["acp"]["model"] == "accounts/fireworks/models/deepseek-v4p1-pro"
     assert not any(
         arg == "--model" or arg.startswith("--model=") for arg in argv
     )
     assert env["DSH_HOME"] == str(runtime.config_dir / "dsh-acp")
+
+
+def test_dsh_effort_for_session_prefers_explicit_then_provider_default(home, tmp_path):
+    runtime = _profile_for("work", "dsh-acp")
+    _set_fireworks(runtime)
+    default = harness.normalize(
+        SessionDef(name="dsh-effort", profile="work:dsh-acp", cwd=str(tmp_path))
+    )
+    explicit = harness.normalize(
+        SessionDef(
+            name="dsh-effort",
+            profile="work:dsh-acp",
+            cwd=str(tmp_path),
+            effort="high",
+        )
+    )
+    assert dsh_provider.effort_for_session(default) == "medium"
+    assert dsh_provider.effort_for_session(explicit) == "high"
 
 
 def test_dsh_model_role_reverse_mapping_and_unmapped_ids():

@@ -786,7 +786,7 @@ class DshAcpSession(Session):
                 self.selection_warnings.append(
                     f"model {role!r}: no backend id for this role"
                 )
-        effort = str(getattr(self.sdef, "effort", "") or "").strip()
+        effort = str(dsh_provider.effort_for_session(self.sdef) or "").strip()
         if effort:
             value = effort_option_value(client.config_options, effort)
             if value is not None:
