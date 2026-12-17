@@ -2429,6 +2429,9 @@ def build_app(
     # (claunch-wllke.1). `.../keys` above is keystrokes into the pty; this
     # one is a launcher key.
     r.add_post("/api/sessions/{name}/key", h_session_key)
+    # Pin this session to one key for its NEXT launch, without restarting it
+    # (claunch-5sqqy): the definition edit of the route above, no relaunch.
+    r.add_post("/api/sessions/{name}/key-pin", h_session_key_pin)
     # Whether the daemon may switch this session onto another pool key when
     # its harness paints a usage limit (claunch-d2t79). A definition edit,
     # not a restart: the answer is about the next fault, not this process.
@@ -24675,6 +24678,32 @@ async def h_session_key(request: web.Request) -> web.Response:
             "key switch: %r was switched but 'continue' did not go in", name,
             exc_info=True,
         )
+    return json_response(session.info())
+
+
+async def h_session_key_pin(request: web.Request) -> web.Response:
+    """Pin (or unpin) a session's key for its next launch, without restarting.
+
+    Body: ``{"key_id": "k-ab12cd"}`` to pin that key, ``{"key_id": null}`` to
+    clear the pin. The validation is :meth:`SessionManager.set_key_pin`'s —
+    the same one :func:`h_session_key` applies — and nothing is stopped or
+    relaunched: the running process keeps the key it was launched with, while
+    the pin applies from the next launch on (and every restore after it).
+    """
+    manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
+    body = await _json_body(request)
+    if "key_id" not in body:
+        return json_error(
+            400, "pass 'key_id' (a key id, or null to clear the pin)"
+        )
+    key_id = body.get("key_id")
+    if key_id is not None and not isinstance(key_id, str):
+        return json_error(400, "'key_id' must be a key id string or null")
+    try:
+        session = manager.set_key_pin(name, (key_id or "").strip() or None)
+    except ManagerError as exc:
+        return json_error(400, str(exc))
     return json_response(session.info())
 
 

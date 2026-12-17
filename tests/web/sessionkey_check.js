@@ -251,8 +251,10 @@ function strategyLabelTable() {
   if (start < 0) throw new Error("cannot locate NEW_USAGE_STRATEGY_LABELS in app.js");
   return src.slice(start, src.indexOf("};", start) + 2);
 }
+const writes = [];
 const writeApi = (path, opts) => {
   posted = { path, body: JSON.parse((opts && opts.body) || "{}") };
+  writes.push(posted);
   return Promise.resolve({
     ok: true, status: 200,
     json: async () => pickEnv.writeAnswer || { key_id: "x" },
@@ -284,6 +286,13 @@ const pickEnv = {
         opt.hintEl = el("small");
         opt.hintEl.textContent = opt.hint;
       }
+    }
+    // Let a check move the radio before the answer is taken, the way a
+    // person does before pressing Save.
+    if (pickEnv.duringOpen) {
+      const run = pickEnv.duringOpen;
+      pickEnv.duringOpen = null;
+      run(spec);
     }
     return Promise.resolve(pickEnv.answer);
   },
@@ -487,6 +496,66 @@ const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(
   check("a pick sends the key id", posted && posted.body.key_id === "k-aaaaaa");
   check("the pool cache is dropped after a switch", !keyPools.has("work:claude"));
   check("the rail is refreshed", pickEnv.refreshed === true);
+
+  /* ---- saving without restarting (claunch-5sqqy) ----
+     The modal offers "Save without restart" next to Cancel and the restart
+     button. It writes the auto-switch checkbox to the session and, only when
+     the radio moved, the chosen key to the session's next-launch pin — never
+     the restart route. */
+  pickEnv.answer = null;
+  poolAnswer = two;
+  usageAnswer = { keys: [], next: { key_id: "k-aaaaaa", exact: true } };
+  await openKeyPicker("s1", "work:claude");
+  await settle();
+  const saveLabels = dialog.actions.map((a) => a.label);
+  check("the modal offers Save without restart",
+    saveLabels.includes("Save without restart"), JSON.stringify(saveLabels));
+  check("...beside Cancel and the restart button",
+    saveLabels.length === 3 && saveLabels.includes("Cancel")
+      && saveLabels.includes("Restart on this key"), JSON.stringify(saveLabels));
+
+  // Save with the radio left on the session's existing pin: only the
+  // auto-switch answer is written; the pin is not touched.
+  pickEnv.sessionsCache[0].auto_key_switch = true;
+  pickEnv.answer = { save: true, key_id: "k-bbbbbb" };
+  pickEnv.writeAnswer = { auto_key_switch: true };
+  writes.length = 0;
+  pickEnv.refreshRequested = false;
+  await openKeyPicker("s1", "work:claude");
+  await settle();
+  check("save writes the auto-switch answer",
+    writes.some((w) => w.path === "/api/sessions/s1/auto-key-switch"
+      && w.body.enabled === true), JSON.stringify(writes));
+  check("...and does not pin an unmoved radio",
+    !writes.some((w) => w.path === "/api/sessions/s1/key-pin"), JSON.stringify(writes));
+  check("...never posting the restart route",
+    !writes.some((w) => w.path === "/api/sessions/s1/key"), JSON.stringify(writes));
+  check("save asks the rail to redraw", pickEnv.refreshRequested === true);
+  check("save keeps the cached row's auto answer",
+    pickEnv.sessionsCache[0].auto_key_switch === true,
+    String(pickEnv.sessionsCache[0].auto_key_switch));
+
+  // Save after moving the radio: the chosen key is pinned for the next
+  // launch without restarting the session.
+  pickEnv.answer = { save: true, key_id: "k-aaaaaa" };
+  pickEnv.writeAnswer = { auto_key_switch: true, key_id: "k-aaaaaa" };
+  writes.length = 0;
+  pickEnv.refreshRequested = false;
+  pickEnv.duringOpen = (spec) => {
+    spec.choices.onPick(spec.choices.options.find((o) => o.value.key_id === "k-aaaaaa"));
+  };
+  await openKeyPicker("s1", "work:claude");
+  await settle();
+  check("a moved radio is saved as the key pin",
+    writes.some((w) => w.path === "/api/sessions/s1/key-pin"
+      && w.body.key_id === "k-aaaaaa"), JSON.stringify(writes));
+  check("...without restarting the session",
+    !writes.some((w) => w.path === "/api/sessions/s1/key"), JSON.stringify(writes));
+  check("...and the cached row keeps the new pin",
+    pickEnv.sessionsCache[0].key_id === "k-aaaaaa",
+    String(pickEnv.sessionsCache[0].key_id));
+  pickEnv.sessionsCache[0].key_id = "k-bbbbbb";
+  delete pickEnv.sessionsCache[0].auto_key_switch;
 
   /* ---- the automatic key switch's answer (claunch-d2t79) ----
      It is the SESSION's answer, not the pool's: the modal writes it to the

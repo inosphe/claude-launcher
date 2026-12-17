@@ -70789,12 +70789,16 @@ function keyPickerControls({ profileName, keys, strategy, onStrategy, auto, onAu
   autoBox.checked = !!auto;
   autoLabel.append(autoBox, document.createTextNode(" switch keys on a usage limit"));
   const autoNote = el("p", "key-picker-auto-note muted");
-  autoNote.textContent = autoBox.checked
+  const autoNoteFor = (on) => on
     ? "Restarts this session on the usable key with the lowest usage "
       + "(5-hour, weekly and monthly windows together) and types continue. "
       + "A session with nothing usable left is paused as before."
     : "Off: a usage limit pauses this session until the plan resets.";
-  autoBox.addEventListener("change", () => onAuto(autoBox.checked));
+  autoNote.textContent = autoNoteFor(autoBox.checked);
+  autoBox.addEventListener("change", () => {
+    autoNote.textContent = autoNoteFor(autoBox.checked);
+    onAuto(autoBox.checked);
+  });
   autoRow.append(autoLabel);
   box.append(row, next, note, autoRow, autoNote);
 
@@ -70826,7 +70830,7 @@ function keyPickerControls({ profileName, keys, strategy, onStrategy, auto, onAu
     if (flash) note.textContent = `${flash} — ${note.textContent}`;
   };
   select.addEventListener("change", () => onStrategy(select.value));
-  return { box, paint, roll, strategy: () => strategy };
+  return { box, paint, roll, strategy: () => strategy, auto: () => autoBox.checked };
 }
 
 /* The floating modal. `showModal` is the page's one dialog (Escape, backdrop
@@ -70893,6 +70897,11 @@ async function openKeyPicker(name, profile) {
   const selectedId = pinnedTo || launched || pool.pick ||
     (keys.find((k) => k.current) || {}).id || "";
   let chosen = options.find((o) => o.value.key_id === selectedId) || options[0];
+  // Whether the operator moved the radio in this open. Only a moved radio is
+  // saved by "Save without restart": the radio starts on the key the session
+  // is already on, and saving that unchanged selection would pin the session
+  // to its launch key without anyone asking to.
+  let pinChanged = false;
 
   const controls = keyPickerControls({
     profileName: poolName, keys, strategy,
@@ -70973,7 +70982,9 @@ async function openKeyPicker(name, profile) {
       + (session && session.borrow ? ` — borrowed: this session runs on ${session.borrow}'s token.\n`
         : ".\n")
       + "Switching restarts this session: the same name, the same conversation, "
-      + "the harness relaunched on the key you pick. Tokens are masked here — "
+      + "the harness relaunched on the key you pick. \"Save without restart\" "
+      + "saves the chosen key for the next launch and the auto-switch setting "
+      + "without stopping this session. Tokens are masked here — "
       + "the modal never sees a plaintext one.",
     controls: controls.box,
     choices: {
@@ -70984,11 +70995,13 @@ async function openKeyPicker(name, profile) {
       // operator pick the strategy twice.
       onPick: (opt) => {
         chosen = opt;
+        pinChanged = true;
         if (strategy === "manual" && opt.value && opt.value.key_id) writeStrategy("manual");
       },
     },
     actions: [
       { label: "Cancel", value: null },
+      { label: "Save without restart", value: { save: true } },
       { label: "Restart on this key", value: { go: true } },
     ],
   });
@@ -71000,7 +71013,39 @@ async function openKeyPicker(name, profile) {
                      pinned: !!pinnedTo });
   });
   const picked = await asked;
-  if (!picked || !picked.go) return;
+  if (!picked) return;
+  if (picked.save) {
+    // Save without restarting: the auto-switch answer is the session's, and
+    // a moved radio is the session's next-launch pin (key-pin), both
+    // definition edits that leave the running process alone.
+    const errors = [];
+    const row = (typeof sessionsCache !== "undefined" && sessionsCache || [])
+      .find((x) => x.name === name);
+    const autoRes = await keyPickerWrite(name, "auto-key-switch",
+      { enabled: !!controls.auto() }, { session: true });
+    if (!autoRes.ok) {
+      errors.push(`auto switch: ${autoRes.error}`);
+    } else if (row) {
+      row.auto_key_switch = !!(autoRes.doc && autoRes.doc.auto_key_switch);
+    }
+    if (pinChanged && picked.key_id !== pinnedTo) {
+      const pinRes = await keyPickerWrite(name, "key-pin",
+        { key_id: picked.key_id === undefined ? null : picked.key_id },
+        { session: true });
+      if (!pinRes.ok) {
+        errors.push(`key pin: ${pinRes.error}`);
+      } else if (row) {
+        row.key_id = (pinRes.doc && pinRes.doc.key_id) || null;
+      }
+    }
+    if (errors.length) {
+      modalInfo("Could not save the key settings", errors.join("\n"));
+      return;
+    }
+    requestSessionsRefresh();
+    return;
+  }
+  if (!picked.go) return;
   let resp;
   let doc = {};
   try {
