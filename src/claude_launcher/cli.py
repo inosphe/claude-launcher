@@ -129,6 +129,7 @@ SUBCOMMAND_MODULES = (
     ("cli_plugins", ("apply", "plugin", "shared")),
     ("cli_report", ("report",)),
     ("cli_gate", ("gate",)),
+    ("cli_deploy", ("deploy",)),
     ("cli_delayed_sweep", ("delayed-sweep",)),
     ("cli_merge_train", ("merge-train",)),
     ("cli_spec", ("spec",)),
