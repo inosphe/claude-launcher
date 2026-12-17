@@ -156,3 +156,42 @@ Measured caveats (2026-12-17, dsh 0.3.0-rc.3 and dsh-tui 0.21.3):
 
 The dsh-tui PTY session driver is a follow-up issue, as are the end-to-end
 integration checks and the README install instructions.
+
+## CLI install
+
+Both CLIs come from npm and are installed globally:
+
+```bash
+npm install -g @deepseek-ai/dsh @deepseek-harness-tui/dsh-tui
+```
+
+The `dsh-tui` package is `@deepseek-harness-tui/dsh-tui`
+(https://github.com/ccch1mneyyy/dsh-TUI). `dsh --profile acp` uses a shipped
+template copied to `$DSH_HOME/profiles/acp` on first boot; `dsh-tui`
+bootstraps `$DSH_HOME/profiles/dsh-tui` with
+`dsh plugin --profile dsh-tui add @deepseek-harness-tui/dsh-tui@<version>`,
+which needs package-feed access once per profile/harness home. A minimal ds4
+(Fireworks) provider is in
+[README.md](../README.md#deepseek-harness-dsh-acp-dsh-tui).
+
+## Verification status
+
+- Unit/regression coverage: `tests/test_dsh_provider.py`,
+  `tests/test_dsh_acp_session.py`, `tests/test_dsh_model_fork_permissions.py`,
+  `tests/test_ctxsize.py` (dsh cases) and `tests/test_model_persistence.py`
+  (dsh role reverse mapping), plus targeted runs of the spawn, model-tier,
+  fork, skip-permissions, codex-runtime and web-form checks.
+- Real dsh CLI: an isolated `DSH_HOME` with a ds4 (Fireworks) route overlay
+  answered `dsh --profile headless --patch <overlay> "Reply with exactly: OK"`
+  with exit 0 and stdout `OK` (recorded under `claunch-vhk1t.1`).
+  `dsh --profile acp --dump-config` confirmed the generated overlay rows
+  (`llm-pi-ai` route, `agent-default-model`, `sandbox-policy`, `approval`)
+  compose as intended. An ACP `initialize` and `session/new` against the real
+  dsh-acp process succeeded and advertised model/effort config options; the
+  first real `session/prompt` was refused by Fireworks with an invalid API
+  key (`Authentication Fails`), so a full live model conversation over ACP
+  has not been verified yet (issue `claunch-vhk1t.5`).
+- Not yet verified end to end: live daemon restart/resume, provider switch
+  and borrow on real ds4 sessions, MCP tool calls from a live dsh-acp
+  session, and the dsh-tui PTY session driver (follow-up
+  `claunch-vhk1t.6`).

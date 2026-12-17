@@ -175,6 +175,10 @@ claunch run work:pi                      # token -> ANTHROPIC_API_KEY; selected
 claunch login work:kimi                  # Kimi harness OAuth, token ignored
 claunch run work:kimi
 claunch run work:claude                  # explicit Claude selector
+# DeepSeek Harness (install first; see "DeepSeek Harness" under API providers):
+# npm install -g @deepseek-ai/dsh @deepseek-harness-tui/dsh-tui
+claunch run work:dsh-acp                 # dsh over ACP (stdio JSON-RPC)
+claunch run work:dsh-tui                 # dsh-tui terminal UI
 ```
 
 ## Commands
@@ -1420,6 +1424,70 @@ including managed-session restores and `validate`; it does not edit Pi's
 `--provider`, `--model` or `--models` arguments retain model-selection
 precedence. A non-default provider selected for Pi therefore needs both
 `endpoints.openai` and at least `models.default`.
+
+### DeepSeek Harness (`dsh-acp`, `dsh-tui`)
+
+claunch ships two harness declarations for DeepSeek Harness
+(`@deepseek-ai/dsh`):
+
+- `dsh-acp` runs `dsh --profile acp` and talks Agent Client Protocol over
+  stdio JSON-RPC (one child process per session, `initialize`/`session/new` or
+  `session/resume`/`session/prompt`, ACP model and effort config options, and
+  `session/request_permission` replies).
+- `dsh-tui` runs `dsh-tui` (`@deepseek-harness-tui/dsh-tui`, source at
+  https://github.com/ccch1mneyyy/dsh-TUI), which delegates to
+  `dsh --profile dsh-tui` for a terminal UI. Its PTY session driver is a
+  follow-up issue; the declaration, provider projection and prompt/prefs
+  isolation are already in place.
+
+Install both CLIs globally (npm):
+
+```bash
+npm install -g @deepseek-ai/dsh @deepseek-harness-tui/dsh-tui
+```
+
+The first run of each profile creates its dsh profile under the harness home.
+`dsh --profile acp` is a shipped template and is copied into
+`$DSH_HOME/profiles/acp` on first boot. `dsh-tui` bootstraps
+`$DSH_HOME/profiles/dsh-tui` by running
+`dsh plugin --profile dsh-tui add @deepseek-harness-tui/dsh-tui@<version>`,
+so that first run needs access to the package feed. claunch gives every
+profile/harness pair its own `DSH_HOME` (`<profile>/dsh-acp` or
+`<profile>/dsh-tui`), so the bootstrap runs once per profile and harness.
+
+A ds4 (Fireworks) provider connection example (see
+[API providers](#api-providers-third-party-backends) for the full schema):
+
+```yaml
+providers:
+  ds4:
+    endpoints:
+      openai: https://api.fireworks.ai/inference/v1
+    models:
+      default: accounts/fireworks/models/deepseek-v4p1-flash-1214
+      large: accounts/fireworks/models/deepseek-v4p1-pro   # optional role
+    context_window: 131072
+    openai_reasoning_format: deepseek
+profiles:
+  work:
+    provider: ds4
+    harness: dsh-acp
+```
+
+```bash
+claunch set-token work          # token goes to DEEPSEEK_API_KEY at launch
+claunch run work:dsh-acp        # or work:dsh-tui
+```
+
+The dsh adapter writes a `--patch` overlay (`claunch-provider.patch.yml`)
+under the harness home with the `llm-pi-ai` route, `agent-default-model`,
+and explicit `sandbox-policy`/`approval` rows, plus the install-time MCP
+client row and skills. Session model choices are the provider table's role
+words (`default`, `small`, `medium`, `large`, ...); dsh-tui's `~/.dsh-tui`
+preferences are redirected to a per-session home. Details, measured caveats
+and limitations are in [docs/dsh-harness.md](docs/dsh-harness.md): fork is
+refused for both dsh harnesses for now, the ACP surface has no slash
+commands/plans/transcript replay, and image input is not declared for dsh.
 
 A provider may declare `allowed_harnesses`. When present, selecting that
 provider is only valid for the listed harnesses; `set-provider` refuses an
