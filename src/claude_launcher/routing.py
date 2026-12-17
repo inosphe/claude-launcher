@@ -1216,6 +1216,9 @@ def _reuse(fp: str, upstream: str, block: Dict, route: Optional[str]) -> Optiona
         if port is None:
             return None
         _record(fp, port, upstream, block, None, route=route)
+        # A request for the shim revives an idle-stopped one: the daemon may
+        # start it again here on demand.
+        _clear_idle(fp)
         return local_url(port)
 
 
@@ -1287,6 +1290,8 @@ def ensure_shim(upstream: str, block: Dict, provider: Optional[str] = None,
             info = health(start_port, timeout=0.5)
             if info is not None and info.get("fingerprint") == fp:
                 _record(fp, start_port, upstream, block, info.get("pid"), route=route)
+                with _LOCK:
+                    _clear_idle(fp)
                 return local_url(start_port)
             time.sleep(0.1)
         tail = _log_tail(fp)
@@ -1463,6 +1468,10 @@ def instances() -> List[dict]:
         info["pid"] = live.get("pid", info.get("pid"))
         if "inflight" in live:
             info["inflight"] = live["inflight"]
+        if "last_activity" in live:
+            info["last_activity"] = live["last_activity"]
+        if "stopping" in live:
+            info["stopping"] = live["stopping"]
         out.append(info)
     return out
 
@@ -1523,6 +1532,11 @@ RECONCILE_S = 30.0
 
 #: The daemon API a process other than the daemon asks for a shim through.
 ENSURE_API = "/api/routing/ensure"
+
+#: Daemon setting (minutes) after which a shim the config wants but nothing
+#: has used is retired; 0 turns idle stopping off. Read on every pass
+#: (:func:`idle_timeout`).
+IDLE_SETTING = "routing_shim_idle_minutes"
 
 
 def own_lifecycle(on: bool = True) -> None:
@@ -1615,6 +1629,50 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def idle_timeout(doc: Optional[dict] = None) -> float:
+    """Seconds of no request after which an unused shim the config wants is
+    retired. From ``daemon.routing_shim_idle_minutes`` (default in
+    ``store.DAEMON_DEFAULTS``); 0, or a value that is not a number, turns
+    idle stopping off."""
+    try:
+        minutes = float(store.daemon_config(doc).get(IDLE_SETTING) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, minutes * 60.0)
+
+
+def _idle_file(fp: str) -> Path:
+    """Marker for a fingerprint the daemon retired because it sat idle.
+
+    Kept on disk (not only in the daemon's memory) so a daemon restart does
+    not bring the shim back just because the config still names its provider:
+    it returns on the next :func:`ensure_shim` (a launch or the ensure API),
+    which clears the marker. Named ``*.idle`` so :func:`instances`' ``*.json``
+    scan does not mistake it for a shim record.
+    """
+    return state_dir() / f"{fp}.idle"
+
+
+def _idle_marked(fp: str) -> bool:
+    return _idle_file(fp).exists()
+
+
+def _mark_idle(fp: str, port: int, now: Optional[float] = None) -> None:
+    state_dir().mkdir(parents=True, exist_ok=True)
+    _write_atomic(
+        _idle_file(fp),
+        json.dumps({"fingerprint": fp, "port": port,
+                    "stopped_at": time.time() if now is None else now}),
+    )
+
+
+def _clear_idle(fp: str) -> None:
+    try:
+        _idle_file(fp).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def desired(doc: Optional[dict] = None) -> List[dict]:
     """The shims the config asks for on its own: for every provider whose
     Claude base URL goes through a shim (a ``routing`` block, a required
@@ -1668,13 +1726,17 @@ def reconcile(live_sessions, doc: Optional[dict] = None,
     """One pass of the daemon's shim upkeep: start what the config wants,
     retire what nothing needs.
 
-    A shim is kept while the config wants its fingerprint (:func:`desired`),
-    a user registered with :func:`add_user` is alive (a session in
-    ``live_sessions``, a pid still running), it has requests in flight, or it
-    was handed out within :data:`GRACE_S`. Anything else is retired. So a
-    config edit starts the new shim here and lets the old one go once the
-    sessions launched against it have ended. Returns what it did, for the
-    daemon log.
+    A shim is kept while a user registered with :func:`add_user` is alive
+    (a session in ``live_sessions``, a pid still running) or it has requests
+    in flight. A shim the config wants (:func:`desired`) is otherwise kept
+    until it has sat idle past :func:`idle_timeout` (when that is on and the
+    shim reports ``last_activity`` in its health answer); the pass then
+    retires it with :func:`retire` (``?when=idle``) and leaves an
+    :func:`_idle_file` marker so later passes do not restart it merely because
+    the config still wants it. :func:`ensure_shim` clears the marker and
+    starts it again on demand. A shim the config no longer wants is retired
+    at once once nothing needs it and it is past :data:`GRACE_S`. Returns
+    what it did, for the daemon log.
 
     ``live_sessions`` is a snapshot taken before the pass, and the launch
     path keeps registering users while it runs (ensuring a shim can take
@@ -1685,11 +1747,17 @@ def reconcile(live_sessions, doc: Optional[dict] = None,
     """
     now = time.time() if now is None else now
     live_sessions = set(live_sessions)
+    idle_s = idle_timeout(doc)
     started: List[str] = []
     errors: List[str] = []
     wanted = set()
     for want in desired(doc):
         wanted.add(want["fingerprint"])
+        if _idle_marked(want["fingerprint"]):
+            # Retired for idling earlier: the config still wanting it is
+            # exactly what the marker records; only an on-demand ensure
+            # (:func:`ensure_shim`) restarts it.
+            continue
         try:
             ensure_shim(want["upstream"], want["spec"], want["provider"])
             started.append(want["fingerprint"])
@@ -1698,10 +1766,17 @@ def reconcile(live_sessions, doc: Optional[dict] = None,
     with _LOCK:
         snapshot = _load_users()
     retired: List[str] = []
+    idle_stopped: List[str] = []
     seen_fps = set()
     for info in instances():
         port = str(info.get("port"))
         fp = info.get("fingerprint")
+        if info.get("stopping"):
+            # Already told to stop: a second request is noise, and it must
+            # not take the fingerprint's "first shim" slot -- a replacement
+            # started on demand while this one drains a stream would read as
+            # a duplicate and be retired once past the grace.
+            continue
         entry = snapshot.get(port) or {}
         sessions = [s for s in entry.get("sessions") or [] if s in live_sessions]
         pids = [p for p in entry.get("pids") or [] if _pid_alive(int(p))]
@@ -1709,8 +1784,16 @@ def reconcile(live_sessions, doc: Optional[dict] = None,
         # find the first one, so only its own users keep it.
         duplicate = fp in seen_fps
         seen_fps.add(fp)
-        if (fp in wanted and not duplicate) or sessions or pids or info.get("inflight"):
+        if sessions or pids or info.get("inflight"):
             continue
+        idle_candidate = False
+        if fp in wanted and not duplicate:
+            # The config wants this shim: keep it until it has sat unused past
+            # the idle timeout. A shim from an older build cannot say when it
+            # last carried a request, so it is kept as before.
+            if idle_s <= 0 or info.get("last_activity") is None:
+                continue
+            idle_candidate = True
         with _LOCK:
             # The last look: a user registered, or the shim handed out, since
             # the snapshot keeps it. Sent under the lock, so neither can slip
@@ -1721,6 +1804,25 @@ def reconcile(live_sessions, doc: Optional[dict] = None,
                 continue
             record = _read_json(_record_file(str(fp), int(info["port"])))
             if now - float(record.get("ensured") or 0) < GRACE_S:
+                continue
+            if idle_candidate:
+                # Ask the shim once more under the lock: a request that began
+                # since ``instances`` stamped the row keeps it up, and a shim
+                # already stopping is not sent a second request.
+                live = health(int(info["port"]))
+                if live is None or live.get("fingerprint") != fp:
+                    continue
+                if live.get("inflight") or live.get("stopping"):
+                    continue
+                last = live.get("last_activity")
+                if last is None or now - float(last) < idle_s:
+                    continue
+                probe = dict(live)
+                probe["port"] = int(info["port"])
+                if retire(probe):
+                    _mark_idle(str(fp), int(info["port"]), now)
+                    retired.append(f"{fp}:{port}")
+                    idle_stopped.append(f"{fp}:{port}")
                 continue
             if retire(info):
                 retired.append(f"{fp}:{port}")
@@ -1737,4 +1839,5 @@ def reconcile(live_sessions, doc: Optional[dict] = None,
                                 (("sessions", sessions), ("pids", pids)) if v}
         state_dir().mkdir(parents=True, exist_ok=True)
         _write_atomic(_users_file(), json.dumps(merged, indent=2, sort_keys=True))
-    return {"started": started, "retired": retired, "errors": errors}
+    return {"started": started, "retired": retired, "errors": errors,
+            "idle_stopped": idle_stopped}

@@ -7,11 +7,16 @@ rest once nothing needs them.
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import _wallclock
 from claude_launcher import daemon_client, routing, store
 from claude_launcher.daemon import shims as shims_mod
 
@@ -374,3 +379,335 @@ def test_a_shim_a_test_started_is_reaped_even_when_its_record_is_gone(owner, spa
     assert child.poll() is None
     spawned_shims.reap()
     assert child.poll() is not None
+
+
+# --------------------------------------------------------------------------- #
+# idle stop and on-demand start (claunch-k0cs6.2)
+# --------------------------------------------------------------------------- #
+def _daemon_set(**keys):
+    store.update(lambda doc: doc.setdefault("daemon", {}).update(keys))
+
+
+def _wait_gone(port: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and routing.health(port) is not None:
+        time.sleep(0.05)
+    return routing.health(port) is None
+
+
+def _wait_until(predicate, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return bool(predicate())
+
+
+class _Upstream:
+    """A throwaway loopback upstream: answers JSON, and holds a stream open
+    on ``/slow`` until the test releases it."""
+
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("content-length") or 0)
+                body = self.rfile.read(length) if length else b""
+                outer.requests.append((self.path, body))
+                if self.path.endswith("/slow"):
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.send_header("transfer-encoding", "chunked")
+                    self.end_headers()
+                    chunk = b"data: 0\n\n"
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                    outer.started.set()
+                    outer.release.wait(10)
+                    chunk = b"data: 1\n\n"
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                payload = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        host, port = self.server.server_address[:2]
+        return f"http://{host}:{port}/api/"
+
+    def close(self) -> None:
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def echo_upstream():
+    server = _Upstream()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+def _post(url: str, payload, timeout: float = 20):
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url, data=data, headers={"content-type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read()
+
+
+def test_the_shim_reports_its_last_request_and_health_probes_do_not_move_it(home, monkeypatch):
+    import asyncio
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher import routing_shim
+
+    clock = _wallclock.set_wall_clock(monkeypatch, routing_shim, start=1000.0)
+
+    async def run():
+        up = web.Application()
+        up.router.add_route(
+            "*", "/{tail:.*}", lambda request: web.json_response({"ok": True}))
+        async with TestServer(up) as upstream:
+            app = routing_shim.build_app(str(upstream.make_url("/")) + "api/", {}, "fp")
+            app["stop"] = asyncio.Event()
+            async with TestClient(TestServer(app)) as client:
+                first = (await (await client.get(routing.HEALTH_PATH)).json())["last_activity"]
+                assert first == 1000.0  # stamped when the shim started
+                clock.now = 1050.0
+                again = (await (await client.get(routing.HEALTH_PATH)).json())["last_activity"]
+                assert again == 1000.0  # health polling is not a request
+                clock.now = 1100.0
+                resp = await client.post("/v1/messages", json={"model": "m"})
+                assert resp.status == 200
+                after = (await (await client.get(routing.HEALTH_PATH)).json())["last_activity"]
+                assert after == 1100.0
+                # A status probe and a pending idle-only shutdown are not
+                # requests either.
+                clock.now = 1200.0
+                app["inflight"] = 1
+                await client.post(routing.SHUTDOWN_PATH + "?when=idle")
+                app["inflight"] = 0
+                pending = (await (await client.get(routing.HEALTH_PATH)).json())
+                assert pending["stopping"] is True
+                assert pending["last_activity"] == 1100.0
+
+    asyncio.run(run())
+
+
+def test_a_wanted_shim_idles_out_and_reconcile_does_not_restart_it_until_requested(owner):
+    _providers(a=_upstream("idle-a"))
+    _daemon_set(routing_shim_idle_minutes=0.01)  # 0.6 s
+    routing.reconcile([])
+    (shim,) = routing.instances()
+    fp, port = shim["fingerprint"], shim["port"]
+    assert shim["last_activity"] is not None
+
+    later = time.time() + routing.GRACE_S + 30
+    result = routing.reconcile([], now=later)
+    assert result["idle_stopped"] == [f"{fp}:{port}"]
+    assert result["retired"] == [f"{fp}:{port}"]
+    assert _wait_gone(port)
+    assert routing._idle_file(str(fp)).exists()
+
+    # The config still wants it, yet the next passes leave it down.
+    again = routing.reconcile([], now=later + 30)
+    assert again["started"] == [] and again["retired"] == []
+    assert routing.instances() == []
+
+    # A config change is a new fingerprint and does start its shim.
+    _providers(a=_upstream("idle-a2"))
+    changed = routing.reconcile([], now=later + 60)
+    assert changed["started"] == [routing.fingerprint(_upstream("idle-a2"), {})]
+    assert [i["upstream"] for i in routing.instances()] == [_upstream("idle-a2")]
+
+
+def test_an_idle_stopped_shim_starts_again_on_demand_and_serves_requests(owner, echo_upstream, monkeypatch):
+    _providers(a=echo_upstream.url)
+    _daemon_set(routing_shim_idle_minutes=0.01)
+    routing.reconcile([])
+    (first,) = routing.instances()
+    fp = first["fingerprint"]
+
+    routing.reconcile([], now=time.time() + routing.GRACE_S + 30)
+    assert _wait_gone(first["port"])
+    assert routing._idle_file(str(fp)).exists()
+
+    # The daemon's ensure API path a launch goes through.
+    url = shims_mod._ensure_for(
+        {"upstream": echo_upstream.url, "spec": {}, "pid": os.getpid()})
+    assert not routing._idle_file(str(fp)).exists()
+    live = routing.health(routing._port_of(url))
+    assert live is not None and live["fingerprint"] == fp
+    assert live["pid"] != first["pid"]
+
+    # The re-request is served right away.
+    status, body = _post(url + "v1/messages", {"model": "m"})
+    assert status == 200 and json.loads(body)["ok"] is True
+
+    # While the ensuring process lives the shim is not idle-stopped; once it
+    # is gone (and past the idle timeout) it goes again.
+    routing.reconcile([], now=time.time() + routing.GRACE_S + 60)
+    assert routing.health(routing._port_of(url)) is not None
+    monkeypatch.setattr(routing, "_pid_alive", lambda pid: False)
+    stopped = routing.reconcile([], now=time.time() + routing.GRACE_S + 120)
+    assert stopped["idle_stopped"] == [f"{fp}:{routing._port_of(url)}"]
+
+
+def test_idle_stop_keeps_a_live_session_and_live_process_in_use_shim_up(owner, monkeypatch):
+    _providers(a=_upstream("idle-c"))
+    _daemon_set(routing_shim_idle_minutes=0.01)
+    routing.reconcile([])
+    (shim,) = routing.instances()
+    port = shim["port"]
+    later = time.time() + routing.GRACE_S + 30
+
+    routing.add_user(port, session="s9")
+    assert routing.reconcile(["s9"], now=later)["retired"] == []
+    assert routing.health(port) is not None
+
+    routing.add_user(port, pid=os.getpid())
+    assert routing.reconcile([], now=later)["retired"] == []
+    assert routing.health(port) is not None
+
+    # Both the session and the process are gone: the shim idles out.
+    monkeypatch.setattr(routing, "_pid_alive", lambda pid: False)
+    result = routing.reconcile([], now=later)
+    assert result["idle_stopped"] == [f"{shim['fingerprint']}:{port}"]
+    assert _wait_gone(port)
+
+
+def test_health_polling_does_not_extend_the_idle_timer(owner):
+    _providers(a=_upstream("idle-d"))
+    _daemon_set(routing_shim_idle_minutes=0.01)
+    routing.reconcile([])
+    (shim,) = routing.instances()
+    first = routing.health(shim["port"])["last_activity"]
+    for _ in range(5):
+        assert routing.instances()  # the status view's health probe
+        time.sleep(0.02)
+    assert routing.health(shim["port"])["last_activity"] == first
+
+    # Even though health was polled just now, the last real request is old.
+    later = time.time() + routing.GRACE_S + 30
+    assert routing.reconcile([], now=later)["idle_stopped"]
+
+
+def test_idle_stop_is_off_when_the_setting_is_zero(owner):
+    _providers(a=_upstream("idle-e"))
+    _daemon_set(routing_shim_idle_minutes=0)
+    routing.reconcile([])
+    (shim,) = routing.instances()
+    result = routing.reconcile([], now=time.time() + routing.GRACE_S + 3600)
+    assert result["retired"] == []
+    assert routing.health(shim["port"]) is not None
+
+
+def test_idle_timeout_reads_the_daemon_setting(home):
+    assert routing.idle_timeout({}) == 600.0  # the default: 10 minutes
+    assert routing.idle_timeout({"daemon": {"routing_shim_idle_minutes": 0}}) == 0.0
+    assert routing.idle_timeout({"daemon": {"routing_shim_idle_minutes": 2}}) == 120.0
+    assert routing.idle_timeout({"daemon": {"routing_shim_idle_minutes": None}}) == 0.0
+    assert routing.idle_timeout({"daemon": {"routing_shim_idle_minutes": "no"}}) == 0.0
+
+
+def test_a_wanted_shim_that_cannot_report_its_last_request_is_not_idle_stopped(owner, monkeypatch):
+    _providers(a=_upstream("idle-f"))
+    _daemon_set(routing_shim_idle_minutes=0.01)
+    routing.reconcile([])
+    (shim,) = routing.instances()
+    old_build = {k: v for k, v in shim.items() if k != "last_activity"}
+    monkeypatch.setattr(routing, "instances", lambda: [dict(old_build)])
+    result = routing.reconcile([], now=time.time() + routing.GRACE_S + 30)
+    assert result["retired"] == []
+    assert routing.health(shim["port"]) is not None
+
+
+def test_an_in_flight_stream_keeps_its_shim_and_a_new_request_spins_a_fresh_one(owner, echo_upstream, monkeypatch):
+    """The critical path: no stream is cut by idle stop, and a request that
+    arrives while the old shim is still draining runs on a new shim without
+    colliding on the port."""
+    url = routing.ensure_shim(echo_upstream.url, {})
+    port = routing._port_of(url)
+    fp = routing.fingerprint(echo_upstream.url, {})
+    _daemon_set(routing_shim_idle_minutes=0.01)
+
+    box = {}
+
+    def stream():
+        req = urllib.request.Request(
+            url + "v1/slow", data=b'{"model":"m"}',
+            headers={"content-type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                box["status"] = resp.status
+                box["body"] = resp.read()
+        except Exception as exc:  # noqa: BLE001 - reported in the assertion
+            box["error"] = exc
+
+    reader = threading.Thread(target=stream, daemon=True)
+    reader.start()
+    assert echo_upstream.started.wait(10), "the stream never reached the upstream"
+    assert _wait_until(lambda: (routing.health(port) or {}).get("inflight") == 1)
+
+    # 1. reconcile leaves a shim with a request in flight alone.
+    later = time.time() + routing.GRACE_S + 30
+    assert routing.reconcile([], now=later)["retired"] == []
+    assert routing.health(port)["inflight"] == 1
+
+    # 2. Even a retire sent while the stream is in flight is only a request to
+    #    stop once idle: the shim stays up and the stream continues.
+    inflight_info = dict(routing.health(port), port=port)
+    assert routing.retire(inflight_info) is True
+    assert routing.health(port)["stopping"] is True
+    time.sleep(0.2)
+    assert routing.health(port) is not None
+
+    # 3. The shim is idle-stopped (as reconcile would leave it); a demand
+    #    arriving now starts a new shim on another port and clears the marker.
+    routing._mark_idle(fp, port)
+    url2 = routing.ensure_shim(echo_upstream.url, {})
+    port2 = routing._port_of(url2)
+    assert port2 != port
+    assert not routing._idle_file(fp).exists()
+    live2 = routing.health(port2)
+    assert live2 is not None and live2["fingerprint"] == fp
+    assert live2["pid"] != routing.health(port)["pid"]
+
+    # The new shim serves a request now, while the old stream is still running.
+    status, body = _post(url2 + "v1/messages", {"model": "m"})
+    assert status == 200 and json.loads(body)["ok"] is True
+
+    # 4. The old stream finishes intact and the old shim then exits.
+    echo_upstream.release.set()
+    reader.join(timeout=10)
+    assert "error" not in box, box
+    assert box["status"] == 200
+    assert box["body"] == b"data: 0\n\ndata: 1\n\n"
+    assert _wait_gone(port)
+
+    assert routing.health(port2) is not None
