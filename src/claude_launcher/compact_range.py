@@ -109,3 +109,23 @@ def with_range(env: Dict[str, str], value: Optional[Tuple[int, int]]) -> Dict[st
         lo, hi = value
         out[RANGE_ENV] = f"{int(lo)},{int(hi)}"
     return out
+
+
+def from_request(body) -> Tuple[bool, Optional[Tuple[int, int]]]:
+    """A request's ``range`` key (in the ``auto_compact`` body): whether it
+    was given, and the range it names (``None`` drops the session's own).
+
+    Raises :class:`ValueError` for a value that is not a usable range.
+    """
+    if not isinstance(body, dict) or "range" not in body:
+        return False, None
+    raw = body.get("range")
+    if raw is None:
+        return True, None
+    try:
+        value = parse(raw)
+    except RangeError as exc:
+        raise ValueError(str(exc)) from None
+    if value is None:
+        return True, None
+    return True, value

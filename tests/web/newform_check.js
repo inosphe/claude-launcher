@@ -151,7 +151,7 @@ check("the form's controls read in the new order", named(form.text), [
   // default already answers, not a property of the task text, so it sits
   // here rather than beside the task box it used to be fenced with.
   "borrow", "null_token", "resume", "fork", "score_goal", "window_keepwarm", "skip_permissions",
-  "auto_compact", "auto_compact_window", "enable_tool_search", "mcp_surface",
+  "auto_compact", "auto_compact_window", "auto_compact_range", "enable_tool_search", "mcp_surface",
   "codex_yolo", "codex_sandbox", "args",
   // worktree selection is a create-only checkout choice, after the runtime
   // fold so it is not mistaken for an inherited spawn row. The narrowing box
@@ -313,7 +313,7 @@ const claudeRuntime = block(
 );
 check("Claude keeps a separate runtime fieldset",
       named(claudeRuntime.text),
-      ["skip_permissions", "auto_compact", "auto_compact_window",
+      ["skip_permissions", "auto_compact", "auto_compact_window", "auto_compact_range",
        "enable_tool_search", "mcp_surface"]);
 check("Claude starts compacting automatically, at the profile's threshold",
       [/name="auto_compact" checked/.test(claudeRuntime.text),

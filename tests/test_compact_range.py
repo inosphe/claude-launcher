@@ -122,3 +122,31 @@ def test_compacts_once_until_activity_follows():
 def test_uses_the_one_hour_ttl():
     assert _decide(_view(age=3500.0, ttl=3600.0))
     assert _decide(_view(age=280.0, ttl=3600.0)) is None
+
+
+def test_from_request_reads_the_range_key():
+    assert compact_range.from_request({"enabled": True}) == (False, None)
+    assert compact_range.from_request({"range": None}) == (True, None)
+    assert compact_range.from_request({"range": [400000, 600000]}) == (True, (400000, 600000))
+    assert compact_range.from_request({"range": "400000,600000"}) == (True, (400000, 600000))
+    with pytest.raises(ValueError):
+        compact_range.from_request({"range": [600000, 400000]})
+
+
+def test_context_reading_carries_the_session_range(monkeypatch):
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import ctxsize
+
+    monkeypatch.setattr(ctxsize, "lineage_env_of", lambda sdef: {})
+    monkeypatch.setattr(ctxsize, "declared_context_window", lambda sdef: None)
+    sdef = SimpleNamespace(
+        harness="claude", env={compact_range.RANGE_ENV: "400000,600000"},
+        profile="", borrow="", null_token=False,
+    )
+    ctx = ctxsize.context_of(sdef, {"tokens": 1})
+    assert ctx["compact_window"] == 600000
+    assert ctx["compact_range"] == [400000, 600000]
+    sdef.env["DISABLE_AUTO_COMPACT"] = "1"
+    ctx = ctxsize.context_of(sdef, {"tokens": 1})
+    assert "compact_range" not in ctx and "compact_window" not in ctx

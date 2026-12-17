@@ -12183,6 +12183,17 @@ function ctxRailLine(s) {
       : " (CLAUDE_CODE_AUTO_COMPACT_WINDOW)";
     tick.title = `${winKind}: ${ctxShort(win)} tokens` + knob;
     bar.appendChild(tick);
+    /* The compaction range's min (claunch-iod34): past it an idle session
+       is sent /compact before its prompt cache expires. */
+    const range = c && Array.isArray(c.compact_range) ? c.compact_range : null;
+    if (range && range[0] > 0 && range[0] < win) {
+      const low = el("span", "rail-ctx-tick range-min");
+      low.style.left = ((range[0] / CTX_DOMAIN) * 100).toFixed(1) + "%";
+      low.title = `compact range min: ${ctxShort(range[0])} tokens — ` +
+        "past it, an idle session is sent /compact before its cache expires " +
+        "(CLAUNCH_COMPACT_RANGE)";
+      bar.appendChild(low);
+    }
   }
   const num = el("span", "rail-ctx" + (c ? "" : " unknown"),
                  c ? ctxShort(c.tokens) : "?");
@@ -19964,6 +19975,22 @@ function renderNewClaudeRuntime(f, harnessName, capabilities, parent = null) {
 const AUTO_COMPACT_OFF_ENV = "DISABLE_AUTO_COMPACT";
 const COMPACT_OFF_ENV = "DISABLE_COMPACT";
 const COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+/* The compaction range (claunch-iod34): "<min>,<max>". Its max wins over the
+   threshold at launch, and the daemon types /compact into an idle session
+   past min before its cache expires. Auto compact off wins over it. */
+const COMPACT_RANGE_ENV = "CLAUNCH_COMPACT_RANGE";
+
+/* "400000,600000" (or "[400000, 600000]") as [min, max], or null when the
+   text names no usable range (min < max, both positive). */
+function parseCompactRange(text) {
+  const raw = String(text == null ? "" : text).replace(/[\[\]()_\s]/g, "");
+  if (!raw) return null;
+  const parts = raw.split(/[,;]/);
+  if (parts.length !== 2) return null;
+  const [lo, hi] = parts.map(Number);
+  if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo <= 0 || hi <= 0) return null;
+  return lo < hi ? [lo, hi] : null;
+}
 
 /* Whether an env turns claude's automatic compaction off — the values claude
    reads as a set boolean switch. */
@@ -19997,7 +20024,14 @@ function newClaudeCompactEnv(f) {
   }
   const window = newCompactWindow(f);
   if (window) env[COMPACT_WINDOW_ENV] = String(window);
+  const range = newCompactRange(f);
+  if (range) env[COMPACT_RANGE_ENV] = range.join(",");
   return env;
+}
+
+/* The range typed into the form as [min, max], or null. */
+function newCompactRange(f) {
+  return f.auto_compact_range ? parseCompactRange(f.auto_compact_range.value) : null;
 }
 
 function renderNewClaudeCompact(f, harnessName, parent) {
@@ -20011,9 +20045,11 @@ function renderNewClaudeCompact(f, harnessName, parent) {
       f.auto_compact.checked = !envAutoCompactOff(env);
       const window = envCompactWindow(env);
       f.auto_compact_window.value = window ? String(window) : "";
+      const range = String(env[COMPACT_RANGE_ENV] || "");
+      if (f.auto_compact_range) f.auto_compact_range.value = range;
       f._claudeCompactFor = key;
       f._claudeCompactOriginal = {
-        enabled: f.auto_compact.checked, window,
+        enabled: f.auto_compact.checked, window, range,
       };
     }
   } else if (f._claudeCompactFor) {
@@ -20021,10 +20057,16 @@ function renderNewClaudeCompact(f, harnessName, parent) {
     // keeping the last parent's answer as this session's.
     f.auto_compact.checked = true;
     f.auto_compact_window.value = "";
+    if (f.auto_compact_range) f.auto_compact_range.value = "";
     f._claudeCompactFor = null;
   }
+  if (f.auto_compact_range) {
+    f.auto_compact_range.disabled =
+      f.auto_compact.disabled || !f.auto_compact.checked;
+  }
+  // A range's max wins over the threshold (claunch-iod34).
   f.auto_compact_window.disabled =
-    f.auto_compact.disabled || !f.auto_compact.checked;
+    f.auto_compact.disabled || !f.auto_compact.checked || !!newCompactRange(f);
   const hint = $("new-claude-compact-hint");
   if (!hint) return;
   const window = newCompactWindow(f);
@@ -20045,9 +20087,14 @@ function newClaudeCompactOverride(f) {
   if (!original || !f.auto_compact || f.auto_compact.disabled) return undefined;
   const enabled = !!f.auto_compact.checked;
   const window = enabled ? newCompactWindow(f) : 0;
+  const range = enabled ? newCompactRange(f) : null;
+  const rangeText = range ? range.join(",") : "";
+  const rangeSame = rangeText === String(original.range || "");
   if (enabled === original.enabled &&
-      (!enabled || window === original.window)) return undefined;
-  return { enabled, window: window || null };
+      (!enabled || (window === original.window && rangeSame))) return undefined;
+  const out = { enabled, window: window || null };
+  if (enabled && !rangeSame) out.range = range;
+  return out;
 }
 
 /* Claude Code's ENABLE_TOOL_SEARCH and claunch's CLAUNCH_MCP_SURFACE: the
@@ -22019,7 +22066,7 @@ $("new-session").addEventListener("change", (event) => {
 const SPAWN_INHERITS = ["profile", "harness", "model", "effort", "borrow", "null_token",
                         "project", "cwd",
                         "args", "resume", "fork", "skip_permissions",
-                        "auto_compact", "auto_compact_window", "enable_tool_search",
+                        "auto_compact", "auto_compact_window", "auto_compact_range", "enable_tool_search",
                         "mcp_surface", "codex_yolo", "codex_sandbox"];
 
 /* Of those, the rows that no longer live in the fold. They are still
@@ -22082,6 +22129,7 @@ function spawnUnlocked(report) {
     // and travel as `auto_compact` only once they differ from it.
     auto_compact: true,
     auto_compact_window: true,
+    auto_compact_range: true,
     // Ungated like auto_compact: one env switch, traveling as `tool_search`
     // only once the child answers for itself.
     enable_tool_search: true,
@@ -22273,7 +22321,8 @@ function syncSpawnMode() {
     };
     const runtimeVisible = (key) =>
       (key === "skip_permissions" || key === "auto_compact" ||
-       key === "auto_compact_window" || key === "enable_tool_search" ||
+       key === "auto_compact_window" || key === "auto_compact_range" ||
+       key === "enable_tool_search" ||
        key === "mcp_surface")
         ? panelVisible("new-claude-runtime") :
       (key === "codex_yolo" || key === "codex_sandbox")
@@ -71519,16 +71568,31 @@ function sessCompact(data) {
   windowInput.title = "tokens; empty returns to the profile's auto_compact_at";
   const windowLabel = el("label", null, "threshold (tokens) ");
   windowLabel.appendChild(windowInput);
+  const ownRange = String((s.env || {})[COMPACT_RANGE_ENV] || "");
+  const rangeInput = document.createElement("input");
+  rangeInput.type = "text";
+  rangeInput.placeholder = "min,max e.g. 400000,600000";
+  rangeInput.value = ownRange;
+  rangeInput.title = "compact at max while the cache is warm; past min, " +
+    "/compact before the cache expires. Empty returns to the profile's range";
+  const rangeLabel = el("label", null, "range (min,max) ");
+  rangeLabel.appendChild(rangeInput);
   const btn = el("button", "wf-btn option", "Apply and restart");
   const status = el("p", "wf-note hidden");
-  form.append(toggleLabel, windowLabel, btn, status);
+  form.append(toggleLabel, windowLabel, rangeLabel, btn, status);
 
   const say = (msg, cls) => {
     status.className = cls || "wf-note";
     status.textContent = msg;
   };
-  const sync = () => { windowInput.disabled = !toggle.checked; };
+  const sync = () => {
+    rangeInput.disabled = !toggle.checked;
+    // A range's max wins over the threshold, so the threshold is not an
+    // answer while one is typed.
+    windowInput.disabled = !toggle.checked || !!rangeInput.value.trim();
+  };
   toggle.addEventListener("change", sync);
+  rangeInput.addEventListener("input", sync);
   sync();
 
   btn.addEventListener("click", async () => {
@@ -71544,6 +71608,12 @@ function sessCompact(data) {
         return;
       }
     }
+    const rangeText = rangeInput.value.trim();
+    const range = rangeText ? parseCompactRange(rangeText) : null;
+    if (rangeText && !range) {
+      say("the range is two whole numbers, min below max: 400000,600000", "wf-warning");
+      return;
+    }
     btn.disabled = true;
     say("restarting… (stopping it, relaunching with the new setting)");
     let doc = {};
@@ -71554,7 +71624,10 @@ function sessCompact(data) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled, window }),
+          // `range` travels only when it changed, so an untouched row
+          // leaves the session's own range (or the profile's) as it is.
+          body: JSON.stringify(rangeText === ownRange.trim()
+            ? { enabled, window } : { enabled, window, range }),
         }
       );
       doc = await resp.json().catch(() => ({}));
@@ -73467,7 +73540,7 @@ function sessionFormConfig(mode) {
     "new-runtime", "new-worktree", "new-task", "new-beads", "new-thread"];
   const editable = ["project", "cwd", "name", "profile", "harness", "model", "effort",
     "mesh", "meshes", "handle", "role", "workflow", "context", "borrow", "null_token",
-    "resume", "fork", "skip_permissions", "auto_compact", "auto_compact_window",
+    "resume", "fork", "skip_permissions", "auto_compact", "auto_compact_window", "auto_compact_range",
     "enable_tool_search", "mcp_surface", "codex_yolo", "codex_sandbox", "args",
     "worktree_mode", "worktree_name", "worktree_existing", "worktree_session",
     "worktree_rebase", "worktree_from", "task", "note", "score_goal", "beads", "issue_text", "issue_filter", "issue", "pi_tool_*",

@@ -1117,6 +1117,12 @@ def context_of(sdef, reading: Optional[dict]) -> Optional[dict]:
     window = compact_window_of(sdef)
     if window:
         context["compact_window"] = window
+        # The compaction range's min (claunch-iod34): past it the keep-warm
+        # clock types /compact before the cache expires. Its max is the
+        # compact_window above.
+        rng = compact_range_of(sdef)
+        if rng is not None and rng[1] == window:
+            context["compact_range"] = [rng[0], rng[1]]
     # A harness that reports its own window (Codex) wins; otherwise the
     # spec's declared context_window draws the ceiling.
     if not context.get("model_context_window"):

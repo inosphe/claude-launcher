@@ -508,6 +508,13 @@ def check(
         child["env"] = auto_compact_mod.with_auto_compact(
             child["env"], enabled=enabled, window=window
         )
+        # The compaction range (claunch-iod34) rides the same body: given, it
+        # is the child's own range, and its max wins over ``window`` at spawn.
+        from . import compact_range
+
+        has_range, rng = compact_range.from_request(request["auto_compact"])
+        if has_range:
+            child["env"] = compact_range.with_range(child["env"], rng)
 
     if request.get("tool_search") is not None:
         # Ungated like auto_compact: one named key of the child's env (see
