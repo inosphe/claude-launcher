@@ -103,17 +103,21 @@ assert.strictEqual(bandOf['plan:p'], 'band:c-2');
 assert.strictEqual(bandOf['thread:t'], 'band:c-2');         // thread's issue branch
 assert.strictEqual(bandOf['pin:s1:c-2'], 'band:c-2');
 assert.strictEqual(bandOf['message:m'], 'band:c-2');
-assert.strictEqual(bandOf['issue:c-3'], 'band:c-3');
-assert.strictEqual(bandOf['issue:c-4'], 'band:c-3');        // nested child keeps the branch
+// a child-issue branch with no work of its own does not force a lane: its
+// issues stay in the epic band and flow along the time axis
+assert.strictEqual(bandOf['issue:c-3'], 'band:c-1');
+assert.strictEqual(bandOf['issue:c-4'], 'band:c-1');        // nested child follows its branch
 assert.strictEqual(bandOf['session:s2'], 'band:session:s2'); // no issue, no parent
 assert.deepStrictEqual(Array.from(lay.bands, b => b.key),
-  ['band:c-1', 'band:c-2', 'band:c-3', 'band:session:s2']);
+  ['band:c-1', 'band:c-2', 'band:session:s2']);
 assert.strictEqual(lay.bands[0].kind, 'root');
+assert.deepStrictEqual(Array.from(lay.bands[0].nodes),
+  ['epic:c-1', 'issue:c-4', 'issue:c-3']);
 assert.strictEqual(lay.bands[1].kind, 'issue');
 assert.strictEqual(lay.bands[1].label, 'c-2');
 assert.strictEqual(lay.bands[1].title, 'child 2');
 assert.strictEqual(lay.bands[1].nodes.length, 8);
-assert.strictEqual(lay.bands[3].kind, 'session');
+assert.strictEqual(lay.bands[2].kind, 'session');
 
 // edges: issue tree, dependency, work link, spawn, attachments
 const edgeSet = new Set(lay.edges.map(e => `${e.from}>${e.to}:${e.type}`));
@@ -169,7 +173,7 @@ const cyc = page.layoutRow({
   ],
 });
 assert.strictEqual(cyc.nodes.length, 3);
-assert.ok(cyc.bands.some(b => b.key === 'band:a' || b.key === 'band:b'));
+assert.strictEqual(cyc.bands.length, 1);   // a cyclic branch has no work, so it stays in the root band
 const scyc = page.layoutRow({
   id: 'session:p', kind: 'session', issue_id: null, title: 'cyc', issue_edges: [],
   events: [

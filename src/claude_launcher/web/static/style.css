@@ -15591,7 +15591,10 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .wb-progress-text { font-size: 11px; color: #8b949e; white-space: nowrap; }
 
 /* The time-flow canvas */
-.wb-flow { overflow-x: auto; overflow-y: hidden; border-top: 1px solid #21262d; padding: 0; }
+.wb-flow { overflow-x: auto; overflow-y: hidden; border-top: 1px solid #21262d; padding: 0; cursor: grab; }
+.wb-flow.dragging { cursor: grabbing; user-select: none; }
+.wb-flow.dragging .wb-node { cursor: grabbing; }
+.wb-flow.dragging .wb-band-label { pointer-events: none; }
 .wb-flow-inner { position: relative; min-width: 100%; }
 .wb-axis { position: absolute; top: 0; left: 0; right: 0; border-bottom: 1px solid #21262d; background: #0d1117; }
 .wb-tick {

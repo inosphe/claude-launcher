@@ -10,9 +10,11 @@
      messages, decisions waiting on the user and interest pins, plus a root
      node for the epic itself;
    - nodes sit in horizontal flow bands (lanes) grouped by related work: a
-     branch of the issue tree (a direct child of the epic and its descendants)
-     or a session lineage that has no issue branch. A session inherits its
-     spawn parent's band, so a spawned child stays in its parent's flow;
+     branch of the issue tree that carries work (a session, pin or thread in
+     its subtree), or a session lineage that has no issue branch. Child
+     issues whose branch has no work stay in the epic's own band and simply
+     flow along the time axis. A session inherits its spawn parent's band,
+     so a spawned child stays in its parent's flow;
    - edges draw the relations: the issue tree (parent-child), dependency
      edges (blocks, related), issue-to-session work links, session spawn
      parent to child, and session or issue to plan, thread, message, decision
@@ -148,12 +150,15 @@ globalThis.WorkboardPage = (() => {
 
      Columns run oldest to newest (the root node takes column 0 on an issue
      row). Every node has its own column, so nodes never overlap. A node's
-     band is its flow: the issue-tree branch (a direct child of the epic) it
-     belongs to, or its session lineage when no issue branch applies. A
-     session with linked issues takes the band of its first non-root issue
-     branch; otherwise it inherits its spawn parent's band; otherwise it
-     starts its own band keyed by the session name. Cyclic parent links do
-     not loop. */
+     band is its flow: the top-level issue-tree branch it belongs to when
+     that branch carries work (a session linked to an issue in it, a pin on
+     one, or a thread naming one), or its session lineage when no such
+     issue branch applies. Child issues of a branch without work stay in the
+     epic's own band, so a large flat list of child issues reads as one
+     smooth time line instead of one lane per issue. A session with linked
+     issues takes the band of its first non-root issue branch; otherwise it
+     inherits its spawn parent's band; otherwise it starts its own band
+     keyed by the session name. Cyclic parent links do not loop. */
   function layoutRow(row) {
     const events = (row && row.events) || [];
     const rowId = (row && row.id) || "";
@@ -178,7 +183,10 @@ globalThis.WorkboardPage = (() => {
       }
     }
 
-    function issueBand(iid) {
+    /* The top-level branch under the epic root that holds `iid`: the direct
+       child of the root on its parent chain (or `iid` itself when its parent
+       is unknown or in a cycle). */
+    function issueBranch(iid) {
       if (!rootId || iid === rootId) return rootId;
       let cur = iid;
       const seen = new Set();
@@ -190,6 +198,33 @@ globalThis.WorkboardPage = (() => {
         cur = p;
       }
       return cur || iid;
+    }
+
+    /* Only a branch that carries work of its own gets a band: a session
+       linked to an issue in it, a pin on one, or a thread naming one. Other
+       child issues stay in the epic's own band and simply flow along the
+       time axis instead of each forcing a lane of its own. */
+    const activeBranches = new Set();
+    const markBranch = (iid) => {
+      if (!rootId || !iid || iid === rootId || !issueIds.has(iid)) return;
+      activeBranches.add(issueBranch(iid));
+    };
+    for (const e of events) {
+      if (e.kind === "session") {
+        for (const iid of (Array.isArray(e.issues) ? e.issues : [])) markBranch(iid);
+      } else if (e.kind === "pin") {
+        if (e.pin_issue) markBranch(e.pin_issue);
+      } else if (e.kind === "thread") {
+        for (const iid of (Array.isArray(e.issues) ? e.issues : [])) markBranch(iid);
+      } else if (e.kind === "issue" && e.issue_id) {
+        // an issue is pure structure; its branch is activated by its work
+      }
+    }
+
+    function issueBand(iid) {
+      if (!rootId || iid === rootId) return rootId;
+      const branch = issueBranch(iid);
+      return activeBranches.has(branch) ? branch : rootId;
     }
 
     const sessionEvents = new Map();
@@ -801,6 +836,48 @@ globalThis.WorkboardPage = (() => {
       inner.appendChild(btn);
     }
     flow.appendChild(inner);
+
+    /* Drag the canvas to pan the time axis (mouse/pen; touch scrolls
+       natively). A drag past a few pixels does not count as a click on the
+       node under the pointer. */
+    let drag = null;
+    flow.addEventListener("pointerdown", (ev) => {
+      if (ev.pointerType === "touch" || ev.button !== 0) return;
+      drag = { x: ev.clientX, left: flow.scrollLeft, moved: false, id: ev.pointerId };
+      try { flow.setPointerCapture(ev.pointerId); } catch { /* not capturable */ }
+    });
+    flow.addEventListener("pointermove", (ev) => {
+      if (!drag || ev.pointerId !== drag.id) return;
+      const dx = ev.clientX - drag.x;
+      if (!drag.moved && Math.abs(dx) > 4) {
+        drag.moved = true;
+        flow.classList.add("dragging");
+      }
+      if (drag.moved) {
+        flow.scrollLeft = drag.left - dx;
+        ev.preventDefault();
+      }
+    });
+    const endDrag = (ev) => {
+      if (!drag || (ev && ev.pointerId !== drag.id)) return;
+      const moved = drag.moved;
+      drag = null;
+      flow.classList.remove("dragging");
+      if (moved) {
+        flow.dataset.dragged = "1";
+        setTimeout(() => { if (flow.dataset.dragged) delete flow.dataset.dragged; }, 0);
+      }
+    };
+    flow.addEventListener("pointerup", endDrag);
+    flow.addEventListener("pointercancel", endDrag);
+    flow.addEventListener("click", (ev) => {
+      if (flow.dataset.dragged === "1") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        delete flow.dataset.dragged;
+      }
+    }, true);
+
     if (flowScroll.has(row.id)) flow.scrollLeft = flowScroll.get(row.id) || 0;
     return flow;
   }
