@@ -3019,3 +3019,30 @@ def test_a_star_entry_sends_an_unnamed_workspace_there(tmp_path, repo):
     job = asyncio.run(run())
     assert _pool_refs(other) == [job["ref"]] and _pool_refs(bare) == []
     assert job["push"] == {"remote": "ncsoft", "url": str(other)}
+
+
+def test_a_star_that_is_not_origin_answers_a_workspace_with_no_name(tmp_path, repo):
+    """Review (s1433-bl): the plan and the default-remote fallbacks ask with
+    no workspace name; a ``*`` other than origin is what they get."""
+    clone, _ = repo
+    assert pool_scheduler.remote_of({"*": "upstream"}, None) == "upstream"
+    assert pool_scheduler.remote_of({"*": "upstream"}, "") == "upstream"
+    assert pool_scheduler.remote_of({"claunch": "ncsoft"}, None) == "origin"
+    rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft", "*": "upstream"})
+    assert rig.sched.remote_for(None) == "upstream"
+
+
+def test_the_default_branch_is_read_at_the_workspace_remote(tmp_path, repo):
+    """Review (s1433-bl): a baseline's commit is the tip of the workspace's
+    own remote, not of origin."""
+    clone, _ = repo
+    _second_remote(tmp_path, clone)
+    origin_tip = _git(clone, "rev-parse", "refs/remotes/origin/master")
+    _git(clone, "switch", "-q", "-c", "elsewhere")
+    other_tip = _commit(clone, "tests/test_other.py", "def test_o():\n    pass\n")
+    _git(clone, "push", "-q", "ncsoft", "HEAD:refs/heads/master")
+    _git(clone, "fetch", "-q", "ncsoft")
+    assert other_tip != origin_tip
+    rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft", "*": "origin"})
+    assert rig.sched.default_branch(rig.top, "claunch") == ("master", other_tip)
+    assert rig.sched.default_branch(rig.top, "shelter") == ("master", origin_tip)
