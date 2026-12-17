@@ -769,7 +769,22 @@ def _push(p: Plan, sha: str) -> None:
     from .local_sync import require_pr
     require_pr(p.repo, p.remote, p.branch, "push")
     # never forced: a rejected push means the remote moved after the fetch
+    _lfs_objects(p.repo, p.remote, sha, p.branch)
     git(p.repo, "push", "--quiet", p.remote, f"{sha}:refs/heads/{p.branch}")
+
+
+def _lfs_objects(repo: str, remote: str, sha: str, branch: str) -> None:
+    """Upload ``sha``'s LFS objects before its ref is pushed (claunch-r1mxf):
+    the pre-push hook skips objects of commits a tracking ref reaches, and may
+    not be installed at all. Raises :class:`SyncError`."""
+    from . import lfs_push
+    try:
+        lfs_push.ensure_objects(repo, remote, sha,
+                                base_refs=(f"refs/remotes/{remote}/{branch}",
+                                           f"refs/remotes/{remote}/HEAD"),
+                                timeout=lfs_push.upload_timeout(GIT_TIMEOUT))
+    except lfs_push.LfsPushError as exc:
+        raise SyncError(str(exc)) from None
 
 
 def execute(p: Plan, *, scratch: str) -> Result:
@@ -846,6 +861,7 @@ def publish_branch(repo: str, remote: str, branch: str, machine: str, *,
     target = shared_ref(machine, branch)
     from .local_sync import require_pr
     require_pr(repo, remote, target, "publish")
+    _lfs_objects(repo, remote, sha, target)
     args = ["push", "--quiet"]
     if force_with_lease:
         args.append(f"--force-with-lease=refs/heads/{target}")

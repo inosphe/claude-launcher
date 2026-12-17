@@ -356,6 +356,16 @@ def push(cwd: str, remote: str, sha: str, branch: str, *, force: bool = False) -
         raise PrError("push", str(exc)) from None
     if not remote:
         raise PrError("push", "no remote chosen")
+    # claunch-r1mxf: name the LFS objects -- the pre-push hook may not be
+    # installed in this checkout, and skips objects a tracking ref reaches
+    from . import lfs_push
+    try:
+        lfs_push.ensure_objects(cwd, remote, sha,
+                                base_refs=(f"refs/remotes/{remote}/{branch}",
+                                           f"refs/remotes/{remote}/HEAD"),
+                                timeout=lfs_push.upload_timeout(TIMEOUT))
+    except lfs_push.LfsPushError as exc:
+        raise PrError("push", str(exc)) from None
     argv = ["push"]
     if force:
         argv.append(f"--force-with-lease=refs/heads/{branch}")

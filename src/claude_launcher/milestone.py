@@ -56,8 +56,8 @@ import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
-from . import (commit_ref, planner_http, pool_setup, request_context, tls, workspec,
-               workspec_import)
+from . import (commit_ref, lfs_push, planner_http, pool_setup, request_context, tls,
+               workspec, workspec_import)
 
 #: A scope whose design waits on a question only a person answers.
 LABEL_DECISION = "decision-wait"
@@ -4179,8 +4179,17 @@ def publish(planner: dict, workdir: str, branch: str, *, sha: str = "",
     Refused before anything is pushed: ``master``/``main``, the planner's
     ``base_branch``, and its ``integration_branch`` unless ``integration`` --
     the scheduler's own publish of the integration branch, which is
-    fast-forward only. Answers ``{remote, branch, sha, ref, line}``; ``ref``
-    is the ``<sha> @ <remote>/<branch>`` pair the report carries."""
+    fast-forward only. Answers ``{remote, branch, sha, ref, line, lfs}``;
+    ``ref`` is the ``<sha> @ <remote>/<branch>`` pair the report carries.
+
+    LFS (claunch-r1mxf): the push runs with ``--no-verify``, so git-lfs's
+    pre-push hook never uploads anything. Before the ref is pushed,
+    :func:`lfs_push.ensure_objects` uploads the LFS objects of the files that
+    differ between the commit and its merge-base with ``<remote>/<branch>``
+    (else ``<remote>/<base_branch>``, else the whole tree); a failure there
+    pushes no ref. ``lfs`` carries ``{lfs, base, oids}`` -- the base used and
+    how many oids were named. An object present only in a commit between the
+    base and the tip (changed again before the tip) is not uploaded."""
     remote = (remote or _remote(planner)).strip()
     if not remote or remote.startswith("-"):
         raise MilestoneError(f"publish: {remote!r} is not a remote name")
@@ -4199,6 +4208,13 @@ def publish(planner: dict, workdir: str, branch: str, *, sha: str = "",
                              "scheduler publishes it (--integration)")
     full = _full(workdir, sha or "HEAD", "publish")
     spec = f"{full}:refs/heads/{name}" if integration else f"+{full}:refs/heads/{name}"
+    try:
+        lfs = lfs_push.ensure_objects(
+            workdir, remote, full,
+            base_refs=(f"refs/remotes/{remote}/{name}",
+                       *((f"refs/remotes/{remote}/{base}",) if base else ())))
+    except lfs_push.LfsPushError as exc:
+        raise MilestoneError(f"publish {name}: {exc}") from None
     push = _git(workdir, "push", "--no-verify", remote, spec, check=False)
     if push.returncode != 0:
         raise MilestoneError(f"git push {remote} {spec}: "
@@ -4207,7 +4223,7 @@ def publish(planner: dict, workdir: str, branch: str, *, sha: str = "",
     if code != commit_ref.CONFIRMED:
         raise MilestoneError("; ".join(lines))
     out = {"remote": remote, "branch": name, "sha": full,
-           "ref": f"{full} @ {remote}/{name}", "line": lines[0]}
+           "ref": f"{full} @ {remote}/{name}", "line": lines[0], "lfs": lfs}
     # claunch-0d6c2: a worker's scope push marks the scope as waiting for
     # integrate (scope/<id> branches only; never the integration publish).
     # The push is already confirmed: a failed label write is a warning, not
@@ -6150,6 +6166,14 @@ def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] 
     base, remote = str(planner.get("base_branch")), _remote(planner)
     pr = _last_pr(board, epic)
     if pr is None or (pr["closed"] and new_pr):
+        # claunch-r1mxf: the pre-push hook skips objects of commits a
+        # remote-tracking ref reaches, so name them (and fail before the ref)
+        try:
+            lfs_push.ensure_objects(worktree, remote, head,
+                                    base_refs=(f"refs/remotes/{remote}/{branch}",
+                                               f"refs/remotes/{remote}/{base}"))
+        except lfs_push.LfsPushError as exc:
+            raise MilestoneError(f"land {branch}: {exc}") from None
         _git(worktree, "push", "--quiet", remote, f"{head}:refs/heads/{branch}")
         url = forge.create(base=base, head=branch, title=f"milestone {name}: {branch}",
                            body=f"Milestone {name} ({epic}), integration HEAD {head}.\n"
