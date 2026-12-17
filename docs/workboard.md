@@ -17,6 +17,8 @@
   같은 행 안의 대기는 점선 `wait` 선으로 잇는다.
 - 에이전트 세션이 만들었지만 어느 행에도 속하지 않은 열린 일감은 그 세션의 이벤트에
   실려 흐름 그래프와 상세 카드 안에 표시한다.
+- 세션 집합 튜플의 서브셋을 후보 키로 두고 우선순위 지표로 고른 가상 그룹으로 에픽 행을
+  묶어 보여 준다. 그룹은 행을 대신하는 합성 행이 아니라 행 목록 위의 헤더다.
 
 claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·`#/context`는 여전히 이
 페이지를 연다.
@@ -147,6 +149,35 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 - `counts.waiting`(대기 중인 이슈 수), `counts.bottlenecks`, 보드 `counts.waiting_issues`·
   `counts.bottlenecks`.
 
+가상 세션 집합 그룹(`workboard.compute_groups`):
+
+- 에픽 행마다 `S_i` 세션 집합을 출처별로 모은다. `creator`는 루트와 하위 일감의
+  `created_by` 가운데 에이전트 세션, `thread`는 그 행의 일감을 가리키는 스레드(없으면
+  소유 세션이 속한 행)의 구성원(`ThreadStore.work_threads`의 `participants`: 소유 세션 +
+  guests + work report 항목 `sessions`), `working`은 기존 행 연결로 계산하는
+  `row_sessions`다. `union`은 셋의 합집합이다. `user`·`system`·`operator:*`와 빈 이름은
+  뺀다.
+- 후보 키는 `S_i`의 비어 있지 않은 부분집합 가운데 크기가 `GROUP_SUBSET_LIMIT`(4) 이하인
+  것과 `S_i` 전체다. 순서 없는 튜플 `tuple(sorted(...))`로 정규화한다. 후보가 되는 행
+  집합 `G_T`는 `T ⊆ S_i`인 행이며 2개 이상이어야 한다. `min_purity`가 0보다 크면
+  `|T| / |S_i| < min_purity`인 행을 `G_T`에서 뺀다.
+- 후보 우선순위는 `explained = Σ_{i∈G_T} |T| / |S_i|` → `|G_T|` → `|T|` →
+  `source_rank` → `T`의 사전식 오름차순이다. `source_rank`는 키의 각 세션에 대해 생성과
+  쓰레드 양쪽이면 3, 생성만이면 2, 쓰레드만이면 1, 작업만이면 0을 주고 구성원 전체의
+  최댓값을 세션별로 구한 뒤 평균낸 값이다.
+- 높은 후보부터 꺼내 아직 배정되지 않은 구성원이 2개 이상이면 그 전원을 그룹에 배정한다.
+  한 행은 한 그룹에만 속하고, 배정되지 않은 행은 단독 행이다.
+- `mode`는 `creator`·`thread`·`working`·`union`, 기본 `auto`다. `auto`는 네 출처 각각을
+  계산해 `(배정된 행 수, explained 합, 평균 purity, -그룹 수)`가 가장 높은 출처를 고른다.
+  같으면 `GROUP_MODES` 순서에서 앞선 출처가 이긴다.
+- 응답: 각 행의 `group`은 `{id, key, sessions, source, purity}` 또는 `null`이고, 보드의
+  `groups`는 `{id, key, sessions, source, row_ids, explained, purity, source_rank, counts,
+  pinned, last_activity_at}` 목록이다(`counts`는 행 수·고정·결정 대기·실행·작업 중·대기·
+  병목 합). 그룹 정렬은 구성원 고정 여부 → 결정 대기 합 → 실행 세션 합 → 최근 활동 →
+  id 순이다. 보드 `counts.groups`가 그룹 수이고, `grouping`은 `{requested, selected,
+  min_purity, metrics}`다. `GET /api/workboard`는 `?group=auto|creator|thread|working|union`
+  과 `?purity=0..1`을 받는다.
+
 ## 5. interest pin
 
 세션은 어떤 일감의 진행에 자신이 기여하지만 그 일감이 `sdef.issue`가 아닐 때, 그 일감에
@@ -166,8 +197,10 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
 
 ## 6. 화면 (`web/static/workboard-page.js`)
 
-- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기·대기·병목),
-  프로젝트 선택, 표시 기준 선택, 최신 기간 선택, 기준 설명, 새로 읽기 버튼, 기준 시각.
+- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기·대기·병목·그룹),
+  프로젝트 선택, 표시 기준 선택, 그룹 방식 선택(자동·생성 세션·쓰레드 구성원·작업 세션·
+  합집합), 최신 기간 선택, 기준 설명, 새로 읽기 버튼, 기준 시각. 그룹 방식을 바꾸면
+  `?group=`으로 다시 읽는다.
 - 행 필터(`FILTER_MODES`, 페이지 상태이며 다시 읽지 않고 즉시 적용):
   - `focus`(기본): 최신 또는 롱테일.
   - `recent`: 최신만. `last_activity_at`이 최근 `recentDays`일 이내(기본 7일, 1·3·7·14·30일
@@ -188,6 +221,14 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
   노드에는 「만든 일감 N」 배지가 붙고, 세션 이벤트 카드는 「만든 미할당 일감 N」 목록
   (상태·id 링크·우선순위·종류·제목 링크·담당·생성 경과 시간)을 보여 준다. 노드를 누르면
   상세 패널에 그 일감 카드(제목 링크, 상태·우선순위·상세, 만든 세션)가 열린다.
+- 가상 그룹 헤더(`arrangeGroups`, `groupHead`): 행 필터를 통과한 행을 `row.group.id`로
+  묶고, 같은 그룹의 표시 행이 2개 이상일 때만 그룹 헤더를 그린다. 그룹 헤더는 첫 표시
+  행 자리에 놓이고 구성원 행들은 그 뒤에 행 순서대로 이어진다. 표시 행이 1개만 남은
+  그룹의 행은 헤더 없이 단독으로 표시한다. 헤더에는 접기·펴기 버튼, 세션 이름 칩
+  링크(최대 4개와 `+N`), 출처 배지(`생성`·`쓰레드`·`작업`·`합집합`), 표시 행 기준 합계
+  (일감·고정·결정·정리·실행·작업 중·대기·병목), 대표성(`purity` 백분율), 최근 활동
+  시각이 붙는다. 접은 그룹은 헤더만 남기고 구성원 행을 숨긴다. 접기 상태는 페이지
+  메모리에만 두고 그룹 방식을 바꾸면 초기화한다.
 - 행 머리: 일감 id 링크(또는 세션 루트 링크), `pin` 표시, 결정 수 배지, 병목 배지, 제목,
   상태·종류·우선순위·프로젝트·세션 수·대기 수·최종 활동, 하위 일감 진행 막대, 병목 일감
   id 목록.

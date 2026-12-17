@@ -15569,6 +15569,19 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .wb-attention-name { font-weight: 600; }
 .wb-attention-row { color: #d2a8ff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 .wb-rows { border: 1px solid #30363d; border-radius: 8px; background: #0d1117; overflow: hidden; }
+.wb-group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 10px; background: #12161d; border-top: 2px solid #30363d; border-bottom: 1px solid #30363d; font-size: 12px; }
+.wb-group-head:first-child { border-top: 0; }
+.wb-group-head.collapsed { border-bottom-color: #21262d; }
+.wb-group-toggle { border: 1px solid #30363d; border-radius: 4px; background: #161b22; color: #c9d1d9; cursor: pointer; font-size: 11px; line-height: 1; padding: 2px 5px; }
+.wb-group-toggle:hover { border-color: #58a6ff; color: #58a6ff; }
+.wb-group-sessions { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; }
+.wb-group-session { color: #79c0ff; text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; padding: 0 5px; border-radius: 8px; background: #1f3a5f; }
+.wb-group-session:hover { text-decoration: underline; }
+.wb-group-source { font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 8px; background: #3a2508; color: #f0883e; }
+.wb-group-source.src-thread { background: #1f3a5f; color: #79c0ff; }
+.wb-group-source.src-working { background: #21262d; color: #8b949e; }
+.wb-group-counts { color: #c9d1d9; }
+.wb-group-purity { color: #8b949e; font-size: 11px; }
 .wb-row { border-bottom: 1px solid #21262d; }
 .wb-row:last-child { border-bottom: 0; }
 .wb-row:hover { background: #0f1520; }
