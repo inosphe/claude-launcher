@@ -31,6 +31,13 @@
    page opens. */
 globalThis.WorkboardPage = (() => {
   const POLL_MS = 15000;
+  const RETRY_MS = 5000;
+  /* The board read is a large answer (every open row and its events) and is
+     built from all the daemon's records at once; on a loaded daemon it can
+     take seconds, and the shared api() deadline (30 s) showed "signal is
+     aborted without reason". This read gets its own longer deadline and is
+     sent alone (noBatch) so it does not queue behind other screen reads. */
+  const REQUEST_TIMEOUT_MS = 120000;
 
   /* Canvas geometry (px). */
   const COL_W = 216;
@@ -1029,26 +1036,45 @@ globalThis.WorkboardPage = (() => {
     }
   }
 
+  /* One board read with its own deadline. `signal` is passed so api() keeps
+     the deadline here instead of its shared 30 s abort, and skips the urgent
+     control-socket path (which has its own 15 s limit and falls back to the
+     shared deadline). */
+  async function fetchBoard(path) {
+    if (typeof AbortController !== "function") return api(path, { noBatch: true });
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      ctrl.abort(new Error(`작업 보드 읽기 시간 초과 (${REQUEST_TIMEOUT_MS / 1000}초)`));
+    }, REQUEST_TIMEOUT_MS);
+    try {
+      return await api(path, { noBatch: true, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function load() {
     const host = view();
     if (!host || host.classList.contains("hidden")) return;
     const seq = ++sequence;
     loading = true; render();
+    let retry = false;
     try {
       const q = project ? `?project=${encodeURIComponent(project)}` : "";
-      const response = await api(`/api/workboard${q}`);
+      const response = await fetchBoard(`/api/workboard${q}`);
       const body = await response.json();
       if (seq !== sequence) return;
       if (!response.ok) throw Error(body.error || `HTTP ${response.status}`);
       data = body; error = "";
     } catch (exc) {
       if (seq !== sequence) return;
+      retry = true;
       error = String(exc.message || exc);
     } finally {
       if (seq === sequence) {
         loading = false; render();
         if (pollTimer) clearTimeout(pollTimer);
-        pollTimer = setTimeout(load, POLL_MS);
+        pollTimer = setTimeout(load, retry ? RETRY_MS : POLL_MS);
       }
     }
   }
