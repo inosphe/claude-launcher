@@ -92,32 +92,52 @@ assert.strictEqual(lay.nodes.find(n => n.key === 'gate:g').col, 7);
 // every node has its own column
 assert.strictEqual(new Set(lay.nodes.map(n => n.col)).size, lay.nodes.length);
 
-// bands: the root first, then the issue-tree branches and session lineages
+// bands: the epic root band first, then one flow band per session lineage.
+// Child issues do not make lanes; they join the band of the session that
+// worked them, and unworked issues stay in the epic band along the time axis.
 const bandOf = Object.fromEntries(lay.nodes.map(n => [n.key, n.band]));
 assert.strictEqual(bandOf['epic:c-1'], 'band:c-1');
-assert.strictEqual(bandOf['issue:c-2'], 'band:c-2');
-assert.strictEqual(bandOf['session:s1'], 'band:c-2');       // linked issue branch
-assert.strictEqual(bandOf['session:s1-a'], 'band:c-2');     // inherits spawn parent
-assert.strictEqual(bandOf['gate:g'], 'band:c-2');           // follows its session
-assert.strictEqual(bandOf['plan:p'], 'band:c-2');
-assert.strictEqual(bandOf['thread:t'], 'band:c-2');         // thread's issue branch
-assert.strictEqual(bandOf['pin:s1:c-2'], 'band:c-2');
-assert.strictEqual(bandOf['message:m'], 'band:c-2');
-// a child-issue branch with no work of its own does not force a lane: its
-// issues stay in the epic band and flow along the time axis
-assert.strictEqual(bandOf['issue:c-3'], 'band:c-1');
-assert.strictEqual(bandOf['issue:c-4'], 'band:c-1');        // nested child follows its branch
+assert.strictEqual(bandOf['issue:c-2'], 'band:session:s1');  // worked by s1
+assert.strictEqual(bandOf['session:s1'], 'band:session:s1');
+assert.strictEqual(bandOf['session:s1-a'], 'band:session:s1'); // inherits spawn parent
+assert.strictEqual(bandOf['gate:g'], 'band:session:s1');    // follows its session
+assert.strictEqual(bandOf['plan:p'], 'band:session:s1');
+assert.strictEqual(bandOf['thread:t'], 'band:session:s1');
+assert.strictEqual(bandOf['pin:s1:c-2'], 'band:session:s1');
+assert.strictEqual(bandOf['message:m'], 'band:session:s1');
+assert.strictEqual(bandOf['issue:c-3'], 'band:c-1');        // no work: epic band
+assert.strictEqual(bandOf['issue:c-4'], 'band:c-1');        // nested child with no work
 assert.strictEqual(bandOf['session:s2'], 'band:session:s2'); // no issue, no parent
 assert.deepStrictEqual(Array.from(lay.bands, b => b.key),
-  ['band:c-1', 'band:c-2', 'band:session:s2']);
+  ['band:c-1', 'band:session:s1', 'band:session:s2']);
 assert.strictEqual(lay.bands[0].kind, 'root');
 assert.deepStrictEqual(Array.from(lay.bands[0].nodes),
   ['epic:c-1', 'issue:c-4', 'issue:c-3']);
-assert.strictEqual(lay.bands[1].kind, 'issue');
-assert.strictEqual(lay.bands[1].label, 'c-2');
-assert.strictEqual(lay.bands[1].title, 'child 2');
+assert.strictEqual(lay.bands[1].kind, 'session');
+assert.strictEqual(lay.bands[1].label, 's1');
 assert.strictEqual(lay.bands[1].nodes.length, 8);
 assert.strictEqual(lay.bands[2].kind, 'session');
+
+// one session assigned to many flat child issues makes one band, not a lane
+// per issue (the staircase case)
+const flat = page.layoutRow({
+  id: 'e-1', kind: 'epic', issue_id: 'e-1', title: 'epic', issue: { id: 'e-1', updated_at: 1 },
+  issue_edges: [
+    { from: 'k-1', to: 'e-1', type: 'parent-child' },
+    { from: 'k-2', to: 'e-1', type: 'parent-child' },
+    { from: 'k-3', to: 'e-1', type: 'parent-child' },
+  ],
+  events: [
+    ev({ id: 'issue:k-1', kind: 'issue', issue_id: 'k-1', parent_issue: 'e-1', assignee: 'w', at: 2 }),
+    ev({ id: 'issue:k-2', kind: 'issue', issue_id: 'k-2', parent_issue: 'e-1', assignee: 'w', at: 3 }),
+    ev({ id: 'issue:k-3', kind: 'issue', issue_id: 'k-3', parent_issue: 'e-1', assignee: 'w', at: 4 }),
+    ev({ id: 'session:w', kind: 'session', session: 'w', issues: ['k-1', 'k-2', 'k-3'], at: 5 }),
+  ],
+});
+assert.deepStrictEqual(Array.from(flat.bands, b => b.key), ['band:e-1', 'band:session:w']);
+assert.deepStrictEqual(Array.from(flat.bands[1].nodes),
+  ['issue:k-1', 'issue:k-2', 'issue:k-3', 'session:w']);
+assert.strictEqual(flat.bands[0].nodes.length, 1);
 
 // edges: issue tree, dependency, work link, spawn, attachments
 const edgeSet = new Set(lay.edges.map(e => `${e.from}>${e.to}:${e.type}`));

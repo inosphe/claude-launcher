@@ -9,12 +9,13 @@
    - every event is a node: child issues, sessions, plans, threads, mesh
      messages, decisions waiting on the user and interest pins, plus a root
      node for the epic itself;
-   - nodes sit in horizontal flow bands (lanes) grouped by related work: a
-     branch of the issue tree that carries work (a session, pin or thread in
-     its subtree), or a session lineage that has no issue branch. Child
-     issues whose branch has no work stay in the epic's own band and simply
-     flow along the time axis. A session inherits its spawn parent's band,
-     so a spawned child stays in its parent's flow;
+   - nodes sit in horizontal flow bands (lanes): the epic's own band (the
+     root node and issues no session worked) and one band per session
+     lineage (a root session and the sessions it spawned). Child issues do
+     not force lanes of their own; an issue joins the band of the session
+     that worked it (assignee, then linked sessions, then its parent issue's
+     band), so many child issues handled by one session read as one smooth
+     time line;
    - edges draw the relations: the issue tree (parent-child), dependency
      edges (blocks, related), issue-to-session work links, session spawn
      parent to child, and session or issue to plan, thread, message, decision
@@ -150,15 +151,13 @@ globalThis.WorkboardPage = (() => {
 
      Columns run oldest to newest (the root node takes column 0 on an issue
      row). Every node has its own column, so nodes never overlap. A node's
-     band is its flow: the top-level issue-tree branch it belongs to when
-     that branch carries work (a session linked to an issue in it, a pin on
-     one, or a thread naming one), or its session lineage when no such
-     issue branch applies. Child issues of a branch without work stay in the
-     epic's own band, so a large flat list of child issues reads as one
-     smooth time line instead of one lane per issue. A session with linked
-     issues takes the band of its first non-root issue branch; otherwise it
-     inherits its spawn parent's band; otherwise it starts its own band
-     keyed by the session name. Cyclic parent links do not loop. */
+     band is its flow: a session lineage (all sessions sharing a spawn
+     root) or the epic's own band. An issue joins the band of the session
+     that worked it: its assignee when that is a session in the row, else
+     its first linked session, else its parent issue's band, else the epic
+     band. Attachments (plan, decisions, pin, thread, message) follow their
+     session; a thread with no session follows its issue. Cyclic parent
+     links do not loop. */
   function layoutRow(row) {
     const events = (row && row.events) || [];
     const rowId = (row && row.id) || "";
@@ -183,50 +182,6 @@ globalThis.WorkboardPage = (() => {
       }
     }
 
-    /* The top-level branch under the epic root that holds `iid`: the direct
-       child of the root on its parent chain (or `iid` itself when its parent
-       is unknown or in a cycle). */
-    function issueBranch(iid) {
-      if (!rootId || iid === rootId) return rootId;
-      let cur = iid;
-      const seen = new Set();
-      while (cur && cur !== rootId && !seen.has(cur)) {
-        seen.add(cur);
-        const p = parentOf.get(cur);
-        if (!p || !issueIds.has(p)) break;
-        if (p === rootId) return cur;
-        cur = p;
-      }
-      return cur || iid;
-    }
-
-    /* Only a branch that carries work of its own gets a band: a session
-       linked to an issue in it, a pin on one, or a thread naming one. Other
-       child issues stay in the epic's own band and simply flow along the
-       time axis instead of each forcing a lane of its own. */
-    const activeBranches = new Set();
-    const markBranch = (iid) => {
-      if (!rootId || !iid || iid === rootId || !issueIds.has(iid)) return;
-      activeBranches.add(issueBranch(iid));
-    };
-    for (const e of events) {
-      if (e.kind === "session") {
-        for (const iid of (Array.isArray(e.issues) ? e.issues : [])) markBranch(iid);
-      } else if (e.kind === "pin") {
-        if (e.pin_issue) markBranch(e.pin_issue);
-      } else if (e.kind === "thread") {
-        for (const iid of (Array.isArray(e.issues) ? e.issues : [])) markBranch(iid);
-      } else if (e.kind === "issue" && e.issue_id) {
-        // an issue is pure structure; its branch is activated by its work
-      }
-    }
-
-    function issueBand(iid) {
-      if (!rootId || iid === rootId) return rootId;
-      const branch = issueBranch(iid);
-      return activeBranches.has(branch) ? branch : rootId;
-    }
-
     const sessionEvents = new Map();
     for (const e of events) {
       if (e.kind === "session" && e.session && !sessionEvents.has(e.session)) {
@@ -245,52 +200,96 @@ globalThis.WorkboardPage = (() => {
     }
     const rootBandKey = rootId ? `band:${rootId}` : `band:session:${sessionRoot || ""}`;
 
-    const bandCache = new Map();
-    const resolving = new Set();
-    function issueBandKey(iid) {
-      return `band:${issueBand(iid)}`;
-    }
-    function sessionBand(name) {
-      if (!name) return rootBandKey;
-      if (bandCache.has(name)) return bandCache.get(name);
-      const e = sessionEvents.get(name);
-      if (!e) return rootBandKey;
-      if (resolving.has(name)) return `band:session:${name}`;
-      resolving.add(name);
-      let out = null;
-      const linked = [];
-      const list = Array.isArray(e.issues) ? e.issues : [];
-      for (const iid of list) if (issueIds.has(iid) && !linked.includes(iid)) linked.push(iid);
-      const nonRoot = linked.filter((iid) => iid !== rootId);
-      if (nonRoot.length) out = issueBandKey(nonRoot[0]);
-      else if (linked.length) out = rootBandKey;
-      if (!out) {
-        if (e.parent && e.parent !== name && sessionEvents.has(e.parent)) {
-          out = sessionBand(e.parent);
-        } else {
-          out = `band:session:${name}`;
-        }
+    /* The root of a session's spawn lineage inside this row: the topmost
+       spawn ancestor present in the row, or the session itself. A cyclic
+       parent chain resolves to the smallest name in the cycle, so every
+       member lands in the same band. */
+    const lineageCache = new Map();
+    function lineageRoot(name) {
+      if (lineageCache.has(name)) return lineageCache.get(name);
+      const seen = new Set();
+      const chain = [];
+      let cur = name;
+      let out = name;
+      let ended = false;
+      for (;;) {
+        if (!sessionEvents.has(cur) || seen.has(cur)) break;
+        seen.add(cur);
+        chain.push(cur);
+        const p = sessionEvents.get(cur).parent;
+        if (!p || p === cur || !sessionEvents.has(p)) { out = cur; ended = true; break; }
+        cur = p;
       }
-      resolving.delete(name);
+      if (!ended) out = chain.length ? chain.slice().sort()[0] : name;
+      for (const member of chain) lineageCache.set(member, out);
+      lineageCache.set(name, out);
+      return out;
+    }
+
+    /* A flow band is a session lineage: a root session and the sessions it
+       spawned. Child issues do not create lanes of their own; an issue joins
+       the band of the session that works it (its assignee, else one of its
+       linked sessions, else its parent issue's band), and an issue nobody
+       works stays in the epic's own band along the time axis. */
+    const bandCache = new Map();
+    function sessionBand(name) {
+      if (!name || !sessionEvents.has(name)) return rootBandKey;
+      if (bandCache.has(name)) return bandCache.get(name);
+      const out = `band:session:${lineageRoot(name)}`;
       bandCache.set(name, out);
       return out;
     }
 
+    const issueBandCache = new Map();
+    const issueBandResolving = new Set();
+    function directSessionOf(iid) {
+      const ie = issueEvents.get(iid);
+      if (ie) {
+        if (ie.assignee && sessionEvents.has(ie.assignee)) return ie.assignee;
+        for (const s of (Array.isArray(ie.sessions) ? ie.sessions : [])) {
+          if (sessionEvents.has(s)) return s;
+        }
+      }
+      for (const [name, se] of sessionEvents) {
+        if (Array.isArray(se.issues) && se.issues.includes(iid)) return name;
+      }
+      return null;
+    }
+    function issueBandOf(iid) {
+      if (!rootId || iid === rootId) return rootBandKey;
+      if (issueBandCache.has(iid)) return issueBandCache.get(iid);
+      if (issueBandResolving.has(iid)) return rootBandKey;
+      issueBandResolving.add(iid);
+      let out = null;
+      const s = directSessionOf(iid);
+      if (s) out = sessionBand(s);
+      else {
+        const p = parentOf.get(iid);
+        if (p && p !== iid && issueIds.has(p)) out = issueBandOf(p);
+      }
+      if (!out) out = rootBandKey;
+      issueBandResolving.delete(iid);
+      issueBandCache.set(iid, out);
+      return out;
+    }
+
     function eventBand(e) {
-      if (e.kind === "issue" && e.issue_id) return issueBandKey(e.issue_id);
+      if (e.kind === "issue" && e.issue_id) return issueBandOf(e.issue_id);
       if (e.kind === "session") return sessionBand(e.session);
       if (e.kind === "thread") {
-        const issues = Array.isArray(e.issues) ? e.issues.filter((iid) => issueIds.has(iid)) : [];
-        const nonRoot = issues.filter((iid) => iid !== rootId);
-        if (nonRoot.length) return issueBandKey(nonRoot[0]);
-        if (issues.length) return rootBandKey;
         if (e.session && sessionEvents.has(e.session)) return sessionBand(e.session);
+        const issues = Array.isArray(e.issues)
+          ? e.issues.filter((iid) => issueIds.has(iid) && iid !== rootId) : [];
+        if (issues.length) return issueBandOf(issues[0]);
         return rootBandKey;
       }
       if (e.kind === "message" && Array.isArray(e.sessions)) {
         for (const name of e.sessions) {
           if (sessionEvents.has(name)) return sessionBand(name);
         }
+      }
+      if (e.kind === "pin" && !(e.session && sessionEvents.has(e.session)) && e.pin_issue) {
+        return issueBandOf(e.pin_issue);
       }
       if (e.session && sessionEvents.has(e.session)) return sessionBand(e.session);
       return rootBandKey;
@@ -354,19 +353,11 @@ globalThis.WorkboardPage = (() => {
       b.nodes.push(n.key);
       if (n.col < b.minCol) b.minCol = n.col;
       if (b.kind === "flow") {
-        if (n.band.startsWith("band:session:")) {
-          b.kind = "session";
-          const name = n.band.slice("band:session:".length);
-          b.label = name;
-          const se = sessionEvents.get(name);
-          b.title = (se && se.detail) || name;
-        } else {
-          const iid = n.band.slice("band:".length);
-          b.kind = "issue";
-          b.label = iid;
-          const ie = issueEvents.get(iid);
-          b.title = (ie && ie.title) || iid;
-        }
+        b.kind = "session";
+        const name = n.band.startsWith("band:session:") ? n.band.slice("band:session:".length) : n.band;
+        b.label = name;
+        const se = sessionEvents.get(name);
+        b.title = (se && se.detail) || name;
       }
     }
     const bands = Array.from(bandMap.values()).sort((a, b) => {
