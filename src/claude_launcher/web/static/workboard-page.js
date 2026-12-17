@@ -1,36 +1,50 @@
-/* The work board (#/work, claunch-7oy1d): the 2-D matrix of open top-level
-   beads issues (epics) and their progress events.
+/* The work board (#/work, claunch-7oy1d): a time-flow graph of open
+   top-level beads issues (epics) and their progress events.
 
    One read, GET /api/workboard (daemon/workboard.py), built on demand from
-   the daemon's own records. The page draws:
+   the daemon's own records. Each row is an epic (or a session tree when the
+   work has no issue). Inside a row the page draws a horizontal flow canvas
+   where time runs left to right (the newest is on the right):
 
-   - one row per epic (or per session tree when the work has no issue), the
-     left cell naming the issue, its status, the session counts and the
-     child-issue progress bar;
-   - the right side split into fixed columns, each carrying the row's
-     ``events`` of that kind: decisions waiting on the user (gates, nudges,
-     asks, QA, spawn/kill/adopt/restart requests), sessions (with the
-     ``type for this session`` input), plan, child issues, thread messages,
-     mesh messages and interest pins.
+   - every event is a node: child issues, sessions, plans, threads, mesh
+     messages, decisions waiting on the user and interest pins, plus a root
+     node for the epic itself;
+   - nodes sit in horizontal flow bands (lanes) grouped by related work: a
+     branch of the issue tree (a direct child of the epic and its descendants)
+     or a session lineage that has no issue branch. A session inherits its
+     spawn parent's band, so a spawned child stays in its parent's flow;
+   - edges draw the relations: the issue tree (parent-child), dependency
+     edges (blocks, related), issue-to-session work links, session spawn
+     parent to child, and session or issue to plan, thread, message, decision
+     and pin;
+   - a node is clicked to open the detail panel below the canvas; a session's
+     detail carries the `type for this session` input;
+   - a decision waiting on the user that sits on an interested (pinned) row
+     or is itself pinned is marked `hot` and repeated in the attention strip
+     above the rows so it is noticed at a glance.
 
-   Pinned rows and rows with an open decision for the user come first; a
-   pinned row and a decision event carry their own highlight. The page reads
-   again every 15 seconds while visible and stops when another page opens. */
+   Pinned rows and rows with an open decision for the user come first. The
+   page reads again every 15 seconds while visible and stops when another
+   page opens. */
 globalThis.WorkboardPage = (() => {
   const POLL_MS = 15000;
 
-  /* The right side's columns, in order. A column takes every event whose
-     kind it names. */
-  const KIND_COLUMNS = [
-    { key: "decisions", title: "결정 필요",
-      kinds: ["nudge", "gate", "ask", "qa", "spawn", "kill", "adopt", "restart"] },
-    { key: "sessions", title: "세션", kinds: ["session"] },
-    { key: "plan", title: "plan", kinds: ["plan"] },
-    { key: "issues", title: "하위 일감", kinds: ["issue"] },
-    { key: "threads", title: "스레드", kinds: ["thread"] },
-    { key: "messages", title: "메시지", kinds: ["message"] },
-    { key: "pins", title: "pin", kinds: ["pin"] },
-  ];
+  /* Canvas geometry (px). */
+  const COL_W = 216;
+  const NODE_W = 192;
+  const NODE_H = 68;
+  const LANE_H = 88;
+  const GUTTER = 136;
+  const PAD_X = 16;
+  const AXIS_H = 26;
+
+  const DECISION_KINDS = ["nudge", "gate", "ask", "qa", "spawn", "kill", "adopt", "restart"];
+
+  /* Tie-break when two nodes share a timestamp: structure first. */
+  const KIND_RANK = {
+    issue: 0, session: 1, plan: 2, thread: 3, pin: 4, message: 5,
+    nudge: 6, gate: 7, ask: 8, qa: 9, spawn: 10, kill: 11, adopt: 12, restart: 13,
+  };
 
   let data = null;
   let error = "";
@@ -38,7 +52,10 @@ globalThis.WorkboardPage = (() => {
   let sequence = 0;
   let pollTimer = null;
   let project = "";
-  const drafts = new Map();   // session -> unsent text of its input box
+  const drafts = new Map();      // session -> unsent text of its input box
+  const flowScroll = new Map();  // row id -> horizontal scroll of its flow canvas
+  let selected = null;           // {rowId, key} of the node open in the detail panel
+  let pendingScroll = false;
   let focus = null;
 
   const view = () => (typeof document !== "undefined" && document.getElementById
@@ -73,6 +90,14 @@ globalThis.WorkboardPage = (() => {
     return left <= 0 ? "마감 지남" : `${span(left)} 후 마감`;
   }
 
+  /* A clock reading for the time axis: "12-17 15:04". */
+  function clock(epoch) {
+    if (!Number.isFinite(epoch)) return "";
+    const d = new Date(epoch * 1000);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
   /* A session event's state word and dot class. */
   function stateOf(n) {
     if (!n.live) {
@@ -85,17 +110,324 @@ globalThis.WorkboardPage = (() => {
     return { cls: "idle", text: "대기" };
   }
 
-  /* The events of one row grouped into the columns' keys. */
-  function groupEvents(events) {
-    const out = {};
-    for (const col of KIND_COLUMNS) out[col.key] = [];
-    const map = new Map();
-    for (const col of KIND_COLUMNS) for (const k of col.kinds) map.set(k, col.key);
-    for (const e of events || []) {
-      const key = map.get(e.kind);
-      if (key) out[key].push(e);
+  function isDecision(kind) {
+    return DECISION_KINDS.includes(kind);
+  }
+
+  /* Whether an event is "interested": it is pinned itself, or it sits on a
+     pinned row. The daemon sets `interested`; an older answer falls back to
+     the event's own `pinned` flag. */
+  function isInterested(e) {
+    return e.interested != null ? !!e.interested : !!e.pinned;
+  }
+
+  /* A node's class list, shared by the canvas node and the detail card. */
+  function nodeClass(e, selectedNow) {
+    const cls = ["wb-node", `k-${e.kind || "unknown"}`];
+    if (e.needs_user && !e.parked) cls.push("needs");
+    if (e.parked) cls.push("parked");
+    if (e.urgent) cls.push("urgent");
+    if (e.for_parent) cls.push("for-parent");
+    if (e.pinned) cls.push("pinned");
+    if (isInterested(e)) cls.push("interested");
+    if (isInterested(e) && e.needs_user && !e.parked && !e.for_parent) cls.push("hot");
+    if (e.kind === "session") cls.push(`st-${stateOf(e).cls}`);
+    if (selectedNow) cls.push("selected");
+    return cls.join(" ");
+  }
+
+  /* Pure layout of one row's time-flow graph.
+
+     Returns:
+       root       node key of the epic's root node ("epic:<id>"), or null
+       columns    number of columns (chronological slots)
+       bands      [{key, kind, label, title, nodes: [node key]}]
+       nodes      [{key, eventId, kind, band, col, at, event}]
+       edges      [{from, to, type}] with type one of
+                  parent | dep | works | spawn | thread | pin | attach
+
+     Columns run oldest to newest (the root node takes column 0 on an issue
+     row). Every node has its own column, so nodes never overlap. A node's
+     band is its flow: the issue-tree branch (a direct child of the epic) it
+     belongs to, or its session lineage when no issue branch applies. A
+     session with linked issues takes the band of its first non-root issue
+     branch; otherwise it inherits its spawn parent's band; otherwise it
+     starts its own band keyed by the session name. Cyclic parent links do
+     not loop. */
+  function layoutRow(row) {
+    const events = (row && row.events) || [];
+    const rowId = (row && row.id) || "";
+    const rootId = (row && row.issue_id) || null;
+    const rootKey = rootId ? `epic:${rootId}` : null;
+    const issueIds = new Set();
+    const issueEvents = new Map();
+    if (rootId) issueIds.add(rootId);
+    for (const e of events) {
+      if (e.kind === "issue" && e.issue_id) {
+        issueIds.add(e.issue_id);
+        if (!issueEvents.has(e.issue_id)) issueEvents.set(e.issue_id, e);
+      }
     }
-    return out;
+    const parentOf = new Map();
+    for (const ed of (row && row.issue_edges) || []) {
+      if (ed && ed.type === "parent-child" && ed.from && ed.to) parentOf.set(ed.from, ed.to);
+    }
+    for (const e of events) {
+      if (e.kind === "issue" && e.issue_id && e.parent_issue && !parentOf.has(e.issue_id)) {
+        parentOf.set(e.issue_id, e.parent_issue);
+      }
+    }
+
+    function issueBand(iid) {
+      if (!rootId || iid === rootId) return rootId;
+      let cur = iid;
+      const seen = new Set();
+      while (cur && cur !== rootId && !seen.has(cur)) {
+        seen.add(cur);
+        const p = parentOf.get(cur);
+        if (!p || !issueIds.has(p)) break;
+        if (p === rootId) return cur;
+        cur = p;
+      }
+      return cur || iid;
+    }
+
+    const sessionEvents = new Map();
+    for (const e of events) {
+      if (e.kind === "session" && e.session && !sessionEvents.has(e.session)) {
+        sessionEvents.set(e.session, e);
+      }
+    }
+    let sessionRoot = null;
+    if (!rootId) {
+      const guess = rowId.startsWith("session:") ? rowId.slice("session:".length) : null;
+      if (guess && sessionEvents.has(guess)) sessionRoot = guess;
+      else {
+        for (const [name, e] of sessionEvents) {
+          if (!e.parent || !sessionEvents.has(e.parent)) { sessionRoot = name; break; }
+        }
+      }
+    }
+    const rootBandKey = rootId ? `band:${rootId}` : `band:session:${sessionRoot || ""}`;
+
+    const bandCache = new Map();
+    const resolving = new Set();
+    function issueBandKey(iid) {
+      return `band:${issueBand(iid)}`;
+    }
+    function sessionBand(name) {
+      if (!name) return rootBandKey;
+      if (bandCache.has(name)) return bandCache.get(name);
+      const e = sessionEvents.get(name);
+      if (!e) return rootBandKey;
+      if (resolving.has(name)) return `band:session:${name}`;
+      resolving.add(name);
+      let out = null;
+      const linked = [];
+      const list = Array.isArray(e.issues) ? e.issues : [];
+      for (const iid of list) if (issueIds.has(iid) && !linked.includes(iid)) linked.push(iid);
+      const nonRoot = linked.filter((iid) => iid !== rootId);
+      if (nonRoot.length) out = issueBandKey(nonRoot[0]);
+      else if (linked.length) out = rootBandKey;
+      if (!out) {
+        if (e.parent && e.parent !== name && sessionEvents.has(e.parent)) {
+          out = sessionBand(e.parent);
+        } else {
+          out = `band:session:${name}`;
+        }
+      }
+      resolving.delete(name);
+      bandCache.set(name, out);
+      return out;
+    }
+
+    function eventBand(e) {
+      if (e.kind === "issue" && e.issue_id) return issueBandKey(e.issue_id);
+      if (e.kind === "session") return sessionBand(e.session);
+      if (e.kind === "thread") {
+        const issues = Array.isArray(e.issues) ? e.issues.filter((iid) => issueIds.has(iid)) : [];
+        const nonRoot = issues.filter((iid) => iid !== rootId);
+        if (nonRoot.length) return issueBandKey(nonRoot[0]);
+        if (issues.length) return rootBandKey;
+        if (e.session && sessionEvents.has(e.session)) return sessionBand(e.session);
+        return rootBandKey;
+      }
+      if (e.kind === "message" && Array.isArray(e.sessions)) {
+        for (const name of e.sessions) {
+          if (sessionEvents.has(name)) return sessionBand(name);
+        }
+      }
+      if (e.session && sessionEvents.has(e.session)) return sessionBand(e.session);
+      return rootBandKey;
+    }
+
+    const timed = events.map((e) => ({
+      e, at: Number.isFinite(e.at) ? e.at : null, band: eventBand(e),
+    }));
+    timed.sort((a, b) => {
+      const ta = a.at == null ? Infinity : a.at;
+      const tb = b.at == null ? Infinity : b.at;
+      if (ta !== tb) return ta - tb;
+      const ka = KIND_RANK[a.e.kind] != null ? KIND_RANK[a.e.kind] : 50;
+      const kb = KIND_RANK[b.e.kind] != null ? KIND_RANK[b.e.kind] : 50;
+      if (ka !== kb) return ka - kb;
+      return String(a.e.id).localeCompare(String(b.e.id));
+    });
+
+    const nodes = [];
+    const nodeByKey = new Map();
+    let col = 0;
+    if (rootKey) {
+      const rootNode = {
+        key: rootKey, eventId: null, kind: "epic", band: rootBandKey, col: 0,
+        at: (row.issue && Number.isFinite(row.issue.updated_at)) ? row.issue.updated_at : null,
+        title: (row && (row.title || rootId)) || rootId, event: null,
+      };
+      nodes.push(rootNode);
+      nodeByKey.set(rootKey, rootNode);
+      col = 1;
+    }
+    for (const t of timed) {
+      const n = {
+        key: t.e.id, eventId: t.e.id, kind: t.e.kind, band: t.band, col: col++,
+        at: t.at, title: t.e.title || t.e.id, event: t.e,
+      };
+      nodes.push(n);
+      nodeByKey.set(n.key, n);
+    }
+
+    const bandMap = new Map();
+    const ensureBand = (key) => {
+      if (!bandMap.has(key)) {
+        bandMap.set(key, { key, kind: "flow", label: key, title: "", minCol: Infinity, nodes: [] });
+      }
+      return bandMap.get(key);
+    };
+    const rootBand = ensureBand(rootBandKey);
+    if (rootId) {
+      rootBand.kind = "root";
+      rootBand.label = rootId;
+      rootBand.title = (row && row.title) || rootId;
+    } else {
+      rootBand.kind = "root";
+      rootBand.label = sessionRoot || "";
+      const se = sessionRoot ? sessionEvents.get(sessionRoot) : null;
+      rootBand.title = (row && row.title) || (se && se.detail) || rootBand.label;
+    }
+    for (const n of nodes) {
+      const b = ensureBand(n.band);
+      b.nodes.push(n.key);
+      if (n.col < b.minCol) b.minCol = n.col;
+      if (b.kind === "flow") {
+        if (n.band.startsWith("band:session:")) {
+          b.kind = "session";
+          const name = n.band.slice("band:session:".length);
+          b.label = name;
+          const se = sessionEvents.get(name);
+          b.title = (se && se.detail) || name;
+        } else {
+          const iid = n.band.slice("band:".length);
+          b.kind = "issue";
+          b.label = iid;
+          const ie = issueEvents.get(iid);
+          b.title = (ie && ie.title) || iid;
+        }
+      }
+    }
+    const bands = Array.from(bandMap.values()).sort((a, b) => {
+      if (a.key === rootBandKey && b.key !== rootBandKey) return -1;
+      if (b.key === rootBandKey && a.key !== rootBandKey) return 1;
+      if (a.minCol !== b.minCol) return a.minCol - b.minCol;
+      return a.key.localeCompare(b.key);
+    });
+
+    const edges = [];
+    const edgeSeen = new Set();
+    const addEdge = (from, to, type) => {
+      if (!from || !to || from === to) return;
+      if (!nodeByKey.has(from) || !nodeByKey.has(to)) return;
+      const sig = `${from}\u0000${to}\u0000${type}`;
+      if (edgeSeen.has(sig)) return;
+      edgeSeen.add(sig);
+      edges.push({ from, to, type });
+    };
+    const issueKeyOf = (iid) => {
+      if (rootId && iid === rootId) return rootKey;
+      const k = `issue:${iid}`;
+      return nodeByKey.has(k) ? k : null;
+    };
+
+    const rawEdges = Array.isArray(row && row.issue_edges) ? row.issue_edges : [];
+    for (const ed of rawEdges) {
+      if (!ed || !ed.from || !ed.to) continue;
+      const a = issueKeyOf(ed.from);
+      const b = issueKeyOf(ed.to);
+      if (!a || !b) continue;
+      if (ed.type === "parent-child") addEdge(b, a, "parent");
+      else addEdge(a, b, "dep");
+    }
+    for (const e of events) {
+      if (e.kind !== "issue" || !e.issue_id) continue;
+      const kidKey = `issue:${e.issue_id}`;
+      if (!nodeByKey.has(kidKey)) continue;
+      const parented = edges.some((x) => x.to === kidKey && x.type === "parent");
+      if (parented) continue;
+      const parentKey = e.parent_issue && e.parent_issue !== e.issue_id
+        ? issueKeyOf(e.parent_issue) : null;
+      if (parentKey) addEdge(parentKey, kidKey, "parent");
+      else if (rootKey) addEdge(rootKey, kidKey, "parent");
+    }
+    for (const e of events) {
+      if (e.kind !== "session" || !e.session) continue;
+      const sk = `session:${e.session}`;
+      const linked = Array.isArray(e.issues) ? e.issues.slice() : [];
+      for (const iid of linked) {
+        const ik = issueKeyOf(iid);
+        if (ik) addEdge(ik, sk, "works");
+      }
+      if (e.parent && nodeByKey.has(`session:${e.parent}`)) {
+        addEdge(`session:${e.parent}`, sk, "spawn");
+      }
+    }
+    for (const e of events) {
+      if (!e.id || e.kind === "issue" || e.kind === "session") continue;
+      const ek = e.id;
+      const sk = e.session && nodeByKey.has(`session:${e.session}`) ? `session:${e.session}` : null;
+      if (e.kind === "thread") {
+        let linked = false;
+        for (const iid of (Array.isArray(e.issues) ? e.issues : [])) {
+          const ik = issueKeyOf(iid);
+          if (ik) { addEdge(ik, ek, "thread"); linked = true; }
+        }
+        if (sk) addEdge(sk, ek, "attach");
+        else if (!linked && rootKey) addEdge(rootKey, ek, "attach");
+        continue;
+      }
+      if (e.kind === "pin") {
+        const ik = e.pin_issue ? issueKeyOf(e.pin_issue) : null;
+        if (ik) addEdge(ik, ek, "pin");
+        if (sk) addEdge(sk, ek, "attach");
+        else if (!ik && rootKey) addEdge(rootKey, ek, "attach");
+        continue;
+      }
+      if (e.kind === "message") {
+        const senders = (Array.isArray(e.sessions) && e.sessions.length)
+          ? e.sessions : (e.session ? [e.session] : []);
+        let linked = false;
+        for (const name of senders) {
+          if (nodeByKey.has(`session:${name}`)) {
+            addEdge(`session:${name}`, ek, "attach");
+            linked = true;
+          }
+        }
+        if (!linked && rootKey) addEdge(rootKey, ek, "attach");
+        continue;
+      }
+      if (sk) addEdge(sk, ek, "attach");
+      else if (rootKey) addEdge(rootKey, ek, "attach");
+    }
+
+    return { root: rootKey, rootBand: rootBandKey, columns: col, bands, nodes, edges };
   }
 
   function saveFocus() {
@@ -184,13 +516,16 @@ globalThis.WorkboardPage = (() => {
     return box;
   }
 
-  function eventCard(e, nowS) {
+  function eventCard(e, nowS, selectedNow) {
     const cls = ["wb-ev", `k-${e.kind}`];
     if (e.pinned) cls.push("pinned");
     if (e.needs_user && !e.parked) cls.push("needs");
     if (e.parked) cls.push("parked");
     if (e.urgent) cls.push("urgent");
     if (e.for_parent) cls.push("for-parent");
+    if (isInterested(e)) cls.push("interested");
+    if (isInterested(e) && e.needs_user && !e.parked && !e.for_parent) cls.push("hot");
+    if (selectedNow) cls.push("selected");
     const card = node("div", cls.join(" "));
     card.dataset.event = e.id;
 
@@ -237,6 +572,7 @@ globalThis.WorkboardPage = (() => {
     } else if (e.kind === "plan" && e.waiting) {
       card.appendChild(node("span", "wb-badge needs", `결정 ${e.waiting}`));
     }
+    if (e.pinned && e.note) card.appendChild(node("div", "wb-ev-note", e.note));
 
     if (e.options && e.options.length) {
       card.appendChild(node("div", "wb-options", "선택지: " + e.options.join(" / ")));
@@ -304,6 +640,211 @@ globalThis.WorkboardPage = (() => {
     return epic;
   }
 
+  function selectNode(rowId, key) {
+    if (selected && selected.rowId === rowId && selected.key === key) return;
+    selected = { rowId, key };
+    pendingScroll = false;
+    render();
+  }
+
+  function nodeContent(n, nowS) {
+    const e = n.event;
+    const cls = n.kind === "epic"
+      ? `wb-node k-epic wb-root-node${selected && selected.key === n.key ? " selected" : ""}`
+      : nodeClass(e, selected && selected.key === n.key);
+    const btn = node("button", cls);
+    btn.type = "button";
+    btn.dataset.node = n.key;
+    if (n.eventId) btn.dataset.event = n.eventId;
+    btn.dataset.band = n.band;
+    btn.style.left = `${GUTTER + n.col * COL_W}px`;
+
+    const head = node("div", "wb-node-head");
+    let label = n.kind === "epic" ? "에픽" : (e.kind_label || e.kind);
+    head.appendChild(node("span", "wb-node-kind", label));
+    if (n.kind !== "epic" && isInterested(e)
+        && e.needs_user && !e.parked && !e.for_parent) {
+      head.appendChild(node("span", "wb-node-nudge", "관심 · 결정"));
+    } else if (e && e.urgent) {
+      head.appendChild(node("span", "wb-node-nudge urgent", "긴급"));
+    } else if (e && e.needs_user && !e.parked && !e.for_parent) {
+      head.appendChild(node("span", "wb-node-nudge", "결정"));
+    } else if (e && e.pinned) {
+      head.appendChild(node("span", "wb-node-pin", "pin"));
+    }
+    btn.appendChild(head);
+    btn.appendChild(node("div", "wb-node-title", n.title || n.key));
+
+    const sub = node("div", "wb-node-sub");
+    if (n.kind === "epic") {
+      if (n.at != null) sub.appendChild(node("span", "wb-when", ago(n.at, nowS)));
+      else sub.appendChild(node("span", "wb-when", "시작"));
+    } else if (e.kind === "session") {
+      const st = stateOf(e);
+      sub.appendChild(node("span", `wb-dot st-${st.cls}`));
+      sub.appendChild(node("span", "wb-state", st.text));
+      if (e.at != null) sub.appendChild(node("span", "wb-when", ago(e.at, nowS)));
+    } else if (e.kind === "issue") {
+      if (e.status) sub.appendChild(node("span", `wb-issue-status s-${e.status}`, e.status));
+      if (e.assignee) sub.appendChild(node("span", "wb-assignee", e.assignee));
+      if (e.at != null) sub.appendChild(node("span", "wb-when", ago(e.at, nowS)));
+    } else if (n.at != null) {
+      sub.appendChild(node("span", "wb-when", ago(n.at, nowS)));
+    }
+    btn.appendChild(sub);
+    return btn;
+  }
+
+  function edgePath(x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const c = Math.max(36, Math.min(160, Math.abs(dx) * 0.45));
+    if (dx >= 0) {
+      return `M ${x1} ${y1} C ${x1 + c} ${y1}, ${x2 - c} ${y2}, ${x2} ${y2}`;
+    }
+    const bulge = 26;
+    return `M ${x1} ${y1} C ${x1 - c} ${y1 + bulge}, ${x2 + c} ${y2 + bulge}, ${x2} ${y2}`;
+  }
+
+  function flowCanvas(row, layout, nowS) {
+    const flow = node("div", "wb-flow");
+    flow.dataset.row = row.id;
+    const inner = node("div", "wb-flow-inner");
+    const width = GUTTER + layout.columns * COL_W + PAD_X;
+    const height = AXIS_H + layout.bands.length * LANE_H + 6;
+    inner.style.width = `${width}px`;
+    inner.style.height = `${height}px`;
+
+    const laneIndex = new Map();
+    layout.bands.forEach((b, i) => laneIndex.set(b.key, i));
+
+    // time axis
+    const axis = node("div", "wb-axis");
+    axis.style.height = `${AXIS_H}px`;
+    for (const n of layout.nodes) {
+      const tick = node("span", "wb-tick", n.kind === "epic" ? "시작" : clock(n.at));
+      tick.style.left = `${GUTTER + n.col * COL_W}px`;
+      axis.appendChild(tick);
+    }
+    inner.appendChild(axis);
+
+    // lanes (band labels + tint)
+    layout.bands.forEach((b, i) => {
+      const lane = node("div", `wb-band band-${b.kind}`);
+      lane.dataset.band = b.key;
+      lane.style.top = `${AXIS_H + i * LANE_H}px`;
+      lane.style.height = `${LANE_H}px`;
+      const label = node("div", "wb-band-label");
+      const link = b.kind === "issue"
+        ? (() => { const a = node("a", "wb-band-id", b.label); a.href = `#/beads/${encodeURIComponent(b.label)}`; return a; })()
+        : b.kind === "session"
+          ? (() => { const a = node("a", "wb-band-id", b.label); a.href = `#/s/${encodeURIComponent(b.label)}`; return a; })()
+          : node("span", "wb-band-id", b.label);
+      label.appendChild(link);
+      if (b.title && b.title !== b.label) label.title = b.title;
+      label.appendChild(node("span", "wb-band-title", b.title || ""));
+      lane.appendChild(label);
+      inner.appendChild(lane);
+    });
+
+    // edges under the nodes
+    const SVG = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("class", "wb-edges");
+    svg.setAttribute("width", String(width));
+    svg.setAttribute("height", String(height));
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    const markerId = `wb-arrow-${String(row.id).replace(/[^A-Za-z0-9_-]/g, "_")}`;
+    const defs = document.createElementNS(SVG, "defs");
+    const marker = document.createElementNS(SVG, "marker");
+    marker.setAttribute("id", markerId);
+    marker.setAttribute("markerWidth", "7");
+    marker.setAttribute("markerHeight", "7");
+    marker.setAttribute("refX", "6");
+    marker.setAttribute("refY", "3.5");
+    marker.setAttribute("orient", "auto");
+    const arrow = document.createElementNS(SVG, "path");
+    arrow.setAttribute("d", "M0,0 L7,3.5 L0,7 z");
+    arrow.setAttribute("class", "wb-arrow");
+    marker.appendChild(arrow);
+    defs.appendChild(marker);
+    svg.appendChild(defs);
+
+    const nodeByKey = new Map(layout.nodes.map((n) => [n.key, n]));
+    for (const ed of layout.edges) {
+      const a = nodeByKey.get(ed.from);
+      const b = nodeByKey.get(ed.to);
+      if (!a || !b) continue;
+      const ax = GUTTER + a.col * COL_W;
+      const bx = GUTTER + b.col * COL_W;
+      const ay = AXIS_H + (laneIndex.get(a.band) || 0) * LANE_H + LANE_H / 2;
+      const by = AXIS_H + (laneIndex.get(b.band) || 0) * LANE_H + LANE_H / 2;
+      const forward = bx >= ax;
+      const x1 = forward ? ax + NODE_W : ax;
+      const x2 = forward ? bx : bx + NODE_W;
+      const path = document.createElementNS(SVG, "path");
+      path.setAttribute("class", `wb-edge e-${ed.type}`);
+      path.setAttribute("d", edgePath(x1, ay, x2, by));
+      path.setAttribute("marker-end", `url(#${markerId})`);
+      const tip = document.createElementNS(SVG, "title");
+      tip.textContent = `${ed.from} → ${ed.to} (${ed.type})`;
+      path.appendChild(tip);
+      svg.appendChild(path);
+    }
+    inner.appendChild(svg);
+
+    // nodes
+    for (const n of layout.nodes) {
+      const btn = nodeContent(n, nowS);
+      const lane = laneIndex.get(n.band) || 0;
+      btn.style.top = `${AXIS_H + lane * LANE_H + (LANE_H - NODE_H) / 2}px`;
+      btn.addEventListener("click", () => selectNode(row.id, n.key));
+      inner.appendChild(btn);
+    }
+    flow.appendChild(inner);
+    if (flowScroll.has(row.id)) flow.scrollLeft = flowScroll.get(row.id) || 0;
+    return flow;
+  }
+
+  function detailPanel(row, layout, nowS) {
+    const panel = node("div", "wb-detail");
+    const selKey = selected && selected.rowId === row.id ? selected.key : null;
+    if (!selKey) {
+      panel.appendChild(node("div", "wb-detail-hint",
+        "노드를 누르면 상세와 세션 입력이 여기에 표시됩니다."));
+      return panel;
+    }
+    if (layout.root && selKey === layout.root) {
+      const box = node("div", "wb-ev k-epic selected");
+      const head = node("div", "wb-ev-head");
+      head.appendChild(node("span", "wb-ev-kind", "에픽"));
+      const title = node(row.issue && row.issue.id ? "a" : "span", "wb-ev-title",
+        (row.issue && row.issue.title) || row.title || row.id);
+      if (row.issue && row.issue.id) title.href = `#/beads/${encodeURIComponent(row.issue.id)}`;
+      head.appendChild(title);
+      box.appendChild(head);
+      if (row.issue) {
+        const meta = node("div", "wb-ev-meta");
+        if (row.issue.status) meta.appendChild(node("span", `wb-issue-status s-${row.issue.status}`, row.issue.status));
+        if (row.issue.issue_type) meta.appendChild(node("span", "wb-type", row.issue.issue_type));
+        if (row.issue.priority != null) meta.appendChild(node("span", "wb-priority", `P${row.issue.priority}`));
+        box.appendChild(meta);
+      }
+      const p = row.progress || {};
+      box.appendChild(node("div", "wb-ev-detail",
+        `하위 일감 ${p.done || 0}/${p.total || 0}` + (p.current ? ` · 진행 ${p.current}` : "")));
+      panel.appendChild(box);
+      return panel;
+    }
+    const e = (row.events || []).find((x) => x.id === selKey);
+    if (!e) {
+      panel.appendChild(node("div", "wb-detail-hint",
+        "노드를 누르면 상세와 세션 입력이 여기에 표시됩니다."));
+      return panel;
+    }
+    panel.appendChild(eventCard(e, nowS, true));
+    return panel;
+  }
+
   function rowView(row, nowS) {
     const el = node("div", "wb-row"
       + (row.pinned ? " pinned" : "")
@@ -311,25 +852,49 @@ globalThis.WorkboardPage = (() => {
     el.dataset.issue = row.id;
     el.dataset.kind = row.kind;
     el.appendChild(epicCell(row, nowS));
-    const groups = groupEvents(row.events);
-    for (const col of KIND_COLUMNS) {
-      const cell = node("div", `wb-cell col-${col.key}`);
-      cell.dataset.col = col.key;
-      const list = groups[col.key];
-      if (!list.length) cell.appendChild(node("span", "wb-empty-cell", "—"));
-      else for (const e of list) cell.appendChild(eventCard(e, nowS));
-      el.appendChild(cell);
-    }
+    const layout = layoutRow(row);
+    el.appendChild(flowCanvas(row, layout, nowS));
+    el.appendChild(detailPanel(row, layout, nowS));
     return el;
   }
 
-  function matrixHead() {
-    const head = node("div", "wb-mhead");
-    head.appendChild(node("div", "wb-head-epic", "에픽 · 최상위 일감"));
-    for (const col of KIND_COLUMNS) {
-      head.appendChild(node("div", `wb-head-col col-${col.key}`, col.title));
+  function attentionBox(items, nowS) {
+    const box = node("div", "wb-attention");
+    const head = node("div", "wb-attention-head");
+    head.appendChild(node("span", "wb-attention-title", `관심 대기 ${items.length}`));
+    head.appendChild(node("span", "wb-attention-hint",
+      "관심을 건 일감에 사용자 결정이 기다립니다. 항목을 누르면 그 노드로 이동합니다."));
+    box.appendChild(head);
+    const list = node("div", "wb-attention-list");
+    for (const a of items) {
+      const btn = node("button", `wb-attention-item k-${a.kind} hot${a.urgent ? " urgent" : ""}`);
+      btn.type = "button";
+      btn.dataset.event = a.event_id;
+      btn.dataset.row = a.row_id;
+      btn.appendChild(node("span", "wb-attention-kind", a.kind_label || a.kind));
+      btn.appendChild(node("span", "wb-attention-name", a.title || a.event_id));
+      btn.appendChild(node("span", "wb-attention-row",
+        (a.row_issue || a.row_title || a.row_id)));
+      if (a.session) btn.appendChild(node("span", "wb-assignee", a.session));
+      if (a.at != null) btn.appendChild(node("span", "wb-when", ago(a.at, nowS)));
+      btn.addEventListener("click", () => {
+        selected = { rowId: a.row_id, key: a.event_id };
+        pendingScroll = true;
+        render();
+      });
+      list.appendChild(btn);
     }
-    return head;
+    box.appendChild(list);
+    return box;
+  }
+
+  function scrollToSelected() {
+    const host = view();
+    if (!host || !selected) return;
+    const el = host.querySelector(".wb-node.selected");
+    if (el && el.scrollIntoView) {
+      try { el.scrollIntoView({ block: "center", inline: "center" }); } catch { /* older engines */ }
+    }
   }
 
   function render() {
@@ -337,14 +902,18 @@ globalThis.WorkboardPage = (() => {
     if (!host) return;
     const scroll = host.scrollTop;
     saveFocus();
+    host.querySelectorAll(".wb-flow").forEach((f) => {
+      if (f.dataset.row) flowScroll.set(f.dataset.row, f.scrollLeft);
+    });
     host.replaceChildren();
     const top = node("div", "wb-top");
     top.appendChild(node("h2", "wb-title", "Work"));
     const c = data && data.counts;
     if (c) {
-      top.appendChild(node("span", "wb-summary",
-        `행 ${c.rows} · 응답 대기 ${c.needs_user} · 고정 ${c.pinned_rows} · ` +
-        `실행 세션 ${c.live_sessions} · 작업 중 ${c.busy_sessions}`));
+      let summary = `행 ${c.rows} · 응답 대기 ${c.needs_user} · 고정 ${c.pinned_rows} · ` +
+        `실행 세션 ${c.live_sessions} · 작업 중 ${c.busy_sessions}`;
+      if (c.interested_waiting) summary += ` · 관심 대기 ${c.interested_waiting}`;
+      top.appendChild(node("span", "wb-summary", summary));
     }
     const pick = node("select", "wb-project-pick");
     pick.appendChild(new Option("모든 프로젝트", ""));
@@ -374,16 +943,22 @@ globalThis.WorkboardPage = (() => {
       host.appendChild(node("div", "wb-error",
         "일부 출처를 읽지 못함: " + broken.map(([k, v]) => `${k} (${v})`).join(", ")));
     }
+    const attention = data.attention || [];
+    if (attention.length) host.appendChild(attentionBox(attention, nowS));
     if (!(data.rows || []).length) {
       host.appendChild(node("div", "wb-empty", "표시할 작업이 없습니다."));
+      host.scrollTop = scroll;
       return;
     }
-    const matrix = node("div", "wb-matrix");
-    matrix.appendChild(matrixHead());
-    for (const row of data.rows) matrix.appendChild(rowView(row, nowS));
-    host.appendChild(matrix);
+    const list = node("div", "wb-rows");
+    for (const row of data.rows) list.appendChild(rowView(row, nowS));
+    host.appendChild(list);
     host.scrollTop = scroll;
     restoreFocus();
+    if (pendingScroll) {
+      pendingScroll = false;
+      scrollToSelected();
+    }
   }
 
   async function load() {
@@ -421,5 +996,8 @@ globalThis.WorkboardPage = (() => {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   }
 
-  return { open, stop, span, ago, deadline, stateOf, groupEvents, KIND_COLUMNS };
+  return {
+    open, stop, span, ago, deadline, clock, stateOf, layoutRow, nodeClass, isDecision,
+    COL_W, NODE_W, LANE_H, GUTTER,
+  };
 })();
