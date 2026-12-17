@@ -578,6 +578,33 @@ def test_an_idle_stopped_shim_starts_again_on_demand_and_serves_requests(owner, 
     assert stopped["idle_stopped"] == [f"{fp}:{routing._port_of(url)}"]
 
 
+def test_daemon_unreachable_fallback_registers_the_caller_so_the_shim_is_not_idle_stopped(owner, monkeypatch):
+    """A launch whose daemon probe comes back empty still receives a live
+    shim URL; that caller must be recorded as a user, or idle stop would close
+    the port the live process keeps using."""
+    _providers(a=_upstream("idle-fallback"))
+    _daemon_set(routing_shim_idle_minutes=0.01)
+    routing.reconcile([])
+    (shim,) = routing.instances()
+    fp, port = shim["fingerprint"], shim["port"]
+
+    monkeypatch.setattr(routing, "_OWNER", False)
+    monkeypatch.setattr(daemon_client, "connect", lambda: None)
+    url = routing.ensure_shim(_upstream("idle-fallback"), {})
+    assert routing._port_of(url) == port
+    users = routing._load_users()
+    assert os.getpid() in (users.get(str(port)) or {}).get("pids", [])
+
+    result = routing.reconcile([], now=time.time() + routing.GRACE_S + 30)
+    assert result["retired"] == []
+    assert routing.health(port) is not None
+
+    monkeypatch.setattr(routing, "_pid_alive", lambda pid: False)
+    stopped = routing.reconcile([], now=time.time() + routing.GRACE_S + 60)
+    assert stopped["idle_stopped"] == [f"{fp}:{port}"]
+    assert _wait_gone(port)
+
+
 def test_idle_stop_keeps_a_live_session_and_live_process_in_use_shim_up(owner, monkeypatch):
     _providers(a=_upstream("idle-c"))
     _daemon_set(routing_shim_idle_minutes=0.01)

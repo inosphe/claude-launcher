@@ -1578,9 +1578,19 @@ def _ensure_via_daemon(upstream: str, block: Dict, provider: Optional[str],
         if not url:
             raise ShimUnavailable(f"the daemon answered no routing shim URL for {upstream}")
         return url
-    port = _find(fingerprint(upstream, block, route=route))
-    if port is not None:
-        return local_url(port)
+    fp = fingerprint(upstream, block, route=route)
+    with _LOCK:
+        port = _find(fp)
+        if port is not None:
+            # The daemon could not be asked this time (connect() returns None
+            # after a single unresponsive probe), so the caller itself must be
+            # recorded: without a user entry a live process holding this URL
+            # would not protect the shim from an idle retirement, and its next
+            # request would hit a closed port. Clearing the idle marker matches
+            # the revive on _reuse.
+            add_user(port, pid=os.getpid())
+            _clear_idle(fp)
+            return local_url(port)
     raise ShimUnavailable(
         f"no routing shim for {upstream} is running and the daemon is not "
         "running to start one: shims are started by the daemon only "
