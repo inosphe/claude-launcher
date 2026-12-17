@@ -403,4 +403,54 @@ assert.ok(page.rowMatchesFilter(oldRow, 'all', 7, filterNow));
 assert.ok(page.rowMatchesFilter(pinnedOld, 'recent', 7, filterNow));
 assert.ok(page.rowMatchesFilter(needsOld, 'longtail', 7, filterNow));
 
+// ---- repeated session messages are stacked into one node -------------------
+const MSG_BASE = {
+  id: 'm-0', kind: 'issue', issue_id: 'm-0', title: 'messages',
+  issue: { id: 'm-0', title: 'messages', status: 'in_progress', updated_at: 10 },
+  issue_edges: [],
+  events: [
+    ev({ id: 'session:a', kind: 'session', session: 'a', issues: ['m-0'], at: 10, title: 'a' }),
+    ev({ id: 'session:b', kind: 'session', session: 'b', issues: ['m-0'], at: 11, title: 'b' }),
+    ev({ id: 'message:m1', kind: 'message', session: 'a', from_: 'a', to: ['b'],
+      sessions: ['a', 'b'], at: 100, title: 'a → b', detail: 'one' }),
+    ev({ id: 'message:m2', kind: 'message', session: 'a', from_: 'a', to: ['b'],
+      sessions: ['a', 'b'], at: 200, title: 'a → b', detail: 'two' }),
+    ev({ id: 'message:m3', kind: 'message', session: 'b', from_: 'b', to: ['a'],
+      sessions: ['b', 'a'], at: 150, title: 'b → a', detail: 'three' }),
+    ev({ id: 'message:m4', kind: 'message', session: 'a', from_: 'a', to: ['b', 'c'],
+      sessions: ['a', 'b', 'c'], at: 120, title: 'a → b, c', detail: 'broadcast' }),
+    ev({ id: 'message:m5', kind: 'message', session: 'b', from_: 'b', to: ['a'],
+      sessions: ['a', 'b'], at: 300, title: 'b → a', detail: 'four' }),
+  ],
+};
+const ml = page.layoutRow(MSG_BASE);
+const mKeys = Array.from(ml.nodes, n => n.key);
+assert.ok(mKeys.includes('msgstack:a|b'), 'repeated pair is one stack node');
+for (const gone of ['message:m1', 'message:m2', 'message:m3', 'message:m5']) {
+  assert.ok(!mKeys.includes(gone), `${gone} is inside the stack`);
+}
+assert.ok(mKeys.includes('message:m4'), 'a broadcast with several recipients stays on its own');
+const stackNode = ml.nodes.find(n => n.key === 'msgstack:a|b');
+assert.strictEqual(stackNode.event.stack, true);
+assert.strictEqual(stackNode.event.stack_count, 4);
+assert.deepStrictEqual(Array.from(stackNode.event.directions), ['a → b', 'b → a']);
+assert.strictEqual(stackNode.event.title, 'a ↔ b');
+assert.deepStrictEqual(Array.from(stackNode.event.members, m => m.detail),
+  ['one', 'three', 'two', 'four']);
+assert.strictEqual(stackNode.event.at, 300);           // newest message positions the node
+assert.match(page.nodeClass(stackNode.event, false), /\bstacked\b/);
+const stackAttach = Array.from(ml.edges
+  .filter(e => e.to === 'msgstack:a|b' && e.type === 'attach'),
+  e => e.from).sort();
+assert.deepStrictEqual(stackAttach, ['session:a', 'session:b']);
+// one direction only: the stack keeps the direction arrow as its title
+const single = page.layoutRow({
+  ...MSG_BASE, id: 'm-1', issue_id: 'm-1',
+  events: MSG_BASE.events.filter(e => !['message:m3', 'message:m4', 'message:m5'].includes(e.id)),
+});
+const singleStack = single.nodes.find(n => n.key === 'msgstack:a|b').event;
+assert.strictEqual(singleStack.stack_count, 2);
+assert.deepStrictEqual(Array.from(singleStack.directions), ['a → b']);
+assert.strictEqual(singleStack.title, 'a → b');
+
 console.log('workboard_check: ok');
