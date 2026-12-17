@@ -15524,69 +15524,122 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
   pointer-events: none;
 }
 
-/* The work board (#/work, claunch-29dda, workboard-page.js). */
+/* The work board (#/work, claunch-7oy1d, workboard-page.js): the 2-D matrix
+   of epics (left) and progress events (right). */
 #work-view { flex: 1; overflow: auto; padding: 14px 20px 24px; min-height: 0; color: #c9d1d9; font-size: 13px; }
 .wb-top { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 10px; }
 .wb-title { margin: 0; font-size: 18px; }
 .wb-summary { color: #8b949e; }
-.wb-project-pick, .wb-refresh, .wb-fold {
+.wb-project-pick, .wb-refresh, .wb-send {
   background: #161b22; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px;
   padding: 2px 8px; font: inherit; cursor: pointer;
 }
 .wb-refresh:disabled { opacity: .6; cursor: default; }
 .wb-error { margin: 6px 0; padding: 6px 10px; border: 1px solid #f85149; border-radius: 6px; color: #ffa198; }
 .wb-empty { color: #8b949e; padding: 6px 2px; }
-.wb-section { margin: 14px 0; }
-.wb-section-head { display: flex; align-items: baseline; gap: 8px; margin: 0 0 6px; font-size: 14px; font-weight: 600; cursor: default; }
-details.wb-section > summary { cursor: pointer; }
-.wb-section-count { min-width: 20px; padding: 0 6px; border-radius: 9px; background: #21262d; text-align: center; font-size: 12px; }
-.wb-hint { color: #8b949e; font-weight: 400; font-size: 12px; }
-.wb-list { display: flex; flex-direction: column; gap: 6px; }
-.wb-decision { border: 1px solid #30363d; border-left: 3px solid #d29922; border-radius: 6px; padding: 6px 10px; background: #0d1117; }
-.wb-decision.urgent { border-left-color: #f85149; }
-.wb-decision-head, .wb-decision-where, .wb-tree-head, .wb-node, .wb-resting { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
-.wb-decision-title { font-weight: 600; }
-.wb-decision-where { margin-top: 2px; }
-.wb-detail { margin-top: 3px; color: #8b949e; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.wb-kind { font-size: 11px; padding: 0 6px; border-radius: 4px; background: #21262d; color: #e3b341; }
-.wb-kind.k-gate { color: #3fb950; }
-.wb-kind.k-qa, .wb-kind.k-ask { color: #58a6ff; }
-.wb-kind.k-kill, .wb-kind.k-restart { color: #ff7b72; }
-.wb-when { color: #8b949e; font-size: 12px; }
-.wb-deadline { color: #ff7b72; font-size: 12px; }
-.wb-options { color: #8b949e; font-size: 12px; }
-.wb-sep { color: #484f58; }
-.wb-session { color: #58a6ff; text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.wb-session:hover { text-decoration: underline; }
-.wb-target, .wb-root { font-weight: 600; }
-.wb-trees { display: flex; flex-direction: column; gap: 8px; }
-.wb-tree { border: 1px solid #30363d; border-radius: 8px; padding: 8px 10px; background: #0d1117; }
-.wb-tree.has-needs { border-color: #9e6a03; }
-.wb-task, .wb-node-task { color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60ch; }
-.wb-task { margin-top: 2px; max-width: none; }
-.wb-project, .wb-role { font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px solid #30363d; color: #8b949e; }
-.wb-counts { color: #8b949e; font-size: 12px; }
-.wb-issue { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
-.wb-issue-id { color: #d2a8ff; text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.wb-issue-title { color: #c9d1d9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 52ch; }
-.wb-issue-status { font-size: 11px; color: #8b949e; }
+.wb-matrix { border: 1px solid #30363d; border-radius: 8px; background: #0d1117; overflow-x: auto; }
+.wb-mhead, .wb-row {
+  display: grid;
+  grid-template-columns:
+    minmax(220px, 1.3fr) minmax(170px, 1.05fr) minmax(175px, 1fr)
+    minmax(130px, .8fr) minmax(150px, .9fr) minmax(150px, .9fr)
+    minmax(150px, .9fr) minmax(120px, .75fr);
+  min-width: 1200px;
+}
+.wb-mhead { background: #161b22; border-bottom: 1px solid #30363d; font-size: 12px; color: #8b949e; }
+.wb-mhead > div { padding: 6px 8px; font-weight: 600; }
+.wb-row { border-bottom: 1px solid #21262d; }
+.wb-row:last-child { border-bottom: 0; }
+.wb-row:hover { background: #0f1520; }
+.wb-row.pinned { box-shadow: inset 3px 0 0 #d2a8ff; }
+.wb-row.has-needs { box-shadow: inset 3px 0 0 #d29922; }
+.wb-row.pinned.has-needs { box-shadow: inset 3px 0 0 #d2a8ff, inset 6px 0 0 #d29922; }
+.wb-epic {
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  position: sticky; left: 0; background: #0d1117; z-index: 1;
+}
+.wb-row:hover .wb-epic { background: #0f1520; }
+.wb-epic-head, .wb-epic-meta, .wb-ev-head, .wb-session-state, .wb-ev-meta {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 6px;
+}
+.wb-epic-title { font-weight: 600; line-height: 1.35; word-break: break-word; }
+.wb-epic-meta { color: #8b949e; font-size: 12px; }
+.wb-issue-id { color: #d2a8ff; text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; }
+.wb-issue-id:hover { text-decoration: underline; }
+.wb-issue-status { font-size: 11px; padding: 0 5px; border-radius: 4px; background: #21262d; color: #8b949e; }
 .wb-issue-status.s-closed { color: #3fb950; }
 .wb-issue-status.s-in_review { color: #e3b341; }
-.wb-nodes { margin-top: 6px; border-top: 1px solid #21262d; padding-top: 4px; display: flex; flex-direction: column; gap: 2px; }
-.wb-node { padding: 2px 6px; border-radius: 4px; }
-.wb-node:hover { background: #161b22; }
-.wb-node.st-ended { opacity: .6; }
+.wb-issue-status.s-in_progress { color: #58a6ff; }
+.wb-issue-status.s-open { color: #c9d1d9; }
+.wb-type, .wb-priority, .wb-mesh, .wb-msg-type, .wb-role, .wb-project, .wb-assignee {
+  font-size: 11px; padding: 0 5px; border-radius: 4px; border: 1px solid #30363d; color: #8b949e;
+}
+.wb-counts { color: #8b949e; font-size: 12px; }
+.wb-pin-mark { font-size: 11px; padding: 0 6px; border-radius: 9px; background: #8957e5; color: #fff; font-weight: 600; }
+.wb-progress { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.wb-bar { flex: 1; height: 5px; border-radius: 3px; background: #21262d; overflow: hidden; }
+.wb-bar-fill { height: 100%; background: #3fb950; }
+.wb-progress-text { font-size: 11px; color: #8b949e; white-space: nowrap; }
+.wb-cell {
+  padding: 6px 7px; display: flex; flex-direction: column; gap: 5px;
+  border-left: 1px solid #21262d; min-width: 0;
+}
+.wb-empty-cell { color: #30363d; font-size: 12px; }
+.wb-ev {
+  border: 1px solid #30363d; border-radius: 6px; padding: 5px 7px;
+  background: #161b22; font-size: 12px; min-width: 0;
+}
+.wb-ev.pinned { border-color: #8957e5; background: #1a1526; }
+.wb-ev.needs { border-color: #9e6a03; background: #1c1708; }
+.wb-ev.urgent { border-color: #f85149; }
+.wb-ev.parked { opacity: .62; }
+.wb-ev.for-parent { border-style: dashed; }
+.wb-ev-kind { font-size: 10px; padding: 0 5px; border-radius: 4px; background: #21262d; color: #e3b341; white-space: nowrap; }
+.wb-ev.k-gate .wb-ev-kind, .wb-ev.k-spawn .wb-ev-kind { color: #3fb950; }
+.wb-ev.k-ask .wb-ev-kind, .wb-ev.k-qa .wb-ev-kind { color: #58a6ff; }
+.wb-ev.k-kill .wb-ev-kind, .wb-ev.k-restart .wb-ev-kind, .wb-ev.k-nudge .wb-ev-kind { color: #ff7b72; }
+.wb-ev.k-session .wb-ev-kind { color: #58a6ff; }
+.wb-ev.k-plan .wb-ev-kind { color: #d2a8ff; }
+.wb-ev.k-issue .wb-ev-kind { color: #c9d1d9; }
+.wb-ev.k-thread .wb-ev-kind { color: #79c0ff; }
+.wb-ev.k-message .wb-ev-kind { color: #a5d6ff; }
+.wb-ev.k-pin .wb-ev-kind { color: #d2a8ff; }
+.wb-ev-title { font-weight: 600; color: #c9d1d9; text-decoration: none; word-break: break-word; }
+a.wb-ev-title:hover { text-decoration: underline; }
+.wb-ev-detail { margin-top: 2px; color: #8b949e; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.wb-ev-meta { margin-top: 3px; }
+.wb-when { color: #8b949e; font-size: 11px; margin-left: auto; white-space: nowrap; }
+.wb-deadline { color: #ff7b72; font-size: 11px; margin-top: 2px; }
+.wb-options { color: #8b949e; font-size: 11px; margin-top: 2px; }
+.wb-session { color: #58a6ff; text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.wb-session:hover { text-decoration: underline; }
+.wb-root { font-weight: 600; }
+.wb-session-state { margin-top: 3px; color: #8b949e; font-size: 11px; }
+.wb-node-task { color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 28ch; }
 .wb-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; align-self: center; background: #484f58; }
 .wb-dot.st-busy { background: #d29922; }
 .wb-dot.st-idle { background: #3fb950; }
 .wb-dot.st-starting { background: #58a6ff; }
-.wb-state { font-size: 12px; color: #8b949e; }
-.wb-badge { font-size: 11px; padding: 0 6px; border-radius: 9px; }
+.wb-badge { font-size: 10px; padding: 0 6px; border-radius: 9px; white-space: nowrap; }
 .wb-badge.needs { background: #d29922; color: #0d1117; font-weight: 700; }
-.wb-badge.parent { background: #21262d; color: #c9d1d9; }
 .wb-badge.parked { background: #21262d; color: #8b949e; }
-.wb-fold { margin-top: 6px; font-size: 12px; }
-.wb-resting { padding: 4px 8px; border: 1px solid #21262d; border-radius: 6px; }
+.wb-input-box { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; align-items: flex-start; }
+.wb-input {
+  flex: 1 1 120px; min-width: 0; width: 100%; resize: vertical; min-height: 26px;
+  background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 5px;
+  padding: 3px 6px; font: 12px/1.35 inherit;
+}
+.wb-input:disabled { opacity: .6; }
+.wb-input-note { flex: 1 1 100%; font-size: 11px; color: #8b949e; }
+.wb-input-note.warn { color: #ffa198; }
+@media (max-width: 900px) {
+  .wb-mhead { display: none; }
+  .wb-matrix { overflow-x: visible; }
+  .wb-row { grid-template-columns: 1fr; min-width: 0; }
+  .wb-epic { position: static; }
+  .wb-cell { border-left: 0; border-top: 1px solid #21262d; }
+  .wb-cell.col-decisions:empty, .wb-cell.col-plan:empty { display: none; }
+}
 
 /* Who may write (permissions-page.js, claunch-bxqxw): the detail panel's
    권한 section and the #/permissions page share these. */

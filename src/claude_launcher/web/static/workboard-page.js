@@ -1,26 +1,36 @@
-/* The work board (#/work, claunch-29dda): every task tree and what it waits
-   on. Replaces the decision timeline (#/timeline) and the context page
-   (#/context); docs/workboard.md records why.
+/* The work board (#/work, claunch-7oy1d): the 2-D matrix of open top-level
+   beads issues (epics) and their progress events.
 
    One read, GET /api/workboard (daemon/workboard.py), built on demand from
-   the daemon's own records. The page draws, top to bottom:
+   the daemon's own records. The page draws:
 
-   1. 응답 대기 -- the person's one queue: every open decision that holds up a
-      running session, urgent first, then oldest first. Each row names the
-      tree it belongs to and links to the session that waits.
-   2. 작업 트리 -- one card per tree with a running session: the root (what
-      the person asked for), its issue, and the sessions spawned under it,
-      indented. Ended sessions of a live tree are folded behind one toggle.
-   3. 쉬는 트리 / 정리 대기 -- folded: trees with no running session, and the
-      decisions of sessions that are no longer running (mostly the
-      release-decision asks of held sessions). Answering those moves no
-      running work, so they are kept off the queue.
+   - one row per epic (or per session tree when the work has no issue), the
+     left cell naming the issue, its status, the session counts and the
+     child-issue progress bar;
+   - the right side split into fixed columns, each carrying the row's
+     ``events`` of that kind: decisions waiting on the user (gates, nudges,
+     asks, QA, spawn/kill/adopt/restart requests), sessions (with the
+     ``type for this session`` input), plan, child issues, thread messages,
+     mesh messages and interest pins.
 
-   Issue titles come from GET /api/beads/issues after the board is drawn;
-   until they arrive the id stands alone. */
+   Pinned rows and rows with an open decision for the user come first; a
+   pinned row and a decision event carry their own highlight. The page reads
+   again every 15 seconds while visible and stops when another page opens. */
 globalThis.WorkboardPage = (() => {
   const POLL_MS = 15000;
-  const ISSUE_BATCH = 100;
+
+  /* The right side's columns, in order. A column takes every event whose
+     kind it names. */
+  const KIND_COLUMNS = [
+    { key: "decisions", title: "결정 필요",
+      kinds: ["nudge", "gate", "ask", "qa", "spawn", "kill", "adopt", "restart"] },
+    { key: "sessions", title: "세션", kinds: ["session"] },
+    { key: "plan", title: "plan", kinds: ["plan"] },
+    { key: "issues", title: "하위 일감", kinds: ["issue"] },
+    { key: "threads", title: "스레드", kinds: ["thread"] },
+    { key: "messages", title: "메시지", kinds: ["message"] },
+    { key: "pins", title: "pin", kinds: ["pin"] },
+  ];
 
   let data = null;
   let error = "";
@@ -28,9 +38,8 @@ globalThis.WorkboardPage = (() => {
   let sequence = 0;
   let pollTimer = null;
   let project = "";
-  const showEnded = new Set();      // tree roots whose ended sessions are shown
-  const issues = new Map();         // id -> {title, status} | null (asked, none)
-  const issueAsked = new Set();
+  const drafts = new Map();   // session -> unsent text of its input box
+  let focus = null;
 
   const view = () => (typeof document !== "undefined" && document.getElementById
     ? document.getElementById("work-view") : null);
@@ -64,200 +73,278 @@ globalThis.WorkboardPage = (() => {
     return left <= 0 ? "마감 지남" : `${span(left)} 후 마감`;
   }
 
-  /* The rows of a tree the card draws: every live session, and the ended
-     ones only when the reader unfolded them. An ended session that still has
-     a live descendant stays, so the indentation never loses a parent. */
-  function visibleNodes(tree, showAll) {
-    const nodes = tree.nodes || [];
-    if (showAll) return nodes.slice();
-    const keep = new Array(nodes.length).fill(false);
-    // walk bottom-up: a node is kept when it is live or a later, deeper row
-    // under it is kept (rows are in depth-first order)
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      if (nodes[i].live || i === 0) { keep[i] = true; continue; }
-      for (let j = i + 1; j < nodes.length && nodes[j].depth > nodes[i].depth; j++) {
-        if (keep[j]) { keep[i] = true; break; }
-      }
+  /* A session event's state word and dot class. */
+  function stateOf(n) {
+    if (!n.live) {
+      const cat = n.category || n.state || "ended";
+      return { cls: "ended", text: { hold: "보류", paused: "일시정지", delayed: "지연",
+        failed: "실패" }[cat] || cat };
     }
-    return nodes.filter((_, i) => keep[i]);
+    if (n.state === "busy" || n.status === "busy") return { cls: "busy", text: "작업 중" };
+    if (n.state === "starting" || n.status === "starting") return { cls: "starting", text: "시작 중" };
+    return { cls: "idle", text: "대기" };
   }
 
-  /* Every issue id the board names, in order of first appearance. */
-  function issueIds(board) {
-    const out = [];
-    const seen = new Set();
-    for (const group of [board.trees || [], board.resting || []]) {
-      for (const t of group) {
-        for (const n of t.nodes || []) {
-          if (n.issue && !seen.has(n.issue)) { seen.add(n.issue); out.push(n.issue); }
-        }
-      }
+  /* The events of one row grouped into the columns' keys. */
+  function groupEvents(events) {
+    const out = {};
+    for (const col of KIND_COLUMNS) out[col.key] = [];
+    const map = new Map();
+    for (const col of KIND_COLUMNS) for (const k of col.kinds) map.set(k, col.key);
+    for (const e of events || []) {
+      const key = map.get(e.kind);
+      if (key) out[key].push(e);
     }
     return out;
   }
 
-  /* The chain from the tree's root down to `name`, for a queue row. */
-  function pathTo(board, root, name) {
-    const tree = [...(board.trees || []), ...(board.resting || [])].find(t => t.root === root);
-    if (!tree) return [name];
-    const byName = new Map((tree.nodes || []).map(n => [n.name, n]));
-    const chain = [];
-    let cur = byName.get(name);
-    const guard = new Set();
-    while (cur && !guard.has(cur.name)) {
-      guard.add(cur.name);
-      chain.unshift(cur.name);
-      cur = cur.parent ? byName.get(cur.parent) : null;
+  function saveFocus() {
+    focus = null;
+    if (typeof document === "undefined") return;
+    const el = document.activeElement;
+    if (el && el.classList && el.classList.contains("wb-input") && el.dataset.session) {
+      focus = { session: el.dataset.session, start: el.selectionStart, end: el.selectionEnd };
     }
-    return chain.length ? chain : [name];
   }
 
-  function stateOf(n) {
-    if (!n.live) {
-      return { cls: "ended", text: { hold: "보류", paused: "일시정지", delayed: "지연",
-        failed: "실패" }[n.category] || n.category };
+  function restoreFocus() {
+    if (!focus || typeof document === "undefined") return;
+    const host = view();
+    if (!host) { focus = null; return; }
+    const session = String(focus.session).replace(/["\\]/g, "\\$&");
+    const el = host.querySelector(`.wb-input[data-session="${session}"]`);
+    if (el) {
+      el.focus();
+      try { el.setSelectionRange(focus.start, focus.end); } catch { /* not focused */ }
     }
-    if (n.status === "busy") return { cls: "busy", text: "작업 중" };
-    if (n.status === "starting") return { cls: "starting", text: "시작 중" };
-    return { cls: "idle", text: "대기" };
+    focus = null;
   }
 
-  function sessionLink(name, cls) {
-    const a = node("a", cls || "wb-session", name);
-    a.href = `#/s/${encodeURIComponent(name)}`;
-    return a;
-  }
-
-  function issueLink(id) {
-    const wrap = node("span", "wb-issue");
-    const a = node("a", "wb-issue-id", id);
-    a.href = `#/beads/${encodeURIComponent(id)}`;
-    wrap.appendChild(a);
-    const info = issues.get(id);
-    if (info && info.title) {
-      wrap.appendChild(node("span", "wb-issue-title", info.title));
-      if (info.status) wrap.appendChild(node("span", `wb-issue-status s-${info.status}`, info.status));
-    }
-    return wrap;
-  }
-
-  function decisionRow(d, nowS, board) {
-    const row = node("div", "wb-decision" + (d.urgent ? " urgent" : ""));
-    const head = node("div", "wb-decision-head");
-    head.appendChild(node("span", `wb-kind k-${d.kind}`, d.kind_label || d.kind));
-    head.appendChild(node("span", "wb-decision-title", d.title));
-    const when = node("span", "wb-when", ago(d.opened_at, nowS));
-    when.title = Number.isFinite(d.opened_at) ? new Date(d.opened_at * 1000).toLocaleString() : "";
-    head.appendChild(when);
-    const close = deadline(d.closes_at, nowS);
-    if (close) head.appendChild(node("span", "wb-deadline", close));
-    row.appendChild(head);
-    const where = node("div", "wb-decision-where");
-    const chain = pathTo(board, d.root, d.session);
-    chain.forEach((name, i) => {
-      if (i) where.appendChild(node("span", "wb-sep", "›"));
-      where.appendChild(sessionLink(name, i === chain.length - 1 ? "wb-session wb-target" : "wb-session"));
-    });
-    if (d.options && d.options.length) {
-      where.appendChild(node("span", "wb-options", "선택지: " + d.options.join(" / ")));
-    }
-    row.appendChild(where);
-    if (d.detail) row.appendChild(node("div", "wb-detail", d.detail));
-    return row;
-  }
-
-  function treeCard(t, nowS) {
-    const card = node("section", "wb-tree" + (t.needs ? " has-needs" : ""));
-    const head = node("div", "wb-tree-head");
-    head.appendChild(sessionLink(t.root, "wb-session wb-root"));
-    if (t.issue) head.appendChild(issueLink(t.issue));
-    head.appendChild(node("span", "wb-project", t.project));
-    const counts = [`실행 ${t.live}`];
-    if (t.busy) counts.push(`작업 중 ${t.busy}`);
-    if (t.ended) counts.push(`종료 ${t.ended}`);
-    head.appendChild(node("span", "wb-counts", counts.join(" · ")));
-    if (t.needs) head.appendChild(node("span", "wb-badge needs", `응답 대기 ${t.needs}`));
-    if (t.last_activity_at) head.appendChild(node("span", "wb-when", `활동 ${ago(t.last_activity_at, nowS)}`));
-    card.appendChild(head);
-    if (t.task_line) card.appendChild(node("div", "wb-task", t.task_line));
-
-    const showAll = showEnded.has(t.root);
-    const rows = visibleNodes(t, showAll);
-    if (rows.length > 1 || showAll) {
-      const list = node("div", "wb-nodes");
-      for (const n of rows) {
-        if (n.depth === 0) continue;
-        const st = stateOf(n);
-        const r = node("div", `wb-node st-${st.cls}`);
-        r.style.paddingLeft = `${(n.depth - 1) * 18 + 6}px`;
-        r.appendChild(node("span", `wb-dot st-${st.cls}`));
-        r.lastChild.title = st.text;
-        r.appendChild(sessionLink(n.name));
-        r.appendChild(node("span", "wb-state", st.text));
-        if (n.role) r.appendChild(node("span", "wb-role", n.role));
-        if (n.issue) r.appendChild(issueLink(n.issue));
-        else if (n.task_line) r.appendChild(node("span", "wb-node-task", n.task_line));
-        if (n.needs) r.appendChild(node("span", "wb-badge needs", `대기 ${n.needs}`));
-        if (n.parent_waits) {
-          const b = node("span", "wb-badge parent", `부모 대기 ${n.parent_waits}`);
-          b.title = "부모 세션이 답하는 게이트";
-          r.appendChild(b);
-        }
-        if (n.parked) r.appendChild(node("span", "wb-badge parked", `정리 ${n.parked}`));
-        if (n.last_activity_at) r.appendChild(node("span", "wb-when", ago(n.last_activity_at, nowS)));
-        list.appendChild(r);
-      }
-      card.appendChild(list);
-    }
-    const hidden = (t.nodes || []).length - rows.length;
-    if (hidden > 0 || showAll) {
-      const toggle = node("button", "wb-fold",
-        showAll ? "종료된 세션 접기" : `종료된 세션 ${hidden}개 보기`);
-      toggle.type = "button";
-      toggle.addEventListener("click", () => {
-        if (showEnded.has(t.root)) showEnded.delete(t.root); else showEnded.add(t.root);
-        render();
+  /* Send one line to a session the way the session line does: a single line
+     is keys plus Enter, a line with a newline is one paste. */
+  async function submitInput(session, field, box) {
+    const text = (field.value || "").trim();
+    if (!text) return;
+    const note = box.querySelector(".wb-input-note");
+    const inputId = `input-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const body = text.includes("\n")
+      ? { paste: text, enter: true, force: true, input_id: inputId }
+      : { keys: [text, "Enter"], force: true, input_id: inputId };
+    field.disabled = true;
+    try {
+      const resp = await api(`/api/sessions/${encodeURIComponent(session)}/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       });
-      card.appendChild(toggle);
+      const doc = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        drafts.delete(session);
+        field.value = "";
+        if (note) {
+          note.className = "wb-input-note";
+          note.textContent = doc.queued
+            ? `queued (${doc.position || 1} waiting) — typed when this session is resumed`
+            : "sent";
+        }
+      } else if (note) {
+        note.className = "wb-input-note warn";
+        note.textContent = doc.error || "the session refused these keys";
+      }
+    } catch {
+      if (note) {
+        note.className = "wb-input-note warn";
+        note.textContent = "nothing was sent — the daemon is unreachable";
+      }
+    } finally {
+      field.disabled = false;
     }
+  }
+
+  function inputBox(session) {
+    const box = node("div", "wb-input-box");
+    const field = node("textarea", "wb-input");
+    field.rows = 1;
+    field.dataset.session = session;
+    field.placeholder = "type for this session — Enter to send, Ctrl+J for a newline";
+    field.value = drafts.get(session) || "";
+    field.addEventListener("input", () => drafts.set(session, field.value));
+    field.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+        ev.preventDefault();
+        submitInput(session, field, box);
+      }
+    });
+    const send = node("button", "wb-send", "전송");
+    send.type = "button";
+    send.addEventListener("click", () => submitInput(session, field, box));
+    box.appendChild(field);
+    box.appendChild(send);
+    box.appendChild(node("div", "wb-input-note"));
+    return box;
+  }
+
+  function eventCard(e, nowS) {
+    const cls = ["wb-ev", `k-${e.kind}`];
+    if (e.pinned) cls.push("pinned");
+    if (e.needs_user && !e.parked) cls.push("needs");
+    if (e.parked) cls.push("parked");
+    if (e.urgent) cls.push("urgent");
+    if (e.for_parent) cls.push("for-parent");
+    const card = node("div", cls.join(" "));
+    card.dataset.event = e.id;
+
+    const head = node("div", "wb-ev-head");
+    head.appendChild(node("span", "wb-ev-kind", e.kind_label || e.kind));
+    const title = node(e.href ? "a" : "span", "wb-ev-title", e.title || e.id);
+    if (e.href) title.href = e.href;
+    head.appendChild(title);
+    if (e.at != null) {
+      const when = node("span", "wb-when", ago(e.at, nowS));
+      when.title = new Date(e.at * 1000).toLocaleString();
+      head.appendChild(when);
+    }
+    card.appendChild(head);
+
+    if (e.kind === "session") {
+      const line = node("div", "wb-session-state");
+      const st = stateOf(e);
+      const dot = node("span", `wb-dot st-${st.cls}`);
+      dot.title = st.text;
+      line.appendChild(dot);
+      line.appendChild(node("span", "wb-state", st.text));
+      if (e.role) line.appendChild(node("span", "wb-role", e.role));
+      if (e.detail) line.appendChild(node("span", "wb-node-task", e.detail));
+      card.appendChild(line);
+      if (e.input) card.appendChild(inputBox(e.session));
+    } else if (e.detail) {
+      card.appendChild(node("div", "wb-ev-detail", e.detail));
+    }
+
+    if (e.kind === "issue") {
+      const meta = node("div", "wb-ev-meta");
+      if (e.status) meta.appendChild(node("span", `wb-issue-status s-${e.status}`, e.status));
+      if (e.assignee) meta.appendChild(node("span", "wb-assignee", e.assignee));
+      if (e.priority != null) meta.appendChild(node("span", "wb-priority", `P${e.priority}`));
+      if (meta.childNodes.length) card.appendChild(meta);
+    } else if (e.kind === "message") {
+      const meta = node("div", "wb-ev-meta");
+      if (e.mesh) meta.appendChild(node("span", "wb-mesh", e.mesh));
+      if (e.msg_type) meta.appendChild(node("span", "wb-msg-type", e.msg_type));
+      if (meta.childNodes.length) card.appendChild(meta);
+    } else if (e.kind === "thread" && e.open_asks) {
+      card.appendChild(node("span", "wb-badge needs", `질문 ${e.open_asks}`));
+    } else if (e.kind === "plan" && e.waiting) {
+      card.appendChild(node("span", "wb-badge needs", `결정 ${e.waiting}`));
+    }
+
+    if (e.options && e.options.length) {
+      card.appendChild(node("div", "wb-options", "선택지: " + e.options.join(" / ")));
+    }
+    const close = deadline(e.closes_at, nowS);
+    if (close) card.appendChild(node("div", "wb-deadline", close));
     return card;
   }
 
-  function restingRow(t, nowS) {
-    const row = node("div", "wb-resting");
-    row.appendChild(sessionLink(t.root, "wb-session wb-root"));
-    if (t.issue) row.appendChild(issueLink(t.issue));
-    else if (t.task_line) row.appendChild(node("span", "wb-node-task", t.task_line));
-    row.appendChild(node("span", "wb-project", t.project));
-    row.appendChild(node("span", "wb-counts", `세션 ${t.sessions}`));
-    if (t.parked) row.appendChild(node("span", "wb-badge parked", `정리 ${t.parked}`));
-    if (t.last_activity_at) row.appendChild(node("span", "wb-when", `활동 ${ago(t.last_activity_at, nowS)}`));
-    return row;
+  function epicCell(row, nowS) {
+    const epic = node("div", "wb-epic");
+    const head = node("div", "wb-epic-head");
+    if (row.issue && row.issue.id) {
+      const a = node("a", "wb-issue-id", row.issue.id);
+      a.href = `#/beads/${encodeURIComponent(row.issue.id)}`;
+      head.appendChild(a);
+    } else if (row.kind === "session") {
+      const root = row.id.startsWith("session:") ? row.id.slice("session:".length) : row.id;
+      const a = node("a", "wb-session wb-root", root);
+      a.href = `#/s/${encodeURIComponent(root)}`;
+      head.appendChild(a);
+    }
+    if (row.pinned) {
+      const mark = node("span", "wb-pin-mark", "pin");
+      mark.title = "세션이 이 일감에 관심을 걸었습니다";
+      head.appendChild(mark);
+    }
+    if (row.needs_user) head.appendChild(node("span", "wb-badge needs", `결정 ${row.needs_user}`));
+    if (row.parked) head.appendChild(node("span", "wb-badge parked", `정리 ${row.parked}`));
+    epic.appendChild(head);
+    epic.appendChild(node("div", "wb-epic-title", row.title || row.id));
+
+    const meta = node("div", "wb-epic-meta");
+    if (row.issue && row.issue.status) {
+      meta.appendChild(node("span", `wb-issue-status s-${row.issue.status}`, row.issue.status));
+    }
+    if (row.issue && row.issue.issue_type) meta.appendChild(node("span", "wb-type", row.issue.issue_type));
+    if (row.issue && row.issue.priority != null) {
+      meta.appendChild(node("span", "wb-priority", `P${row.issue.priority}`));
+    }
+    if (row.project && row.project !== "default") meta.appendChild(node("span", "wb-project", row.project));
+    const counts = [];
+    if (row.live) counts.push(`실행 ${row.live}`);
+    if (row.busy) counts.push(`작업 중 ${row.busy}`);
+    if (row.ended) counts.push(`종료 ${row.ended}`);
+    if (counts.length) meta.appendChild(node("span", "wb-counts", counts.join(" · ")));
+    if (row.last_activity_at) {
+      meta.appendChild(node("span", "wb-when", `활동 ${ago(row.last_activity_at, nowS)}`));
+    }
+    epic.appendChild(meta);
+
+    const p = row.progress || {};
+    if (row.issue_id) {
+      const prog = node("div", "wb-progress");
+      const bar = node("div", "wb-bar");
+      const fill = node("div", "wb-bar-fill");
+      fill.style.width = `${Math.max(0, Math.min(100, p.percent || 0))}%`;
+      bar.appendChild(fill);
+      prog.appendChild(bar);
+      let text = `하위 일감 ${p.done || 0}/${p.total || 0}`;
+      if (p.current) text += ` · 진행 ${p.current}`;
+      prog.appendChild(node("span", "wb-progress-text", text));
+      epic.appendChild(prog);
+    }
+    return epic;
   }
 
-  function section(title, count, body, { folded = false, hint = "" } = {}) {
-    const box = folded ? node("details", "wb-section") : node("section", "wb-section");
-    const head = node(folded ? "summary" : "h3", "wb-section-head");
-    head.appendChild(node("span", "wb-section-title", title));
-    head.appendChild(node("span", "wb-section-count", String(count)));
-    if (hint) head.appendChild(node("span", "wb-hint", hint));
-    box.appendChild(head);
-    box.appendChild(body);
-    return box;
+  function rowView(row, nowS) {
+    const el = node("div", "wb-row"
+      + (row.pinned ? " pinned" : "")
+      + (row.needs_user ? " has-needs" : ""));
+    el.dataset.issue = row.id;
+    el.dataset.kind = row.kind;
+    el.appendChild(epicCell(row, nowS));
+    const groups = groupEvents(row.events);
+    for (const col of KIND_COLUMNS) {
+      const cell = node("div", `wb-cell col-${col.key}`);
+      cell.dataset.col = col.key;
+      const list = groups[col.key];
+      if (!list.length) cell.appendChild(node("span", "wb-empty-cell", "—"));
+      else for (const e of list) cell.appendChild(eventCard(e, nowS));
+      el.appendChild(cell);
+    }
+    return el;
+  }
+
+  function matrixHead() {
+    const head = node("div", "wb-mhead");
+    head.appendChild(node("div", "wb-head-epic", "에픽 · 최상위 일감"));
+    for (const col of KIND_COLUMNS) {
+      head.appendChild(node("div", `wb-head-col col-${col.key}`, col.title));
+    }
+    return head;
   }
 
   function render() {
     const host = view();
     if (!host) return;
     const scroll = host.scrollTop;
+    saveFocus();
     host.replaceChildren();
     const top = node("div", "wb-top");
     top.appendChild(node("h2", "wb-title", "Work"));
     const c = data && data.counts;
     if (c) {
       top.appendChild(node("span", "wb-summary",
-        `응답 대기 ${c.needs} · 작업 트리 ${c.active_trees} (실행 세션 ${c.live_sessions}, ` +
-        `작업 중 ${c.busy_sessions}) · 쉬는 트리 ${c.resting_trees} · 정리 대기 ${c.parked}`));
+        `행 ${c.rows} · 응답 대기 ${c.needs_user} · 고정 ${c.pinned_rows} · ` +
+        `실행 세션 ${c.live_sessions} · 작업 중 ${c.busy_sessions}`));
     }
     const pick = node("select", "wb-project-pick");
     pick.appendChild(new Option("모든 프로젝트", ""));
@@ -271,8 +358,8 @@ globalThis.WorkboardPage = (() => {
     again.addEventListener("click", () => load());
     top.appendChild(again);
     if (data) {
-      const when = node("span", "wb-when", `${new Date(data.generated_at * 1000).toLocaleTimeString()} 기준`);
-      top.appendChild(when);
+      top.appendChild(node("span", "wb-when",
+        `${new Date(data.generated_at * 1000).toLocaleTimeString()} 기준`));
     }
     host.appendChild(top);
     if (error) host.appendChild(node("div", "wb-error", `읽기 실패: ${error}`));
@@ -281,53 +368,22 @@ globalThis.WorkboardPage = (() => {
       return;
     }
     const nowS = Date.now() / 1000;
-    const broken = Object.entries(data.sources || {}).filter(([, v]) => v !== "ok");
+    const broken = Object.entries(data.sources || {})
+      .filter(([, v]) => v !== "ok" && v !== "absent");
     if (broken.length) {
       host.appendChild(node("div", "wb-error",
         "일부 출처를 읽지 못함: " + broken.map(([k, v]) => `${k} (${v})`).join(", ")));
     }
-
-    const needs = node("div", "wb-list");
-    for (const d of data.needs || []) needs.appendChild(decisionRow(d, nowS, data));
-    if (!(data.needs || []).length) needs.appendChild(node("div", "wb-empty", "실행 중인 세션이 기다리는 결정이 없습니다."));
-    host.appendChild(section("응답 대기", (data.needs || []).length, needs,
-      { hint: "실행 중인 세션을 멈추고 있는 결정 · 긴급, 오래된 순" }));
-
-    const trees = node("div", "wb-trees");
-    for (const t of data.trees || []) trees.appendChild(treeCard(t, nowS));
-    if (!(data.trees || []).length) trees.appendChild(node("div", "wb-empty", "실행 중인 세션이 없습니다."));
-    host.appendChild(section("작업 트리", (data.trees || []).length, trees,
-      { hint: "루트 세션과 그 아래 spawn된 세션 · 응답 대기 → 작업 중 → 최근 활동 순" }));
-
-    const resting = node("div", "wb-list");
-    for (const t of data.resting || []) resting.appendChild(restingRow(t, nowS));
-    host.appendChild(section("쉬는 트리", (data.resting || []).length, resting,
-      { folded: true, hint: "실행 중인 세션이 없는 트리(보류·일시정지·실패)" }));
-
-    const parked = node("div", "wb-list");
-    for (const d of data.parked || []) parked.appendChild(decisionRow(d, nowS, data));
-    host.appendChild(section("정리 대기 결정", (data.parked || []).length, parked,
-      { folded: true, hint: "실행 중이 아닌 세션의 결정 — 대부분 보류된 세션의 release-decision" }));
-    host.scrollTop = scroll;
-  }
-
-  async function loadIssues(board) {
-    const want = issueIds(board).filter(id => !issueAsked.has(id));
-    if (!want.length) return;
-    for (const id of want) issueAsked.add(id);
-    for (let i = 0; i < want.length; i += ISSUE_BATCH) {
-      const chunk = want.slice(i, i + ISSUE_BATCH);
-      try {
-        const response = await api(`/api/beads/issues?ids=${chunk.map(encodeURIComponent).join(",")}`);
-        const body = await response.json();
-        if (!response.ok) throw Error(body.error || `HTTP ${response.status}`);
-        for (const it of body.issues || []) issues.set(it.id, { title: it.title || "", status: it.status || "" });
-        for (const id of body.unread || []) issueAsked.delete(id);   // ask again next poll
-      } catch {
-        for (const id of chunk) issueAsked.delete(id);
-      }
+    if (!(data.rows || []).length) {
+      host.appendChild(node("div", "wb-empty", "표시할 작업이 없습니다."));
+      return;
     }
-    if (view() && !view().classList.contains("hidden")) render();
+    const matrix = node("div", "wb-matrix");
+    matrix.appendChild(matrixHead());
+    for (const row of data.rows) matrix.appendChild(rowView(row, nowS));
+    host.appendChild(matrix);
+    host.scrollTop = scroll;
+    restoreFocus();
   }
 
   async function load() {
@@ -352,7 +408,6 @@ globalThis.WorkboardPage = (() => {
         pollTimer = setTimeout(load, POLL_MS);
       }
     }
-    if (seq === sequence && data) loadIssues(data);
   }
 
   function open() {
@@ -366,5 +421,5 @@ globalThis.WorkboardPage = (() => {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   }
 
-  return { open, stop, span, ago, deadline, visibleNodes, issueIds, pathTo, stateOf };
+  return { open, stop, span, ago, deadline, stateOf, groupEvents, KIND_COLUMNS };
 })();

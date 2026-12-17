@@ -125,15 +125,17 @@ let reads = [];
 // Every /api/workboard read (case 5).
 let boardReads = 0;
 const BOARD = { generated_at: now, project: null, projects: ["p"], sources: {},
-  counts: { needs: 0, parked: 0, active_trees: 1, resting_trees: 0, live_sessions: 1,
-            busy_sessions: 0, dropped_decisions: 0 },
-  needs: [], parked: [], resting: [],
-  trees: [{ root: "s1", project: "p", issue: null, task_line: "fixture task", active: true,
-            sessions: 1, live: 1, busy: 0, ended: 0, needs: 0, parked: 0,
-            oldest_need_at: null, last_activity_at: now,
-            nodes: [{ name: "s1", parent: null, category: "running", status: "idle",
-                      live: true, project: "p", depth: 0, needs: 0, parked: 0,
-                      parent_waits: 0, child_count: 0 }] }] };
+  counts: { rows: 1, pinned_rows: 0, needs_user: 0, parked: 0, events: 1,
+            live_sessions: 1, busy_sessions: 0 },
+  rows: [{ id: "session:s1", kind: "session", issue_id: null, issue: null,
+           title: "fixture task", project: "p", pinned: false, needs_user: 0, parked: 0,
+           live: 1, busy: 0, sessions: 1, ended: 0,
+           progress: { total: 0, done: 0, current: 0, percent: 0 }, last_activity_at: now,
+           events: [{ id: "session:s1", kind: "session", kind_label: "세션", issue: null,
+                      session: "s1", title: "s1", detail: "", at: now, href: "#/s/s1",
+                      needs_user: false, urgent: false, pinned: false, parked: false,
+                      options: [], closes_at: null, state: "idle", status: "idle",
+                      live: true, input: true }] }] };
 
 const TYPES = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html" };
 const server = http.createServer((req, res) => {
@@ -324,7 +326,7 @@ const server = http.createServer((req, res) => {
     await load("#/work", { holdSessions: true });
     releaseDaemon();
     await until(() => sessionsWaiters.length >= 1, "the rail's sessions read (#/work)");
-    await page.waitForSelector("#work-view .wb-tree", { timeout: HARNESS_TIMEOUT });
+    await page.waitForSelector("#work-view .wb-row", { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.evaluate(() => booted), false,
                  "#/work: the board stands while boot() is still reading");
     assert.equal(boardReads, 1, "#/work: one board read before the tail");

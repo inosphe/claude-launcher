@@ -2165,6 +2165,79 @@ class ThreadStore:
             "agent_seq": int(agent_seq),
         }
 
+    def work_threads(self, owners: Any, issues: Any = (), *, limit: int = 200) -> list[dict]:
+        """Thread summaries for the work board (daemon/workboard.py,
+        claunch-7oy1d).
+
+        The threads owned by ``owners``, plus any thread whose work report
+        names one of ``issues``. Each row carries what the board's thread
+        event needs -- title, open/closed, topic, last activity, the last
+        message's excerpt, the unanswered ask count and id -- and ``issues``,
+        the issue ids its work reports name, so the board can file a thread
+        under the right row. Newest activity first, at most ``limit``.
+        """
+        names = [str(o) for o in owners or () if o]
+        wanted = {str(i) for i in issues or () if i}
+        with self._connect() as db:
+            ids: set = set()
+            for start in range(0, len(names), 500):
+                chunk = names[start:start + 500]
+                marks = ", ".join("?" for _ in chunk)
+                for r in db.execute(
+                        f"SELECT id FROM threads WHERE session IN ({marks})", tuple(chunk)):
+                    ids.add(r["id"])
+            issue_of: dict = {}
+            if wanted:
+                rows = db.execute(
+                    "SELECT thread, data FROM messages"
+                    " WHERE data IS NOT NULL AND json_extract(data, '$.work_report') IS NOT NULL"
+                ).fetchall()
+                for r in rows:
+                    try:
+                        data = json.loads(r["data"] or "{}")
+                    except ValueError:
+                        continue
+                    work = data.get("work_report") if isinstance(data, dict) else None
+                    items = work.get("items") if isinstance(work, dict) else None
+                    for item in items or []:
+                        if isinstance(item, dict) and item.get("issue") in wanted:
+                            ids.add(r["thread"])
+                            issue_of.setdefault(r["thread"], set()).add(item["issue"])
+            out = []
+            for tid in ids:
+                row = db.execute("SELECT * FROM threads WHERE id = ?", (tid,)).fetchone()
+                if row is None:
+                    continue
+                last = db.execute(
+                    "SELECT body, author, at, data FROM messages"
+                    " WHERE thread = ? ORDER BY seq DESC LIMIT 1", (tid,)).fetchone()
+                if last is not None and last["data"]:
+                    try:
+                        data = json.loads(last["data"] or "{}")
+                    except ValueError:
+                        data = {}
+                    work = data.get("work_report") if isinstance(data, dict) else None
+                    for item in (work or {}).get("items") or []:
+                        if isinstance(item, dict) and item.get("issue"):
+                            issue_of.setdefault(tid, set()).add(item["issue"])
+                asks = db.execute(
+                    "SELECT mid FROM messages WHERE thread = ? AND kind = 'ask'"
+                    " AND author = 'agent' AND json_extract(data, '$.answer') IS NULL"
+                    " AND json_extract(data, '$.withdrawal') IS NULL ORDER BY seq",
+                    (tid,)).fetchall()
+                out.append({
+                    "id": tid, "thread": tid, "session": row["session"],
+                    "title": row["title"] or "", "status": row["status"],
+                    "topic": row["topic_summary"] if "topic_summary" in row.keys() else "",
+                    "updated_at": row["updated_at"],
+                    "excerpt": _excerpt(last["body"] or "") if last is not None else "",
+                    "last_author": last["author"] if last is not None else "",
+                    "open_asks": len(asks), "open_ask_id": asks[0]["mid"] if asks else None,
+                    "issues": sorted(issue_of.get(tid) or ()),
+                })
+            out.sort(key=lambda t: (t["updated_at"] or "", t["id"]), reverse=True)
+            return out[:limit]
+
     def open_plain_asks(self, owners: Any) -> list[dict]:
         """The unanswered, un-withdrawn asks of ``owners`` that carry no run
         gate, oldest first, each with its ``session`` and thread title -- the

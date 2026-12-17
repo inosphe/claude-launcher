@@ -1,37 +1,34 @@
-"""The work board (claunch-29dda): every task tree and what it waits on.
+"""The work board (claunch-7oy1d): a 2-D matrix of open epics and progress.
 
-Replaces the decision timeline (``timeline/``) and the context page
-(``ctxsum*``, the attention path). ``docs/workboard.md`` records why those
-two failed and why the unit here is the spawn tree.
+Rows are the top-level beads issues (epics, or a session tree when the work
+has no issue on the board). Each row's right side is a list of ``events``:
+every element a person watches on a piece of work -- the sessions on it and
+their state, the child issues, the thread messages, the plan, the mesh
+messages, the gates and nudges that wait on a person, and the pins a session
+put on the issue as its interest.
 
 One read, ``GET /api/workboard``, built on demand from the daemon's own
-records -- the session registry, the gate registry, the spawn/kill/adopt/
-restart gates, the QA store and the thread store. Nothing is copied into a
-ledger, nothing is polled in the background, and no model is called, so the
-answer cannot drift from the records it is read from.
+records -- the session registry, the beads boards' issue graphs, the gate
+registry, the spawn/kill/adopt/restart gates, the QA store, the thread store,
+the plan rail, the nudge board, the mesh log and the pin store. Nothing is
+copied into a ledger and no model is called, so the answer cannot drift from
+the records it is read from.
 
-The unit is the **task tree**: a root session (one with no parent, or whose
-parent record is gone) and every session spawned under it. A root is what a
-person started for one request, so a tree is one piece of the person's work;
-project is a filter over trees, and a mesh is a messaging topology that spans
-projects, so neither is the unit.
+A session pins an issue with ``work_pin`` (MCP), ``claunch work pin`` (CLI)
+or ``POST /api/work/pins``. A pin is a weak relation: the row it names comes
+first on the board and the pin itself is an event on that row. ``assignee``
+and the issue graph are not touched.
 
-Each open decision is put in one of two buckets:
+Each decision is an event on the row of the session that waits on it:
 
-``needs``
-    Waiting on the person and holding up a session that is still running:
-    a run gate the parent does not hold, a spawn/kill/adopt/restart request,
-    an open QA question, an unanswered thread ask. One list, oldest first --
-    the person's single queue.
+``needs_user``
+    The event asks the person to decide or answer.
 ``parked``
-    A decision of a session that is no longer running (held, paused,
-    delayed, failed). Most of these are ``settle/release-decision`` asks of
-    sessions that finished their work and were put on hold; they are kept
-    off the queue because answering them does not move any running work.
-    (2026-12-07: 234 of 264 open gates were these.)
-
-A gate whose card says ``held_by_parent`` is the parent's to answer and is
-counted on the node as ``parent_waits``, not on either list.
+    The session that waits is no longer running (held, paused, delayed,
+    failed). The event is still shown, but it is not counted on the row's
+    ``needs_user`` and the row does not sort ahead of a running wait.
+``for_parent``
+    A gate the parent session answers; ``needs_user`` is false.
 """
 
 from __future__ import annotations
@@ -40,9 +37,12 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from aiohttp import web
+
+from . import paths
+from .work_pins import PinError, PinStore
 
 log = logging.getLogger(__name__)
 
@@ -51,14 +51,28 @@ log = logging.getLogger(__name__)
 RUNNING = "running"
 READ_CATEGORIES = frozenset({RUNNING, "hold", "paused", "delayed", "failed"})
 
+#: Issue statuses that mean someone is working the issue right now.
+IN_PROGRESS_STATUSES = frozenset({"in_progress", "in_review", "blocked"})
+
 #: How much of a decision's prompt rides the row.
 DETAIL_CHARS = 280
 
-#: Rows of the gate registry's open list read per answer. 264 open gates on
-#: 2026-12-07; the bound only guards a pathological registry.
+#: Rows of the gate registry's open list read per answer.
 GATE_LIMIT = 5000
 
-#: Decision kinds, in the words the page shows.
+#: Per-row caps on repeated event kinds. The counts of the whole set stay on
+#: the row (``counts`` / ``progress``); the caps only bound the answer.
+ISSUE_EVENT_LIMIT = 80
+THREAD_EVENT_LIMIT = 40
+MESSAGE_EVENT_LIMIT = 25
+
+#: Mesh log window: this many newest messages per mesh and nothing older
+#: than this age.
+MESH_LOG_LIMIT = 40
+MESH_MAX_AGE = 86400.0
+
+#: Decision kinds, in the words the page shows. The last six are event kinds
+#: that are not decisions.
 KIND_LABEL = {
     "gate": "런 게이트",
     "spawn": "생성 승인",
@@ -67,6 +81,26 @@ KIND_LABEL = {
     "restart": "재기동 승인",
     "qa": "QA 질문",
     "ask": "스레드 질문",
+    "nudge": "nudge",
+    "session": "세션",
+    "plan": "plan",
+    "issue": "일감",
+    "thread": "스레드",
+    "message": "메시지",
+    "pin": "pin",
+}
+
+#: Within a row: pinned first, then open decisions, then by kind, newest first.
+KIND_ORDER = {
+    "nudge": 0, "gate": 1, "ask": 2, "qa": 3, "spawn": 4, "kill": 5, "adopt": 6,
+    "restart": 7, "session": 8, "plan": 9, "issue": 10, "thread": 11,
+    "message": 12, "pin": 13,
+}
+
+#: Issue statuses in the order child issues are listed (open work first).
+ISSUE_STATUS_RANK = {
+    "in_progress": 0, "in_review": 1, "blocked": 2, "in_ready": 3,
+    "open": 4, "closed": 5,
 }
 
 
@@ -217,35 +251,136 @@ def ask_decisions(asks: Iterable[Mapping[str, Any]]) -> List[dict]:
     return out
 
 
+def nudge_decisions(nudges: Iterable[Mapping[str, Any]]) -> List[dict]:
+    """Pending flow nudges (``flow_nudge.NudgeBoard.list``) as decisions."""
+    out = []
+    for n in nudges or ():
+        if not isinstance(n, dict) or n.get("status") != "pending":
+            continue
+        items = [str(i) for i in (n.get("items") or []) if i]
+        workflow = str(n.get("workflow") or "")
+        title = "nudge" + (f": {workflow}" if workflow else "")
+        detail = excerpt(n.get("message"))
+        if items:
+            detail = (detail + " · " if detail else "") + " · ".join(items[:4])
+        out.append({
+            "key": f"nudge:{n.get('id')}", "kind": "nudge",
+            "session": str(n.get("session") or ""),
+            "title": title, "detail": detail,
+            "opened_at": to_epoch(n.get("opened")),
+            "closes_at": None, "urgent": False, "options": [],
+            "for_parent": False, "nudge_kind": n.get("kind") or "flow",
+            "items": items, "run": n.get("run"),
+        })
+    return out
+
+
 # --------------------------------------------------------------------------- #
-# the board
+# events and the board
 # --------------------------------------------------------------------------- #
 
 
-def _sort_key(d: Mapping[str, Any]):
-    # urgent first, then oldest first; an unknown time goes last
-    t = d.get("opened_at")
-    return (not d.get("urgent"), t is None, t or 0.0, d.get("key") or "")
+def event(kind: str, *, id: str, issue: Optional[str] = None, title: str = "",
+          detail: str = "", at: Optional[float] = None,
+          session: Optional[str] = None, href: Optional[str] = None,
+          needs_user: bool = False, urgent: bool = False, pinned: bool = False,
+          parked: bool = False, **extra: Any) -> dict:
+    """One progress element on a row, in the board's common shape."""
+    out = {
+        "id": id,
+        "kind": kind,
+        "kind_label": KIND_LABEL.get(kind, kind),
+        "issue": issue,
+        "session": session,
+        "title": title,
+        "detail": detail,
+        "at": at,
+        "href": href,
+        "needs_user": bool(needs_user),
+        "urgent": bool(urgent),
+        "pinned": bool(pinned),
+        "parked": bool(parked),
+    }
+    out.update(extra)
+    return out
+
+
+def _event_sort_key(e: Mapping[str, Any]):
+    t = e.get("at")
+    return (
+        not e.get("pinned"),
+        not (e.get("needs_user") and not e.get("parked")),
+        KIND_ORDER.get(str(e.get("kind") or ""), 50),
+        t is None, -(t or 0.0), str(e.get("id") or ""),
+    )
+
+
+def _session_state(s: Mapping[str, Any]) -> str:
+    if not s.get("live"):
+        return str(s.get("category") or "ended")
+    status = s.get("status")
+    if status in ("busy", "starting"):
+        return status
+    return "idle"
+
+
+def _norm_issue(raw: Mapping[str, Any]) -> dict:
+    return {
+        "id": str(raw.get("id") or "").strip(),
+        "title": str(raw.get("title") or ""),
+        "status": str(raw.get("status") or ""),
+        "priority": raw.get("priority"),
+        "issue_type": str(raw.get("issue_type") or raw.get("type") or "task"),
+        "assignee": str(raw.get("assignee") or ""),
+        "parent": str(raw.get("parent") or "") or None,
+        "updated_at": to_epoch(raw.get("updated_at")),
+        "created_at": to_epoch(raw.get("created_at")),
+        "board": str(raw.get("board") or raw.get("workspace") or ""),
+    }
+
+
+def issue_summary(it: Optional[Mapping[str, Any]], fallback_id: str) -> dict:
+    if not it:
+        return {"id": fallback_id, "title": fallback_id, "status": "", "priority": None,
+                "issue_type": "", "assignee": "", "updated_at": None, "board": ""}
+    return {k: it.get(k) for k in ("id", "title", "status", "priority", "issue_type",
+                                   "assignee", "updated_at", "board")}
 
 
 def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str, Any]],
-          *, now: Optional[float] = None, project: str = "") -> dict:
-    """The board from session rows and decisions.
+          *, issues: Iterable[Mapping[str, Any]] = (),
+          edges: Iterable[Mapping[str, Any]] = (), pins: Iterable[Mapping[str, Any]] = (),
+          plans: Optional[Mapping[str, Mapping[str, Any]]] = None,
+          threads: Iterable[Mapping[str, Any]] = (),
+          messages: Iterable[Mapping[str, Any]] = (),
+          nudges: Iterable[Mapping[str, Any]] = (),
+          now: Optional[float] = None, project: str = "") -> dict:
+    """The matrix from session rows, decisions and the issue graph.
 
     ``sessions``: dicts with ``name``, ``parent``, ``category``, ``status``
-    and optionally ``project``, ``issue``, ``task_line``, ``role``,
-    ``created_at``, ``last_activity_at``, ``held_at``, ``failed_at``.
-    ``decisions``: the dicts the ``*_decisions`` functions return.
-    ``project``: keep only the trees whose root is filed under it
-    (``"default"`` matches a root with no project).
+    and optionally ``project``, ``issue``, ``refs``, ``task_line``, ``role``,
+    ``created_at``, ``last_activity_at``, ``held_at``.
+    ``issues``: beads listing rows (``id``, ``title``, ``status``, ``priority``,
+    ``issue_type``, ``assignee``, ``parent``, ``updated_at``, ``board``).
+    ``edges``: ``{from, to, type}`` dependency edges (``from`` is the child).
+    ``pins``: ``{session, issue, note, at}``.
+    ``plans``: the plan rail (session -> summary).
+    ``threads``: ``ThreadStore.work_threads`` rows.
+    ``messages``: ``{id, mesh, from, to, type, body, at, sessions}``.
+    ``nudges``: ``NudgeBoard.list`` rows (pending ones become events).
+    ``project``: keep only rows filed under it (``"default"`` matches no
+    project).
     """
     now = time.time() if now is None else float(now)
-    rows: Dict[str, dict] = {}
+    plans = plans or {}
+
+    # -- sessions and their spawn trees ------------------------------------
+    sess: Dict[str, dict] = {}
     for s in sessions:
         name = str(s.get("name") or "")
         if not name or s.get("category") not in READ_CATEGORIES:
             continue
-        rows[name] = {
+        sess[name] = {
             "name": name,
             "parent": s.get("parent") or None,
             "category": s.get("category"),
@@ -253,135 +388,476 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "live": s.get("category") == RUNNING,
             "project": s.get("project") or "default",
             "issue": s.get("issue") or None,
+            "refs": [str(r) for r in (s.get("refs") or []) if r],
             "task_line": first_line(s.get("task_line") or s.get("task")),
             "role": s.get("role") or None,
             "created_at": to_epoch(s.get("created_at")),
             "last_activity_at": to_epoch(s.get("last_activity_at")),
             "held_at": to_epoch(s.get("held_at")),
-            "needs": 0, "parked": 0, "parent_waits": 0,
             "children": [],
         }
-
-    # The tree: a parent that is not on the board (archived, killed, never
-    # known) makes its child a root, and says so.
-    for r in rows.values():
+    for r in sess.values():
         p = r["parent"]
-        if p and p in rows and p != r["name"]:
-            rows[p]["children"].append(r["name"])
+        if p and p in sess and p != r["name"]:
+            sess[p]["children"].append(r["name"])
         else:
             r["parent_gone"] = bool(p)
             r["parent"] = None
 
-    def root_of(name: str) -> str:
+    def tree_root(name: str) -> str:
         seen = set()
-        while rows[name]["parent"] and name not in seen:
+        while sess[name]["parent"] and name not in seen:
             seen.add(name)
-            name = rows[name]["parent"]
+            name = sess[name]["parent"]
         return name
 
-    for r in rows.values():
-        r["root"] = root_of(r["name"])
+    for r in sess.values():
+        r["tree_root"] = tree_root(r["name"])
 
-    needs: List[dict] = []
-    parked: List[dict] = []
-    dropped = 0
-    for d in decisions:
-        r = rows.get(d.get("session") or "")
-        if r is None:
-            dropped += 1
+    # -- the issue graph ---------------------------------------------------
+    by_id: Dict[str, dict] = {}
+    for raw in issues:
+        it = _norm_issue(raw)
+        if it["id"]:
+            by_id[it["id"]] = it
+    parent_of: Dict[str, str] = {}
+    for e in edges or ():
+        if not isinstance(e, Mapping) or str(e.get("type") or "") != "parent-child":
             continue
-        item = dict(d)
-        item["root"] = r["root"]
-        item["kind_label"] = KIND_LABEL.get(item.get("kind"), item.get("kind"))
-        if item.pop("for_parent", False):
-            r["parent_waits"] += 1
-            continue
-        if r["live"]:
-            r["needs"] += 1
-            needs.append(item)
-        else:
-            r["parked"] += 1
-            parked.append(item)
-    needs.sort(key=_sort_key)
-    parked.sort(key=_sort_key)
+        child, parent = str(e.get("from") or ""), str(e.get("to") or "")
+        if child and parent and child != parent and child in by_id and parent in by_id:
+            parent_of.setdefault(child, parent)
+    for iid, it in by_id.items():
+        p = it.get("parent")
+        if p and p in by_id and p != iid:
+            parent_of.setdefault(iid, p)
+    children_of: Dict[str, List[str]] = {}
+    for child, parent in parent_of.items():
+        children_of.setdefault(parent, []).append(child)
 
-    def order(names: List[str]) -> List[str]:
-        # live before ended, then most recently active first, then by name
-        return sorted(names, key=lambda n: (not rows[n]["live"],
-                                            -(rows[n]["last_activity_at"] or 0.0), n))
+    def issue_root(iid: str) -> str:
+        seen = set()
+        cur = iid
+        while cur in parent_of and cur not in seen:
+            seen.add(cur)
+            cur = parent_of[cur]
+        return cur
 
-    trees: List[dict] = []
-    for root in order([n for n, r in rows.items() if r["parent"] is None]):
-        top = rows[root]
-        if project and top["project"] != project:
-            continue
-        flat: List[dict] = []
-        stack = [(root, 0)]
-        guard = set()
+    def descendants(root: str) -> List[str]:
+        out: List[str] = []
+        stack, seen = [root], {root}
         while stack:
-            name, depth = stack.pop()
-            if name in guard:
+            cur = stack.pop()
+            for c in children_of.get(cur, ()):
+                if c in seen or c not in by_id:
+                    continue
+                seen.add(c)
+                out.append(c)
+                stack.append(c)
+        return out
+
+    # -- who works on what -------------------------------------------------
+    issue_sessions: Dict[str, set] = {}
+    session_issues: Dict[str, set] = {}
+
+    def link(name: str, iid: str) -> None:
+        if name in sess and iid:
+            issue_sessions.setdefault(iid, set()).add(name)
+            session_issues.setdefault(name, set()).add(iid)
+
+    for name, r in sess.items():
+        if r["issue"]:
+            link(name, r["issue"])
+        for iid in r["refs"]:
+            link(name, iid)
+    for iid, it in by_id.items():
+        who = it.get("assignee")
+        if who and who in sess:
+            link(who, iid)
+    pin_rows: List[dict] = []
+    for p in pins or ():
+        if not isinstance(p, Mapping):
+            continue
+        name, iid = str(p.get("session") or ""), str(p.get("issue") or "")
+        if not name or not iid:
+            continue
+        rec = {"session": name, "issue": iid, "note": str(p.get("note") or ""),
+               "at": to_epoch(p.get("at"))}
+        pin_rows.append(rec)
+        link(name, iid)
+
+    def own_roots(name: str) -> set:
+        return {issue_root(iid) for iid in session_issues.get(name, ())}
+
+    _eff_cache: Dict[str, set] = {}
+
+    def effective_roots(name: str) -> set:
+        if name in _eff_cache:
+            return _eff_cache[name]
+        own = own_roots(name)
+        if not own:
+            p = sess[name]["parent"]
+            own = effective_roots(p) if p and p in sess else set()
+        _eff_cache[name] = own
+        return own
+
+    # -- which roots become rows -------------------------------------------
+    roots: set = set()
+    for iid in issue_sessions:
+        roots.add(issue_root(iid))
+    for iid, it in by_id.items():
+        if it["status"] in IN_PROGRESS_STATUSES:
+            roots.add(issue_root(iid))
+    pin_by_root: Dict[str, List[dict]] = {}
+    for rec in pin_rows:
+        root = issue_root(rec["issue"])
+        pin_by_root.setdefault(root, []).append(rec)
+        roots.add(root)
+
+    row_map: Dict[str, dict] = {}
+    for root in roots:
+        it = by_id.get(root)
+        row_map[root] = {
+            "id": root,
+            "kind": "epic" if it and it.get("issue_type") == "epic" else "issue",
+            "issue_id": root,
+            "issue": issue_summary(it, root) if it else None,
+            "title": (it["title"] if it and it["title"] else root),
+            "project": "default",
+            "pinned": bool(pin_by_root.get(root)),
+            "needs_user": 0,
+            "parked": 0,
+            "live": 0,
+            "busy": 0,
+            "sessions": 0,
+            "ended": 0,
+            "progress": {"total": 0, "done": 0, "current": 0, "percent": 0},
+            "last_activity_at": None,
+            "counts": {},
+            "events": [],
+        }
+
+    # A session tree with no issue root of its own is a row of its own.
+    for name, r in sess.items():
+        if effective_roots(name):
+            continue
+        tr = r["tree_root"]
+        key = f"session:{tr}"
+        if key in row_map:
+            continue
+        top = sess[tr]
+        row_map[key] = {
+            "id": key, "kind": "session", "issue_id": None, "issue": None,
+            "title": top["task_line"] or tr, "project": top["project"],
+            "pinned": False, "needs_user": 0, "parked": 0,
+            "live": 0, "busy": 0, "sessions": 0, "ended": 0,
+            "progress": {"total": 0, "done": 0, "current": 0, "percent": 0},
+            "last_activity_at": None, "counts": {}, "events": [],
+        }
+
+    # -- which sessions belong to which row --------------------------------
+    row_sessions: Dict[str, set] = {key: set() for key in row_map}
+    for name in sess:
+        eff = [r for r in effective_roots(name) if r in row_map]
+        if eff:
+            for root in eff:
+                row_sessions[root].add(name)
+        else:
+            key = f"session:{sess[name]['tree_root']}"
+            if key in row_map:
+                row_sessions[key].add(name)
+
+    def row_keys_for_session(name: Optional[str]) -> List[str]:
+        if not name or name not in sess:
+            return []
+        eff = [r for r in effective_roots(name) if r in row_map]
+        if eff:
+            return eff
+        key = f"session:{sess[name]['tree_root']}"
+        return [key] if key in row_map else []
+
+    def add_event(key: str, ev: dict) -> None:
+        row = row_map.get(key)
+        if row is None:
+            return
+        item = dict(ev)
+        item["issue"] = row["issue_id"]
+        row["events"].append(item)
+
+    # -- pins --------------------------------------------------------------
+    for rec in pin_rows:
+        key = issue_root(rec["issue"])
+        if key not in row_map:
+            continue
+        sess_live = rec["session"] in sess and sess[rec["session"]]["live"]
+        add_event(key, event(
+            "pin", id=f"pin:{rec['session']}:{rec['issue']}",
+            title=rec["session"], detail=rec["note"], at=rec["at"],
+            session=rec["session"], href=f"#/s/{rec['session']}",
+            pinned=True, note=rec["note"], live=sess_live,
+        ))
+
+    # -- child issues and progress -----------------------------------------
+    for key, row in row_map.items():
+        if row["issue_id"] is None:
+            continue
+        kids = descendants(key)
+        total = len(kids)
+        done = sum(1 for k in kids if by_id[k]["status"] == "closed")
+        current = sum(1 for k in kids if by_id[k]["status"] in IN_PROGRESS_STATUSES)
+        it = by_id.get(key)
+        percent = int(round(100.0 * done / total)) if total else (
+            100 if it and it["status"] == "closed" else 0)
+        row["progress"] = {"total": total, "done": done, "current": current,
+                           "percent": percent}
+        ordered = sorted(kids, key=lambda k: (
+            ISSUE_STATUS_RANK.get(by_id[k]["status"], 9),
+            -(by_id[k]["updated_at"] or 0.0), k))
+        row["counts"]["issues"] = total
+        for kid in ordered[:ISSUE_EVENT_LIMIT]:
+            itk = by_id[kid]
+            who = itk.get("assignee") or ""
+            add_event(key, event(
+                "issue", id=f"issue:{kid}", title=itk["title"] or kid,
+                detail=f"{kid}" + (f" · {who}" if who else ""),
+                at=itk.get("updated_at"), session=who if who in sess else None,
+                href=f"#/beads/{kid}",
+                issue_id=kid, status=itk["status"], priority=itk.get("priority"),
+                issue_type=itk.get("issue_type"), assignee=who,
+                depth=1 + _depth_in_tree(kid, key, parent_of),
+                sessions=sorted(issue_sessions.get(kid, ())),
+            ))
+
+    # -- sessions ----------------------------------------------------------
+    for key, names in row_sessions.items():
+        row = row_map[key]
+        pinned_here = {r["session"] for r in pin_by_root.get(key, [])}
+        for name in sorted(names):
+            s = sess[name]
+            st = _session_state(s)
+            add_event(key, event(
+                "session", id=f"session:{name}", title=name,
+                detail=s["task_line"] or "", at=s.get("last_activity_at"),
+                session=name, href=f"#/s/{name}",
+                pinned=name in pinned_here,
+                state=st, status=s["status"], category=s["category"],
+                live=s["live"], busy=s["status"] == "busy",
+                role=s["role"], parent=s["parent"], project=s["project"],
+                issue=s["issue"], task=s["task_line"],
+                input=True,
+            ))
+
+    # -- plans -------------------------------------------------------------
+    plan_seen = set()
+    for name, plan in plans.items():
+        if not isinstance(plan, Mapping):
+            continue
+        iid = str(plan.get("issue") or "").strip()
+        if iid:
+            keys = [issue_root(iid)] if issue_root(iid) in row_map else []
+            if not keys:
+                keys = row_keys_for_session(name)
+        else:
+            keys = row_keys_for_session(name)
+        if not keys:
+            continue
+        waiting = int(plan.get("waiting") or 0)
+        steps = int(plan.get("steps") or 0)
+        done = int(plan.get("done") or 0)
+        ev = event(
+            "plan", id=f"plan:{name}", title=str(plan.get("title") or "plan"),
+            detail=f"{done}/{steps} 단계" + (f" · 대기 {waiting}" if waiting else ""),
+            at=to_epoch(plan.get("updated_at")), session=name,
+            href=f"#/s/{name}",
+            needs_user=waiting > 0,
+            steps=steps, done=done, current=plan.get("current"),
+            waiting=waiting, blocked=int(plan.get("blocked") or 0),
+            closable=bool(plan.get("closable")), plan_issue=iid or None,
+        )
+        for key in keys:
+            sig = (key, name)
+            if sig in plan_seen:
                 continue
-            guard.add(name)
-            r = rows[name]
-            node = {k: v for k, v in r.items() if k not in ("children", "root")}
-            node["depth"] = depth
-            node["child_count"] = len(r["children"])
-            flat.append(node)
-            for child in reversed(order(r["children"])):
-                stack.append((child, depth + 1))
-        tree_needs = [d for d in needs if d["root"] == root]
-        tree_parked = [d for d in parked if d["root"] == root]
-        acts = [n["last_activity_at"] for n in flat if n["last_activity_at"]]
-        trees.append({
-            "root": root,
-            "project": top["project"],
-            "issue": top["issue"],
-            "task_line": top["task_line"],
-            "active": any(n["live"] for n in flat),
-            "sessions": len(flat),
-            "live": sum(1 for n in flat if n["live"]),
-            "busy": sum(1 for n in flat if n["live"] and n["status"] == "busy"),
-            "ended": sum(1 for n in flat if not n["live"]),
-            "needs": len(tree_needs),
-            "parked": len(tree_parked),
-            "oldest_need_at": min((d["opened_at"] for d in tree_needs if d["opened_at"]),
-                                  default=None),
-            "last_activity_at": max(acts, default=None),
-            "nodes": flat,
+            plan_seen.add(sig)
+            add_event(key, ev)
+
+    # -- decisions and nudges ----------------------------------------------
+    all_decisions = list(decisions or ()) + nudge_decisions(nudges)
+    for d in all_decisions:
+        name = d.get("session") or ""
+        keys = row_keys_for_session(name)
+        if not keys:
+            continue
+        live = name in sess and sess[name]["live"]
+        for_parent = bool(d.get("for_parent"))
+        ev = event(
+            d["kind"], id=str(d.get("key") or ""), title=str(d.get("title") or ""),
+            detail=str(d.get("detail") or ""), at=d.get("opened_at"), session=name,
+            href=f"#/s/{name}" if name else None,
+            needs_user=not for_parent, urgent=bool(d.get("urgent")),
+            parked=not live and not for_parent, for_parent=for_parent,
+            options=list(d.get("options") or []),
+            closes_at=d.get("closes_at"),
+            kind_label=d.get("kind_label") or KIND_LABEL.get(d["kind"], d["kind"]),
+            recommended=d.get("recommended"), workflow=d.get("workflow") or "",
+            thread=d.get("thread"), live=live,
+            nudge_kind=d.get("nudge_kind"), items=d.get("items"),
+        )
+        for key in keys:
+            add_event(key, ev)
+
+    # -- threads -----------------------------------------------------------
+    thread_seen = set()
+    for t in threads or ():
+        tid = str(t.get("id") or t.get("thread") or "")
+        if not tid:
+            continue
+        owner = str(t.get("session") or "")
+        keys = []
+        for iid in t.get("issues") or ():
+            root = issue_root(str(iid))
+            if root in row_map:
+                keys.append(root)
+        if not keys:
+            keys = row_keys_for_session(owner)
+        if not keys:
+            continue
+        ev = event(
+            "thread", id=f"thread:{tid}", title=str(t.get("title") or tid),
+            detail=excerpt(t.get("topic") or t.get("excerpt") or ""),
+            at=to_epoch(t.get("updated_at")), session=owner or None,
+            href=f"#/threads/tree/{tid.lower()}",
+            status=str(t.get("status") or ""),
+            open_asks=int(t.get("open_asks") or 0),
+            topic=str(t.get("topic") or ""), excerpt_text=str(t.get("excerpt") or ""),
+            issues=list(t.get("issues") or ()), thread=tid,
+        )
+        for key in keys:
+            sig = (key, tid)
+            if sig in thread_seen:
+                continue
+            thread_seen.add(sig)
+            add_event(key, ev)
+
+    # -- mesh messages -----------------------------------------------------
+    message_seen = set()
+    for m in messages or ():
+        mid = str(m.get("id") or "")
+        if not mid:
+            continue
+        senders = [str(x) for x in (m.get("sessions") or ()) if x]
+        keys = []
+        for name in senders:
+            for key in row_keys_for_session(name):
+                if key not in keys:
+                    keys.append(key)
+        if not keys:
+            continue
+        frm = str(m.get("from") or "")
+        to = m.get("to") or []
+        if isinstance(to, str):
+            to = [to]
+        add_ev = event(
+            "message", id=f"message:{mid}",
+            title=f"{frm} → {', '.join(str(x) for x in to) or '?'}",
+            detail=excerpt(m.get("body"), 200), at=to_epoch(m.get("at")),
+            session=senders[0] if senders else None,
+            mesh=str(m.get("mesh") or ""), from_=frm, to=list(to),
+            msg_type=str(m.get("type") or ""), sessions=senders,
+        )
+        for key in keys:
+            sig = (key, mid)
+            if sig in message_seen:
+                continue
+            message_seen.add(sig)
+            row = row_map.get(key)
+            if row is None:
+                continue
+            have = sum(1 for e in row["events"] if e["kind"] == "message")
+            if have >= MESSAGE_EVENT_LIMIT:
+                continue
+            add_event(key, dict(add_ev))
+
+    # -- trim, count and order ---------------------------------------------
+    for key, row in row_map.items():
+        events = row["events"]
+        # keep the newest threads / messages when a row overflows the caps
+        for kind, cap in (("thread", THREAD_EVENT_LIMIT),):
+            matching = [e for e in events if e["kind"] == kind]
+            if len(matching) > cap:
+                drop = {id(e) for e in sorted(matching, key=_event_sort_key)[cap:]}
+                events = [e for e in events if id(e) not in drop]
+        events.sort(key=_event_sort_key)
+        row["events"] = events
+        row["needs_user"] = sum(1 for e in events
+                                if e["needs_user"] and not e["parked"] and not e.get("for_parent"))
+        row["parked"] = sum(1 for e in events if e["needs_user"] and e["parked"])
+        row["counts"].update({
+            "sessions": len(row_sessions.get(key, ())),
+            "issues": row["counts"].get("issues", 0),
+            "threads": sum(1 for e in events if e["kind"] == "thread"),
+            "messages": sum(1 for e in events if e["kind"] == "message"),
+            "pins": sum(1 for e in events if e["kind"] == "pin"),
         })
+        names = row_sessions.get(key, set())
+        live_names = [n for n in names if sess[n]["live"]]
+        row["sessions"] = len(names)
+        row["live"] = len(live_names)
+        row["busy"] = sum(1 for n in live_names if sess[n]["status"] == "busy")
+        row["ended"] = len(names) - len(live_names)
+        if row["kind"] == "session":
+            row["project"] = sess[next(iter(names))]["project"] if names else row["project"]
+        elif names:
+            # a row's project is the project of the sessions working it
+            projects = [sess[n]["project"] for n in names if sess[n]["project"] != "default"]
+            row["project"] = max(sorted(set(projects)), key=projects.count) if projects else "default"
+        acts = [e["at"] for e in events if e.get("at") is not None]
+        acts += [sess[n].get("last_activity_at") for n in names if sess[n].get("last_activity_at")]
+        if row["issue"] and row["issue"].get("updated_at"):
+            acts.append(row["issue"]["updated_at"])
+        row["last_activity_at"] = max(acts) if acts else None
 
-    # Active trees: those waiting on the person first (oldest wait first),
-    # then those working, then the idle ones by recent activity.
-    def tree_key(t):
-        return (t["needs"] == 0, t["oldest_need_at"] or 0.0, t["busy"] == 0,
-                -(t["last_activity_at"] or 0.0), t["root"])
+    rows = list(row_map.values())
+    projects = sorted({r["project"] for r in rows})
+    if project:
+        rows = [r for r in rows if r["project"] == project]
 
-    active = sorted((t for t in trees if t["active"]), key=tree_key)
-    resting = sorted((t for t in trees if not t["active"]),
-                     key=lambda t: (-(t["last_activity_at"] or 0.0), t["root"]))
-    kept = {t["root"] for t in trees}
-    needs = [d for d in needs if d["root"] in kept]
-    parked = [d for d in parked if d["root"] in kept]
-    projects = sorted({r["project"] for r in rows.values() if r["parent"] is None})
+    def row_key(r: Mapping[str, Any]):
+        return (
+            not r["pinned"],
+            r["needs_user"] == 0,
+            r["live"] == 0,
+            r["kind"] == "session",
+            -(r["last_activity_at"] or 0.0),
+            r["id"],
+        )
+
+    rows.sort(key=row_key)
+    all_events = [e for r in rows for e in r["events"]]
     return {
         "generated_at": now,
         "project": project or None,
         "projects": projects,
         "counts": {
-            "needs": len(needs),
-            "parked": len(parked),
-            "active_trees": len(active),
-            "resting_trees": len(resting),
-            "live_sessions": sum(t["live"] for t in active),
-            "busy_sessions": sum(t["busy"] for t in active),
-            "dropped_decisions": dropped,
+            "rows": len(rows),
+            "pinned_rows": sum(1 for r in rows if r["pinned"]),
+            "needs_user": sum(r["needs_user"] for r in rows),
+            "parked": sum(r["parked"] for r in rows),
+            "events": len(all_events),
+            "live_sessions": sum(r["live"] for r in rows),
+            "busy_sessions": sum(r["busy"] for r in rows),
         },
-        "needs": needs,
-        "trees": active,
-        "resting": resting,
-        "parked": parked,
+        "rows": rows,
     }
+
+
+def _depth_in_tree(iid: str, root: str, parent_of: Mapping[str, str]) -> int:
+    depth, cur, seen = 0, iid, set()
+    while cur in parent_of and cur not in seen and cur != root:
+        seen.add(cur)
+        cur = parent_of[cur]
+        depth += 1
+    return depth
 
 
 # --------------------------------------------------------------------------- #
@@ -391,10 +867,14 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
 
 def session_rows(manager) -> List[dict]:
     """The registry's records the board reads, as plain dicts."""
+    return session_rows_of(list(manager.list()))
+
+
+def session_rows_of(sessions: Iterable[Any]) -> List[dict]:
     from . import session as session_mod
 
     out = []
-    for s in manager.list():
+    for s in sessions:
         try:
             category = session_mod.session_category(s)
         except Exception:  # noqa: BLE001 - a broken record is left off
@@ -410,9 +890,16 @@ def session_rows(manager) -> List[dict]:
             last = s.last_activity_at()
         except Exception:  # noqa: BLE001
             last = None
+        refs: List[str] = []
+        try:
+            from . import beads as beads_mod
+            refs = beads_mod.issue_refs(getattr(sdef, "task", None))
+        except Exception:  # noqa: BLE001
+            refs = []
         out.append({
             "name": sdef.name, "parent": sdef.parent, "category": category,
             "status": status, "project": sdef.project, "issue": sdef.issue,
+            "refs": refs,
             "task_line": first_line(sdef.task), "role": sdef.role,
             "created_at": getattr(s, "created_at", None), "last_activity_at": last,
             "held_at": getattr(s, "held_at", None),
@@ -430,54 +917,256 @@ def plain_asks(threads, owners: Iterable[str]) -> List[dict]:
         return []
 
 
-def collect(app: Mapping[str, Any], *, project: str = "") -> dict:
-    """Read every source and build the board. Blocking: run off the loop."""
-    manager = app["manager"]
-    sessions = session_rows(manager)
-    names = [s["name"] for s in sessions]
-    decisions: List[dict] = []
-    sources: Dict[str, str] = {}
-
-    def read(label, fn):
+def mesh_messages(mesh, names: Sequence[str], *, now: float,
+                  limit: int = MESH_LOG_LIMIT, max_age: float = MESH_MAX_AGE) -> List[dict]:
+    """Recent mesh messages involving ``names``. Never raises: a mesh that
+    cannot be read leaves the board without message events."""
+    if mesh is None or not names:
+        return []
+    wanted = set(names)
+    try:
+        meshes = set()
+        for name in names:
+            for row in mesh.meshes_for_session(name) or ():
+                if row.get("mesh"):
+                    meshes.add(row["mesh"])
+    except Exception:  # noqa: BLE001
+        log.exception("workboard: mesh membership unreadable")
+        return []
+    out: List[dict] = []
+    seen = set()
+    for mname in sorted(meshes):
         try:
-            decisions.extend(fn())
+            history = mesh.history(mname, limit=limit)
+        except Exception:  # noqa: BLE001
+            continue
+        for msg in history or ():
+            if not isinstance(msg, Mapping):
+                continue
+            mid = str(msg.get("id") or "")
+            if not mid or mid in seen:
+                continue
+            at = to_epoch(msg.get("ts"))
+            if at is None or now - at > max_age:
+                continue
+            frm = str(msg.get("from") or "")
+            to = msg.get("to") or []
+            if isinstance(to, str):
+                to = [to]
+            to = [str(x) for x in to]
+            involved = [n for n in [frm, *to] if n in wanted]
+            if not involved:
+                continue
+            seen.add(mid)
+            out.append({
+                "id": mid, "mesh": mname, "from": frm, "to": to,
+                "type": str(msg.get("type") or ""),
+                "body": excerpt(msg.get("body"), 200), "at": at,
+                "sessions": involved,
+            })
+    out.sort(key=lambda m: m["at"], reverse=True)
+    return out[:limit * 4]
+
+
+def _read_sync_sources(app: Mapping[str, Any], names: Sequence[str],
+                       live_names: Sequence[str], issue_ids: Sequence[str],
+                       now: float) -> dict:
+    """Blocking reads (gates, requests, QA, asks, threads, plans, pins,
+    nudges, mesh) gathered off the event loop."""
+    sources: Dict[str, str] = {}
+    decisions: List[dict] = []
+    plans: Dict[str, Any] = {}
+    threads: List[dict] = []
+    nudges: List[dict] = []
+    pins: List[dict] = []
+    messages: List[dict] = []
+
+    def read(label, fn, absent=False):
+        if fn is None or absent:
+            sources[label] = "absent"
+            return
+        try:
+            fn()
             sources[label] = "ok"
-        except Exception as exc:  # noqa: BLE001 - one source down, the rest still answer
+        except Exception as exc:  # noqa: BLE001 - one source down, the rest answer
             log.exception("workboard: %s unreadable", label)
             sources[label] = f"error: {exc}"
 
     gates = app.get("gates")
-    if gates is not None:
-        read("gates", lambda: gate_decisions(gates.rows(state="open", limit=GATE_LIMIT)))
-    else:
-        sources["gates"] = "absent"
+    read("gates", (lambda: decisions.extend(
+        gate_decisions(gates.rows(state="open", limit=GATE_LIMIT)))) if gates is not None else None)
+
+    spawn_gate, kill_gate = app.get("spawn_gate"), app.get("kill_gate")
+    adopt_gate, restart_gate = app.get("adopt_gate"), app.get("restart_gate")
 
     def requests():
-        restart = app.get("restart_gate")
-        return request_decisions(
-            spawn=app["spawn_gate"].list() if app.get("spawn_gate") is not None else (),
-            kill=app["kill_gate"].list() if app.get("kill_gate") is not None else (),
-            adopt=app["adopt_gate"].list() if app.get("adopt_gate") is not None else (),
-            restart=restart.get() if restart is not None else None,
-        )
+        decisions.extend(request_decisions(
+            spawn=spawn_gate.list() if spawn_gate is not None else (),
+            kill=kill_gate.list() if kill_gate is not None else (),
+            adopt=adopt_gate.list() if adopt_gate is not None else (),
+            restart=restart_gate.get() if restart_gate is not None else None,
+        ))
+    read("requests", requests, absent=not any((spawn_gate, kill_gate, adopt_gate, restart_gate)))
 
-    read("requests", requests)
     qa = app.get("qa")
-    if qa is not None:
-        read("qa", lambda: qa_decisions(qa.rail()))
+    read("qa", (lambda: decisions.extend(qa_decisions(qa.rail()))) if qa is not None else None)
+
+    threads_store = app.get("threads")
+    read("asks", (lambda: decisions.extend(ask_decisions(plain_asks(threads_store, names))))
+         if threads_store is not None else None)
+    read("threads", (lambda: threads.extend(threads_store.work_threads(live_names, issue_ids)))
+         if threads_store is not None else None)
+
+    plans_store = app.get("plans")
+    read("plans", (lambda: plans.update(plans_store.rail())) if plans_store is not None else None)
+
+    pin_store = app.get("work_pins")
+    read("pins", (lambda: pins.extend(pin_store.list())) if pin_store is not None else None)
+
+    nudge_board = app.get("flow_nudge")
+    read("nudges", (lambda: nudges.extend(
+        [n for n in nudge_board.list() if n.get("status") == "pending"]))
+         if nudge_board is not None else None)
+
+    mesh = app.get("mesh")
+    read("messages", (lambda: messages.extend(mesh_messages(mesh, live_names, now=now)))
+         if mesh is not None else None)
+
+    return {"sources": sources, "decisions": decisions, "plans": plans,
+            "threads": threads, "nudges": nudges, "pins": pins, "messages": messages}
+
+
+def _board_issues(entry: Mapping[str, Any]) -> List[dict]:
+    board_name = str(entry.get("board") or _path_name(entry.get("root")))
+    out = []
+    for raw in entry.get("issues") or ():
+        if not isinstance(raw, Mapping):
+            continue
+        out.append({
+            "id": raw.get("id"), "title": raw.get("title"),
+            "status": raw.get("status"), "priority": raw.get("priority"),
+            "issue_type": raw.get("issue_type") or raw.get("type"),
+            "assignee": raw.get("assignee"), "parent": raw.get("parent"),
+            "updated_at": raw.get("updated_at"), "created_at": raw.get("created_at"),
+            "board": board_name,
+        })
+    return out
+
+
+def _path_name(value: Any) -> str:
+    s = str(value or "").rstrip("/\\")
+    return s.replace("\\", "/").rsplit("/", 1)[-1] if s else ""
+
+
+async def collect(app: Mapping[str, Any], *, project: str = "",
+                  now: Optional[float] = None) -> dict:
+    """Read every source and build the work board."""
+    now = time.time() if now is None else float(now)
+    manager = app["manager"]
+    all_sessions = await asyncio.to_thread(lambda: list(manager.list()))
+    sessions = await asyncio.to_thread(session_rows_of, all_sessions)
+    names = [s["name"] for s in sessions]
+    live_names = [s["name"] for s in sessions if s["category"] == RUNNING]
+    sources: Dict[str, str] = {}
+    issues: List[dict] = []
+    edges: List[dict] = []
+
+    board = app.get("beads")
+    if board is None:
+        sources["beads"] = "absent"
     else:
-        sources["qa"] = "absent"
-    read("asks", lambda: ask_decisions(plain_asks(app.get("threads"), names)))
-    board = build(sessions, decisions, project=project)
-    board["sources"] = sources
-    return board
+        try:
+            view = await board.work_boards(all_sessions)
+            for entry in view.get("boards") or ():
+                label = f"beads:{entry.get('board') or _path_name(entry.get('root'))}"
+                if entry.get("error"):
+                    sources[label] = f"error: {entry['error']}"
+                    continue
+                issues.extend(_board_issues(entry))
+                edges.extend(entry.get("edges") or ())
+            if view.get("error"):
+                sources["beads"] = f"error: {view['error']}"
+            else:
+                sources["beads"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            log.exception("workboard: beads unreadable")
+            sources["beads"] = f"error: {exc}"
+
+    issue_ids = sorted({i["id"] for i in issues if i.get("id")})
+    gathered = await asyncio.to_thread(
+        _read_sync_sources, app, names, live_names, issue_ids, now)
+    sources.update(gathered["sources"])
+    result = build(
+        sessions, gathered["decisions"], issues=issues, edges=edges,
+        pins=gathered["pins"], plans=gathered["plans"], threads=gathered["threads"],
+        messages=gathered["messages"], nudges=gathered["nudges"],
+        now=now, project=project,
+    )
+    result["sources"] = sources
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# routes
+# --------------------------------------------------------------------------- #
 
 
 async def h_workboard(request: web.Request) -> web.Response:
     project = str(request.query.get("project") or "").strip()
-    board = await asyncio.to_thread(collect, request.app, project=project)
+    board = await collect(request.app, project=project)
     return web.json_response(board)
 
 
-def install(app: web.Application) -> None:
+def _bad(message: str, status: int = 400) -> web.Response:
+    return web.json_response({"error": message}, status=status)
+
+
+async def h_work_pins(request: web.Request) -> web.Response:
+    store: PinStore = request.app["work_pins"]
+    session = str(request.query.get("session") or "").strip()
+    pins = await asyncio.to_thread(store.list)
+    if session:
+        pins = [p for p in pins if p["session"] == session]
+    return web.json_response({"pins": pins})
+
+
+async def h_work_pin_add(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        return _bad("body must be a JSON object")
+    store: PinStore = request.app["work_pins"]
+    try:
+        row = await asyncio.to_thread(
+            store.pin, body.get("session"), body.get("issue"), body.get("note") or "")
+    except PinError as exc:
+        return _bad(str(exc))
+    return web.json_response({"pin": row})
+
+
+async def h_work_pin_remove(request: web.Request) -> web.Response:
+    store: PinStore = request.app["work_pins"]
+    issue = str(request.match_info.get("issue") or "")
+    session = str(request.query.get("session") or "").strip()
+    if not session:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        if isinstance(body, dict):
+            session = str(body.get("session") or "").strip()
+    try:
+        removed = await asyncio.to_thread(store.unpin, session, issue)
+    except PinError as exc:
+        return _bad(str(exc))
+    return web.json_response({"removed": removed, "session": session, "issue": issue})
+
+
+def install(app: web.Application, store: Optional[PinStore] = None) -> None:
+    app["work_pins"] = store or PinStore(paths.work_pins())
     app.router.add_get("/api/workboard", h_workboard)
+    app.router.add_get("/api/work/pins", h_work_pins)
+    app.router.add_post("/api/work/pins", h_work_pin_add)
+    app.router.add_delete("/api/work/pins/{issue}", h_work_pin_remove)

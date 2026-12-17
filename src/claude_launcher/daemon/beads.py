@@ -6353,6 +6353,43 @@ class Board:
         result["links"] = {rid: sorted(names) for rid, names in links.items()}
         return result
 
+    async def work_boards(self, sessions: Sequence,
+                          extra_roots: Sequence[str] = ()) -> dict:
+        """Each board's current issues and dependency edges, for the work
+        board (daemon/workboard.py, claunch-7oy1d).
+
+        Unlike :meth:`fleet_view` this drops the per-issue session match and
+        the prose: the work board builds its own rows from the issue graph
+        and the sessions it already read. The listing is served stale while a
+        fresh one is read behind it (:meth:`issues_or_stale`), and the edges
+        come from the listing itself when it carries them
+        (:func:`_edges_from_rows`), so a poll does not fork ``br`` per issue.
+        One board's read failure is recorded on that board's entry and the
+        other boards still answer.
+        """
+        result: dict = {"available": self.available(), "boards": []}
+        if not result["available"] and not beads_db.all_remote():
+            result["error"] = self._local_missing_reason()
+            return result
+        by_root, order = await self._group_by_root(sessions, extra_roots)
+        for root in order:
+            entry: dict = {**self.board_head(root), "issues": [], "edges": [],
+                           "error": None}
+            try:
+                rows = await self.issues_or_stale(root)
+            except cli_beads.BeadsError as exc:
+                entry["error"] = str(exc)
+                result["boards"].append(entry)
+                continue
+            entry["issues"] = rows
+            try:
+                if rows:
+                    entry["edges"] = await self.edges_or_stale(root, rows)
+            except cli_beads.BeadsError as exc:
+                log.debug("beads: no work-board edges for %s: %s", root, exc)
+            result["boards"].append(entry)
+        return result
+
     async def issue_summaries(
         self, sessions: Sequence, extra_roots: Sequence[str] = (),
         ids: Sequence[str] = (),

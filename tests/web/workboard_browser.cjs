@@ -1,15 +1,18 @@
-/* The work board (#/work, workboard-page.js, claunch-29dda) in a real
-   browser, against a fixture GET /api/workboard and /api/beads/issues.
+/* The work board (#/work, workboard-page.js, claunch-7oy1d) in a real
+   browser, against a fixture GET /api/workboard.
 
    It checks:
-     1. the queue lists the open decisions in the board's order, each with the
-        chain from its tree's root to the session that waits;
-     2. a tree card lists its live sessions indented under the root and folds
-        the ended ones behind 「종료된 세션 N개 보기」; the toggle shows them;
-     3. issue titles arrive from /api/beads/issues after the board is drawn;
-     4. the resting trees and the parked decisions are folded sections;
-     5. the old addresses #/timeline and #/context open the work board;
-     6. no page errors.
+     1. rows are the matrix's epics in the board's order: a pinned row first,
+        with its issue link, pin mark, decision badge and progress bar;
+     2. the right side has the seven fixed columns and each event lands in
+        its column (decisions, sessions, plan, child issues, threads,
+        messages, pins);
+     3. decision events are highlighted and carry their options and deadline;
+     4. a session event carries the `type for this session` input, and Enter
+        sends the line to POST /api/sessions/<name>/keys;
+     5. a session tree without an issue is a row of its own;
+     6. the old addresses #/timeline and #/context open the work board;
+     7. no page errors.
    CLAUNCH_WORKBOARD_SHOT=<file> also writes a screenshot of the page. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -21,46 +24,69 @@ const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const TYPES = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html" };
 const now = Math.floor(Date.now() / 1000);
 
-const node = (name, depth, over = {}) => ({
-  name, depth, parent: null, category: "running", status: "idle", live: true,
-  project: "claunch", issue: null, task_line: "", role: null, created_at: now - 3600,
-  last_activity_at: now - 120, held_at: null, needs: 0, parked: 0, parent_waits: 0,
-  child_count: 0, ...over });
+const ev = (over) => ({
+  id: "", kind: "", kind_label: "", issue: "c-1", session: null, title: "", detail: "",
+  at: now - 60, href: null, needs_user: false, urgent: false, pinned: false, parked: false,
+  options: [], closes_at: null, ...over,
+});
+
+const ROW = {
+  id: "c-1", kind: "epic", issue_id: "c-1",
+  issue: { id: "c-1", title: "분산 테스트 워커", status: "in_progress", priority: 1,
+           issue_type: "epic", assignee: "s1", updated_at: now - 60, board: "claunch" },
+  title: "분산 테스트 워커", project: "claunch", pinned: true, needs_user: 2, parked: 0,
+  live: 2, busy: 1, sessions: 2, ended: 0,
+  progress: { total: 2, done: 1, current: 1, percent: 50 },
+  last_activity_at: now - 30,
+  events: [
+    ev({ id: "gate:g", kind: "gate", kind_label: "런 게이트", session: "s1-a",
+         title: "coding-approval", detail: "코딩을 시작할까?", href: "#/s/s1-a",
+         needs_user: true, options: ["approve", "reject"], closes_at: now + 240 }),
+    ev({ id: "nudge:n", kind: "nudge", kind_label: "nudge", session: "s1",
+         title: "nudge: improv", detail: "결정해 주세요", href: "#/s/s1", needs_user: true }),
+    ev({ id: "session:s1", kind: "session", kind_label: "세션", session: "s1",
+         title: "s1", detail: "분산 테스트 워커를 구현하자", href: "#/s/s1",
+         pinned: true, state: "busy", status: "busy", live: true, role: "worker",
+         input: true }),
+    ev({ id: "session:s1-a", kind: "session", kind_label: "세션", session: "s1-a",
+         title: "s1-a", detail: "리뷰", href: "#/s/s1-a",
+         state: "idle", status: "idle", live: true, input: true }),
+    ev({ id: "plan:s1", kind: "plan", kind_label: "plan", session: "s1",
+         title: "구현 계획", detail: "1/3 단계 · 대기 1", href: "#/s/s1",
+         needs_user: true, steps: 3, done: 1, waiting: 1 }),
+    ev({ id: "issue:c-2", kind: "issue", kind_label: "일감", session: "s1-a",
+         title: "워커 프로토콜", detail: "c-2 · s1-a", href: "#/beads/c-2",
+         issue_id: "c-2", status: "in_progress", priority: 2, assignee: "s1-a" }),
+    ev({ id: "thread:th-abcdef", kind: "thread", kind_label: "스레드", session: "s1",
+         title: "논의", detail: "주제", href: "#/threads/tree/th-abcdef",
+         open_asks: 1, thread: "th-abcdef" }),
+    ev({ id: "message:msg-1", kind: "message", kind_label: "메시지", session: "s1",
+         title: "s1 → s2", detail: "hello", mesh: "dev", msg_type: "say" }),
+    ev({ id: "pin:s1:c-1", kind: "pin", kind_label: "pin", session: "s1",
+         title: "s1", detail: "컨트리뷰트", href: "#/s/s1", pinned: true }),
+  ],
+};
 
 const BOARD = {
-  generated_at: now, project: null, projects: ["claunch", "gds6"], sources: { gates: "ok" },
-  counts: { needs: 2, parked: 1, active_trees: 1, resting_trees: 1, live_sessions: 3,
-            busy_sessions: 1, dropped_decisions: 0 },
-  needs: [
-    { key: "spawn:x", kind: "spawn", kind_label: "생성 승인", session: "s1", root: "s1",
-      title: "자식 세션 생성 (worker)", detail: "일감 c-2", opened_at: now - 900,
-      closes_at: now + 240, urgent: false, options: [] },
-    { key: "gate:g", kind: "gate", kind_label: "런 게이트", session: "s1-a", root: "s1",
-      title: "coding-approval", detail: "코딩을 시작할까?", opened_at: now - 60,
-      closes_at: null, urgent: false, options: ["approve", "reject"] },
+  generated_at: now, project: null, projects: ["claunch", "gds6"],
+  sources: { gates: "ok", beads: "ok" },
+  counts: { rows: 2, pinned_rows: 1, needs_user: 2, parked: 1, events: 9,
+            live_sessions: 2, busy_sessions: 1 },
+  rows: [
+    ROW,
+    {
+      id: "session:s9", kind: "session", issue_id: null, issue: null, title: "끝난 일",
+      project: "gds6", pinned: false, needs_user: 0, parked: 1, live: 0, busy: 0,
+      sessions: 1, ended: 1, progress: { total: 0, done: 0, current: 0, percent: 0 },
+      last_activity_at: now - 86400,
+      events: [
+        ev({ id: "session:s9", kind: "session", kind_label: "세션", issue: null,
+             session: "s9", title: "s9", href: "#/s/s9", live: false,
+             category: "hold", state: "hold", input: true }),
+      ],
+    },
   ],
-  trees: [{
-    root: "s1", project: "claunch", issue: "c-1", task_line: "분산 테스트 워커를 구현하자",
-    active: true, sessions: 4, live: 3, busy: 1, ended: 1, needs: 2, parked: 0,
-    oldest_need_at: now - 900, last_activity_at: now - 30,
-    nodes: [
-      node("s1", 0, { issue: "c-1", needs: 1 }),
-      node("s1-a", 1, { parent: "s1", status: "busy", issue: "c-2", needs: 1, role: "worker" }),
-      node("s1-a-1", 2, { parent: "s1-a", task_line: "리뷰어", parent_waits: 1 }),
-      node("s1-b", 1, { parent: "s1", category: "hold", live: false, issue: "c-3" }),
-    ],
-  }],
-  resting: [{
-    root: "s9", project: "gds6", issue: null, task_line: "끝난 일", active: false, sessions: 1,
-    live: 0, busy: 0, ended: 1, needs: 0, parked: 1, oldest_need_at: null,
-    last_activity_at: now - 86400,
-    nodes: [node("s9", 0, { category: "hold", live: false, parked: 1 })],
-  }],
-  parked: [{ key: "gate:r", kind: "gate", kind_label: "런 게이트", session: "s9", root: "s9",
-             title: "settle/release-decision/ask-pose", detail: "", opened_at: now - 86400,
-             closes_at: null, urgent: false, options: ["end", "hold"] }],
 };
-const ISSUES = { "c-1": "분산 테스트 워커", "c-2": "워커 프로토콜", "c-3": "정리" };
 
 (async () => {
   const browser = budgeted(await chromium.launch({ headless: true }));
@@ -69,26 +95,24 @@ const ISSUES = { "c-1": "분산 테스트 워커", "c-2": "워커 프로토콜",
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     page.on("pageerror", (e) => errors.push(String(e)));
     let boardReads = 0;
-    const issueAsks = [];
-    // A GET may come alone or folded into /api/batch (app.js api()); both
-    // are answered from here.
+    const sent = [];
     const answer = (raw) => {
       const url = new URL(raw, "http://wb.test");
       if (url.pathname === "/api/workboard") { boardReads += 1; return BOARD; }
-      if (url.pathname === "/api/beads/issues") {
-        const ids = (url.searchParams.get("ids") || "").split(",").filter(Boolean);
-        issueAsks.push(ids);
-        return { available: true, missing: [], unread: [],
-          issues: ids.filter(i => ISSUES[i]).map(i => ({ id: i, title: ISSUES[i], status: "open" })) };
-      }
       return undefined;
     };
     await page.route("http://wb.test/**", async (route) => {
       const url = new URL(route.request().url());
+      const req = route.request();
+      if (req.method() === "POST" && /^\/api\/sessions\/[^/]+\/keys$/.test(url.pathname)) {
+        const body = JSON.parse(req.postData() || "{}");
+        sent.push({ path: url.pathname, body });
+        return route.fulfill({ json: { ok: true } });
+      }
       const direct = answer(url.pathname + url.search);
       if (direct !== undefined) return route.fulfill({ json: direct });
       if (url.pathname === "/api/batch") {
-        const wanted = JSON.parse(route.request().postData() || "{}").paths || [];
+        const wanted = JSON.parse(req.postData() || "{}").paths || [];
         const answers = {};
         for (const p of wanted) {
           const got = answer(p);
@@ -103,50 +127,73 @@ const ISSUES = { "c-1": "분산 테스트 워커", "c-2": "워커 프로토콜",
     });
 
     await page.goto("http://wb.test/#/work");
-    await page.waitForSelector("#work-view .wb-tree", { timeout: HARNESS_TIMEOUT });
+    await page.waitForSelector("#work-view .wb-row", { timeout: HARNESS_TIMEOUT });
 
-    // 1. the queue, in order, each with its chain
-    const rows = page.locator("#work-view .wb-decision");
-    const titles = await page.$$eval("#work-view > section.wb-section:first-of-type .wb-decision-title",
-      els => els.map(e => e.textContent));
-    assert.deepEqual(titles, ["자식 세션 생성 (worker)", "coding-approval"]);
-    const chain = await rows.nth(1).locator(".wb-decision-where a.wb-session").allTextContents();
-    assert.deepEqual(chain, ["s1", "s1-a"]);
-    assert.match(await rows.nth(0).locator(".wb-deadline").textContent(), /후 마감$/);
-    assert.equal(await page.locator('#work-view a.wb-target[href="#/s/s1-a"]').count(), 1);
+    // 1. rows in order, the pinned epic first with its mark and progress
+    const ids = await page.$$eval("#work-view .wb-row", els => els.map(e => e.dataset.issue));
+    assert.deepEqual(ids, ["c-1", "session:s9"]);
+    const first = page.locator("#work-view .wb-row").first();
+    assert.match(await first.getAttribute("class"), /pinned/);
+    assert.match(await first.getAttribute("class"), /has-needs/);
+    assert.equal(await first.locator("a.wb-issue-id").getAttribute("href"), "#/beads/c-1");
+    assert.equal(await first.locator(".wb-pin-mark").textContent(), "pin");
+    assert.equal(await first.locator(".wb-epic-head .wb-badge.needs").textContent(), "결정 2");
+    assert.equal(await first.locator(".wb-progress-text").textContent(), "하위 일감 1/2 · 진행 1");
+    assert.equal(await first.locator(".wb-bar-fill").evaluate(e => e.style.width), "50%");
 
-    // 2. live sessions indented, the ended one folded
-    const names = () => page.$$eval("#work-view .wb-tree .wb-node a.wb-session", els => els.map(e => e.textContent));
-    assert.deepEqual(await names(), ["s1-a", "s1-a-1"]);
-    const fold = page.locator("#work-view .wb-tree button.wb-fold");
-    assert.equal(await fold.textContent(), "종료된 세션 1개 보기");
-    const pad = await page.$$eval("#work-view .wb-tree .wb-node", els => els.map(e => e.style.paddingLeft));
-    assert.deepEqual(pad, ["6px", "24px"]);
-    await fold.click();
-    assert.deepEqual(await names(), ["s1-a", "s1-a-1", "s1-b"]);
+    // 2. the seven fixed columns, each carrying its kind
+    const cols = await first.locator(".wb-cell").evaluateAll(els => els.map(e => e.dataset.col));
+    assert.deepEqual(cols, ["decisions", "sessions", "plan", "issues", "threads", "messages", "pins"]);
+    const cellIds = async (col) => first.locator(`.wb-cell[data-col="${col}"] .wb-ev`)
+      .evaluateAll(els => els.map(e => e.dataset.event));
+    assert.deepEqual(await cellIds("decisions"), ["gate:g", "nudge:n"]);
+    assert.deepEqual(await cellIds("sessions"), ["session:s1", "session:s1-a"]);
+    assert.deepEqual(await cellIds("plan"), ["plan:s1"]);
+    assert.deepEqual(await cellIds("issues"), ["issue:c-2"]);
+    assert.deepEqual(await cellIds("threads"), ["thread:th-abcdef"]);
+    assert.deepEqual(await cellIds("messages"), ["message:msg-1"]);
+    assert.deepEqual(await cellIds("pins"), ["pin:s1:c-1"]);
 
-    // 3. issue titles arrive
-    await page.waitForFunction(() => [...document.querySelectorAll("#work-view .wb-issue-title")]
-      .some(e => e.textContent === "워커 프로토콜"), null, { timeout: HARNESS_TIMEOUT });
-    assert.deepEqual(issueAsks[0].slice().sort(), ["c-1", "c-2", "c-3"]);
+    // 3. a decision event is highlighted and carries options and deadline
+    const gate = first.locator('.wb-ev[data-event="gate:g"]');
+    assert.match(await gate.getAttribute("class"), /\bneeds\b/);
+    assert.match(await gate.locator(".wb-options").textContent(), /approve \/ reject/);
+    assert.match(await gate.locator(".wb-deadline").textContent(), /후 마감$/);
+    assert.match(await first.locator('.wb-ev[data-event="pin:s1:c-1"]').getAttribute("class"), /\bpinned\b/);
 
-    // 4. folded sections
-    const folded = await page.$$eval("#work-view details.wb-section", els => els.map(e => [
-      e.querySelector(".wb-section-title").textContent, e.open]));
-    assert.deepEqual(folded, [["쉬는 트리", false], ["정리 대기 결정", false]]);
+    // 4. the session's input sends through POST /api/sessions/<name>/keys
+    const input = first.locator('.wb-input[data-session="s1"]');
+    await input.waitFor({ timeout: HARNESS_TIMEOUT });
+    assert.match(await input.getAttribute("placeholder"), /^type for this session/);
+    await input.fill("리뷰를 시작해 주세요");
+    await input.press("Enter");
+    await page.waitForFunction(() =>
+      [...document.querySelectorAll("#work-view .wb-input-note")]
+        .some(e => e.textContent === "sent"), null, { timeout: HARNESS_TIMEOUT });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].path, "/api/sessions/s1/keys");
+    assert.deepEqual(sent[0].body.keys, ["리뷰를 시작해 주세요", "Enter"]);
+    assert.ok(sent[0].body.force === true && sent[0].body.input_id);
+
+    // 5. a session tree without an issue is its own row
+    const second = page.locator("#work-view .wb-row").nth(1);
+    assert.equal(await second.locator("a.wb-session.wb-root").textContent(), "s9");
+    assert.equal(await second.locator('a.wb-session.wb-root').getAttribute("href"), "#/s/s9");
+    assert.equal(await second.locator(".wb-cell.col-decisions .wb-empty-cell").textContent(), "—");
+    assert.match(await second.locator('.wb-ev[data-event="session:s9"]').getAttribute("class"), /\bparked\b/);
 
     if (process.env.CLAUNCH_WORKBOARD_SHOT) {
       await page.screenshot({ path: process.env.CLAUNCH_WORKBOARD_SHOT, fullPage: true });
     }
 
-    // 5. the old addresses
+    // 6. the old addresses
     for (const old of ["#/timeline", "#/context"]) {
       await page.evaluate(() => { location.hash = "#/"; });
       await page.waitForFunction(() => document.getElementById("work-view").classList.contains("hidden"));
       await page.evaluate((h) => { location.hash = h; }, old);
       await page.waitForFunction(() => !document.getElementById("work-view").classList.contains("hidden"),
         null, { timeout: HARNESS_TIMEOUT });
-      await page.waitForSelector("#work-view .wb-tree", { timeout: HARNESS_TIMEOUT });
+      await page.waitForSelector("#work-view .wb-row", { timeout: HARNESS_TIMEOUT });
     }
     assert.ok(boardReads >= 1, "the board was read");
 
