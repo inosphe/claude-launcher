@@ -1259,6 +1259,13 @@ DAEMON_DEFAULTS = {
     # keep_alive sessions and those that would come back blank are never
     # held.
     "hold_idle_minutes": 60.0,
+    # Idle routing shim stop (routing.reconcile, claunch-k0cs6.2): a routing
+    # shim the config wants but no session or process is using, and that has
+    # carried no request for this many minutes, is retired (routing.retire's
+    # ?when=idle -- in-flight requests and streams are never cut). The next
+    # launch or /api/routing/ensure starts it again on demand. 0 turns the
+    # idle stop off. Read live on every reconcile pass.
+    "routing_shim_idle_minutes": 10.0,
     # Fault pause (daemon/fault_pause.py, claunch-ijot0): an idle session
     # whose harness painted a usage limit (session fault kind usage_limit,
     # active until its reset) is paused by the daemon, so typed notices stop

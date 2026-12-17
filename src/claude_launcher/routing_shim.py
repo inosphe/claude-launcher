@@ -70,6 +70,7 @@ import json
 import os
 import ssl
 import sys
+import time
 
 import aiohttp
 from aiohttp import web
@@ -325,10 +326,15 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
     # with ``when=idle``) waits for every request it carries, not only the
     # metered ones.
     request.app["inflight"] += 1
+    # When the shim last carried a request (routing.reconcile's idle stop).
+    # Stamped at both ends, so the idle clock starts when a long stream ends
+    # rather than when it began. Health and shutdown probes do not touch it.
+    request.app["last_activity"] = time.time()
     try:
         return await _proxy_counted(request)
     finally:
         request.app["inflight"] -= 1
+        request.app["last_activity"] = time.time()
         if request.app["inflight"] == 0 and request.app.get("stop_when_idle"):
             request.app["stop"].set()
 
@@ -598,6 +604,10 @@ async def _health(request: web.Request) -> web.Response:
             "route": cfg.get("route"),
             "provider": cfg.get("provider"),
             "inflight": request.app["inflight"],
+            # When the shim last carried a proxied request (epoch seconds):
+            # the daemon's idle stop compares it with the idle timeout and
+            # does not count health probes. Older shims omit it.
+            "last_activity": request.app["last_activity"],
             # Asked to shut down: routing._find no longer hands it out.
             "stopping": bool(request.app.get("stopping")),
             "pid": os.getpid(),
@@ -657,6 +667,7 @@ def build_app(upstream: str, spec: dict, fingerprint: str,
                   "provider": provider, "session_affinity": session_affinity,
                   "route": route}
     app["inflight"] = 0
+    app["last_activity"] = time.time()
     app["live"] = metering.LiveBoard(fingerprint)
     app.cleanup_ctx.append(_client_session)
     app.cleanup_ctx.append(_live_flusher)
