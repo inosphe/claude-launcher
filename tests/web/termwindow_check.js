@@ -90,6 +90,10 @@ const prompts = [];
 function prompt(text) { prompts.push(text); return reply; }
 let refreshed = 0;
 async function refreshTermWindow() { refreshed++; }
+function termKeepwarmRow(v) {
+  return v && v.keepwarm ? { inWindow: true, timerLeft: 0, state: "on", parts: ["on"], kw: {} } : null;
+}
+function keepwarmLine(r) { return el("div", "tw-line tw-kw-line"); }
 `;
 
 const ctx = {};
@@ -113,6 +117,7 @@ Object.assign(exports, {
   refits: () => refits,
   hash: () => location.hash,
   setPage: (p) => { currentPage = p; },
+  setError: (s) => { termWindowError = s; },
 });`
 )(ctx, $, el);
 
@@ -356,6 +361,28 @@ ctx.setPage("terminal");
         t.includes("ending: defer by user (web) — counted as deferred (the tests run on)"), t);
   check("and all three buttons are off",
         byClass(strip, "tw-defer")[0].disabled && byClass(strip, "tw-skip")[0].disabled);
+
+  /* ---- the strip order: the window block together, keep-warm last ---- */
+  const KW = { state: "on", ttl: "5m", ttl_source: "transcript",
+               window_on: true, window_until: NOW / 1000 + 3600, timer_until: null };
+  const kindOf = (k) => k.classes.has("tw-kw-line") ? "kw"
+    : k.classes.has("tw-load") ? "load"
+    : k.classes.has("tw-error") ? "error" : "line";
+  ctx.setError("boom");
+  ctx.renderTermWindow(VIEW({ holding: [HOLD()], window: WINDOW([HOLD()]), keepwarm: KW }));
+  check("the load line stays under the window rows and keep-warm comes last",
+        strip.kids.map(kindOf).join(",") === "line,error,load,kw",
+        strip.kids.map(kindOf));
+  ctx.setError("");
+  ctx.renderTermWindow(VIEW({
+    waiting: [{ grant_id: "q1", cls: "targeted", label: "pytest", position: 1, ahead: 0,
+                enqueued_at: ago(5), waited_seconds: 5, reason: "", estimate: null,
+                verdict_aware: true }],
+    keepwarm: KW,
+  }));
+  check("a waiting row keeps the same order",
+        strip.kids.map(kindOf).join(",") === "line,load,kw",
+        strip.kids.map(kindOf));
 
   /* ---- the markup, the stylesheet, the call sites ---- */
   const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");
