@@ -443,16 +443,20 @@ _DS = {
     "endpoints": {"openai": "https://api.example.com"},
     "models": {"default": "flash", "small": "flash", "large": "pro"},
     "context_window": 1_000_000,
-    "auto_compact_at": 900_000,
 }
 
 
-def _harness_profile(name, harness):
+def _harness_profile(name, harness, auto_compact_at=None):
+    """A codex or pi profile on a provider that declares ``auto_compact_at``
+    or not -- the second leg of claunch-iod34's order."""
     from claude_launcher import lineage, profile as profile_mod, store
 
-    store.update(lambda doc: doc.setdefault("providers", {}).update({"ds": _DS}))
+    provider = dict(_DS)
+    if auto_compact_at is not None:
+        provider["auto_compact_at"] = auto_compact_at
+    store.update(lambda doc: doc.setdefault("providers", {}).update({"ds-" + name: provider}))
     p = profile_mod.create(name)
-    store.set_profile_field(p.name, "provider", "ds")
+    store.set_profile_field(p.name, "provider", "ds-" + name)
     lineage.set_harness(p, harness)
     return p
 
@@ -480,43 +484,73 @@ def test_fallback_is_none_for_claude_without_a_range_or_with_auto_compact_off(mo
                      env={**rng, "DISABLE_AUTO_COMPACT": "1"}) is None
 
 
-def test_codex_translation_takes_the_range_min(home):
+def test_the_sessions_own_window_comes_before_the_range_min(monkeypatch):
+    # claunch-iod34's order: session window > auto_compact_at > min(range).
+    env = {compact_range.RANGE_ENV: "400000,600000", COMPACT_WINDOW_ENV: "500000"}
+    assert _fallback(monkeypatch, harness="codex", env=env) is None
+
+
+def test_codex_translation_takes_the_range_min_only_without_auto_compact_at(home):
     from claude_launcher import harnesses, runner
 
-    p = _harness_profile("cx", "codex")
     entry = harnesses.get("codex")
-    assert "model_auto_compact_token_limit=900000" in runner.harness_launch_args(p, entry, [])
-    args = runner.harness_launch_args(p, entry, [], compact_at=400_000)
-    assert "model_auto_compact_token_limit=400000" in args
-    assert "model_auto_compact_token_limit=900000" not in args
+    kept = _harness_profile("cxa", "codex", auto_compact_at=900_000)
+    args = runner.harness_launch_args(kept, entry, [], compact_at=400_000)
+    assert "model_auto_compact_token_limit=900000" in args
+    assert "model_auto_compact_token_limit=400000" not in args
+    bare = _harness_profile("cxb", "codex")
+    assert not any("model_auto_compact_token_limit" in a
+                   for a in runner.harness_launch_args(bare, entry, []))
+    assert "model_auto_compact_token_limit=400000" in runner.harness_launch_args(
+        bare, entry, [], compact_at=400_000)
 
 
-def test_pi_reserve_follows_the_range_min(home):
+def test_pi_reserve_follows_the_range_min_only_without_auto_compact_at(home):
     import json
 
     from claude_launcher import credentials, harnesses, runner
 
-    p = _harness_profile("pw", "pi")
-    credentials.save_token(p, "stored")
     entry = harnesses.get("pi")
-    settings_file = p.config_dir / "pi" / "settings.json"
-    runner.finalize_harness_env(p, entry, {})
-    assert json.loads(settings_file.read_text())["compaction"]["reserveTokens"] == 100_000
-    runner.finalize_harness_env(p, entry, {}, compact_at=400_000)
-    assert json.loads(settings_file.read_text())["compaction"]["reserveTokens"] == 600_000
+    kept = _harness_profile("pwa", "pi", auto_compact_at=900_000)
+    credentials.save_token(kept, "stored")
+    runner.finalize_harness_env(kept, entry, {}, compact_at=400_000)
+    settings = kept.config_dir / "pi" / "settings.json"
+    assert json.loads(settings.read_text())["compaction"]["reserveTokens"] == 100_000
+    bare = _harness_profile("pwb", "pi")
+    credentials.save_token(bare, "stored")
+    runner.finalize_harness_env(bare, entry, {}, compact_at=400_000)
+    settings = bare.config_dir / "pi" / "settings.json"
+    assert json.loads(settings.read_text())["compaction"]["reserveTokens"] == 600_000
 
 
-def test_codex_launch_compacts_at_the_range_min(home, tmp_path, monkeypatch):
+def _codex_launch(tmp_path, monkeypatch, profile):
     from claude_launcher.daemon import ctxsize, harness as harness_mod
     from claude_launcher.daemon.harness import SessionDef
 
-    _harness_profile("cx", "codex")
     monkeypatch.setattr(ctxsize, "declared_context_window", lambda sdef: None)
     sdef = harness_mod.normalize(SessionDef(
-        name="x", harness="codex", profile="cx", cwd=str(tmp_path),
+        name="x-" + profile, harness="codex", profile=profile, cwd=str(tmp_path),
         env={compact_range.RANGE_ENV: "400000,600000"},
     ))
     argv, env, _ = harness_mod.build_command(sdef)
+    return sdef, argv, env
+
+
+def test_codex_launch_compacts_at_the_range_min(home, tmp_path, monkeypatch):
+    from claude_launcher.daemon import ctxsize
+
+    _harness_profile("cxb", "codex")
+    sdef, argv, env = _codex_launch(tmp_path, monkeypatch, "cxb")
     assert "model_auto_compact_token_limit=400000" in argv
     assert COMPACT_WINDOW_ENV not in env       # claude's knob is not written
     assert ctxsize.compact_window_of(sdef) == 400_000
+
+
+def test_codex_launch_keeps_the_profiles_auto_compact_at(home, tmp_path, monkeypatch):
+    from claude_launcher.daemon import ctxsize
+
+    _harness_profile("cxa", "codex", auto_compact_at=900_000)
+    sdef, argv, env = _codex_launch(tmp_path, monkeypatch, "cxa")
+    assert "model_auto_compact_token_limit=900000" in argv
+    assert "model_auto_compact_token_limit=400000" not in argv
+    assert ctxsize.compact_window_of(sdef) == 900_000

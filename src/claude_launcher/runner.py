@@ -1155,9 +1155,9 @@ def harness_translation(
     harness lists the lender's models the same way a Claude launch asks for
     them.
 
-    ``compact_at`` replaces the profile's ``auto_compact_at``: a compaction
-    range on a harness without one compacts at the range's min
-    (claunch-2cqjp, ``ctxsize.fallback_compact_at``).
+    ``compact_at`` is used where the profile declares no ``auto_compact_at``:
+    a compaction range on a harness without one compacts at the range's min
+    when nothing else says where (claunch-2cqjp, ``ctxsize.fallback_compact_at``).
     """
     auth_source = borrow if borrow is not None else profile
     try:
@@ -1173,7 +1173,7 @@ def harness_translation(
         except pi_provider.PiProviderError as exc:
             raise RunnerError(str(exc)) from exc
         spec = replace(spec, reasoning_effort=projected)
-    if compact_at:
+    if compact_at and not spec.auto_compact_at:
         spec = replace(spec, auto_compact_at=int(compact_at))
     if harness.provider_adapter == dsh_provider.ADAPTER:
         # The dsh provider, model list and effort ride in the overlay file

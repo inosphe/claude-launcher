@@ -1175,6 +1175,17 @@ def _window_value(raw) -> Optional[int]:
 
 
 def compact_window_of(sdef) -> Optional[int]:
+    """The threshold this session compacts at: :func:`_compact_window_of`,
+    and for a codex or pi session that declares none, its compaction
+    range's min (claunch-2cqjp) -- the value the spawn handed the
+    translator. Not remembered per profile: the range is the session's."""
+    value = _compact_window_of(sdef)
+    if value is None and getattr(sdef, "harness", None) not in (None, "", CLAUDE_HARNESS):
+        return fallback_compact_at(sdef)
+    return value
+
+
+def _compact_window_of(sdef) -> Optional[int]:
     """The ``CLAUDE_CODE_AUTO_COMPACT_WINDOW`` this session's child sees.
 
     Resolved with the same precedence :func:`runner.child_env` and
@@ -1200,12 +1211,6 @@ def compact_window_of(sdef) -> Optional[int]:
         rng = compact_range_mod.of_env(own, context_window=declared_context_window(sdef))
         if rng is not None:
             return rng[1]
-    if not claude:
-        # A range on a codex or pi session compacts at its min, which the
-        # spawn handed the translator (claunch-2cqjp).
-        fallback = fallback_compact_at(sdef)
-        if fallback is not None:
-            return fallback
     if COMPACT_WINDOW_ENV in own and not (
             claude and compact_range_mod.RANGE_ENV in lineage_env_of(sdef)):
         return _window_value(own[COMPACT_WINDOW_ENV])
@@ -1256,14 +1261,18 @@ def fallback_compact_at(sdef) -> Optional[int]:
     """Where a codex or pi session compacts under a compaction range, or ``None``.
 
     Those harnesses have no idle ``/compact`` of their own, so a range there
-    falls back to compacting at its ``min`` (claunch-2cqjp): the translator
-    writes it as the harness's own threshold (Codex's ``-c`` limit, Pi's
-    reserve). The env is layered as :func:`compact_range_of` layers it, and
-    auto compact switched off wins the same way. Claude sessions use the
-    range itself and get ``None``."""
+    falls back to compacting at its ``min`` (claunch-2cqjp). The order is
+    claunch-iod34's design: the session's own window, then the profile's
+    ``auto_compact_at`` (``runner.harness_translation`` keeps it over this
+    value), then ``min``. The translator writes it as the harness's own
+    threshold (Codex's ``-c`` limit, Pi's reserve). The env is layered as
+    :func:`compact_range_of` layers it, and auto compact switched off wins
+    the same way. Claude sessions use the range itself and get ``None``."""
     if getattr(sdef, "harness", None) in (None, "", CLAUDE_HARNESS):
         return None
     own = getattr(sdef, "env", None) or {}
+    if _window_value(own.get(COMPACT_WINDOW_ENV)) is not None:
+        return None
     merged = dict(lineage_env_of(sdef)) if compact_range_mod.RANGE_ENV not in own else {}
     merged.update(own)
     # The provider lookup behind the window cut runs only for a session that
