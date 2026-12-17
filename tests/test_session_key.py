@@ -470,6 +470,120 @@ def test_set_key_on_a_borrowing_session_pins_a_lender_key(home, tmp_path, monkey
     asyncio.run(run())
 
 
+def test_set_key_pin_saves_without_restarting(home, tmp_path, monkeypatch):
+    """The next-launch pin is a definition edit: the process is not touched."""
+    prof, ids = _pooled_profile()
+    _register_py_harness()
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+    monkeypatch.setattr(
+        SessionManager, "redefine",
+        lambda *a, **k: pytest.fail("set_key_pin must not restart the session"),
+    )
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(
+            SessionDef(name="s1", harness="py", profile=prof.selector, cwd=str(tmp_path))
+        )
+        kept = mgr.set_key_pin("s1", ids[0])
+
+        assert kept is session
+        assert mgr.get("s1") is session
+        assert session.sdef.key_id == ids[0]
+        assert not session.exited
+        assert SessionDef.from_dict(session.sdef.to_dict()).key_id == ids[0]
+        event = mgr.events.rows(session)[-1]
+        assert event["kind"] == "key-pin"
+        assert event["details"]["current"] == ids[0]
+        assert event["details"]["profile"] == prof.name
+
+        kept = mgr.set_key_pin("s1", None)
+        assert kept is session
+        assert session.sdef.key_id is None
+        assert not session.exited
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_set_key_pin_none_runs_the_pool_strategy_without_restarting(
+    home, tmp_path, monkeypatch
+):
+    """Clearing the pin writes the strategy's pick to the token file, so the
+    next restore is not handed the spent key that was pinned (claunch-hego3)."""
+    prof, ids = _pooled_profile()
+    _register_py_harness()
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+    profile_keys.set_strategy(prof, "usage-min")
+    health_by_token = {
+        TOKENS[0]: usage.KeyHealth(peak=10.0, blocked="seven_day"),
+        TOKENS[1]: usage.KeyHealth(peak=30.0),
+    }
+    monkeypatch.setattr(
+        usage, "health_for_token", lambda prof, token: health_by_token[token]
+    )
+    credentials.save_token(prof, TOKENS[0])
+    monkeypatch.setattr(
+        SessionManager, "redefine",
+        lambda *a, **k: pytest.fail("set_key_pin must not restart the session"),
+    )
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(
+            SessionDef(
+                name="s1", harness="py", profile=prof.selector, cwd=str(tmp_path),
+                key_id=ids[0],
+            )
+        )
+        kept = mgr.set_key_pin("s1", None)
+
+        assert kept is session
+        assert session.sdef.key_id is None
+        assert not session.exited
+        assert credentials.stored_token(prof) == TOKENS[1]
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_set_key_pin_refusals_touch_nothing(home, tmp_path, monkeypatch):
+    prof, ids = _pooled_profile()
+    plain = profile_mod.create("plain")
+    _register_py_harness()
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(
+            SessionDef(name="s1", harness="py", profile=prof.selector, cwd=str(tmp_path))
+        )
+        with pytest.raises(ManagerError):
+            mgr.set_key_pin("s1", "k-nope")
+        with pytest.raises(ManagerError):
+            mgr.set_key_pin("s1", None)      # already unpinned
+        assert session.sdef.key_id is None
+        assert not session.exited
+
+        mgr.create(
+            SessionDef(name="s2", harness="py", profile=plain.selector, cwd=str(tmp_path))
+        )
+        with pytest.raises(ManagerError):
+            mgr.set_key_pin("s2", ids[0])
+
+        mgr.create(
+            SessionDef(
+                name="s3", harness="py", profile=prof.selector, cwd=str(tmp_path),
+                null_token=True,
+            )
+        )
+        with pytest.raises(ManagerError):
+            mgr.set_key_pin("s3", ids[0])
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_reborrow_drops_the_pin_of_the_previous_pool(home, tmp_path, monkeypatch):
     """A pin names a key of the pool the old auth read; a new auth reads another."""
     prof, ids = _pooled_profile()
@@ -591,6 +705,53 @@ def test_the_session_key_route_pins(home, tmp_path, monkeypatch):
             listed = await client.get(f"/api/profiles/{prof.name}/keys", headers=auth)
             assert listed.status == 200
             assert (await listed.json())["owner"] == prof.name
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_session_key_pin_route_saves_without_restarting(home, tmp_path, monkeypatch):
+    prof, ids = _pooled_profile()
+    _register_py_harness()
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+    monkeypatch.setattr(
+        SessionManager, "redefine",
+        lambda *a, **k: pytest.fail("key-pin route must not restart the session"),
+    )
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(
+            SessionDef(name="s1", harness="py", profile=prof.selector, cwd=str(tmp_path))
+        )
+        client = await _serve(mgr, tmp_path)
+        auth = {"Authorization": "Bearer sekrit"}
+        try:
+            resp = await client.post(
+                "/api/sessions/s1/key-pin", json={"key_id": ids[0]}, headers=auth
+            )
+            assert resp.status == 200
+            body = await resp.json()
+            assert body["key_id"] == ids[0]
+            assert mgr.get("s1") is session
+            assert not session.exited
+            bad = await client.post(
+                "/api/sessions/s1/key-pin", json={"key_id": "k-nope"}, headers=auth
+            )
+            assert bad.status == 400
+            missing = await client.post(
+                "/api/sessions/s1/key-pin", json={}, headers=auth
+            )
+            assert missing.status == 400
+            cleared = await client.post(
+                "/api/sessions/s1/key-pin", json={"key_id": None}, headers=auth
+            )
+            assert cleared.status == 200
+            assert (await cleared.json()).get("key_id") is None
+            assert mgr.get("s1").sdef.key_id is None
+            assert mgr.get("s1") is session
         finally:
             await client.close()
             await mgr.shutdown_all()

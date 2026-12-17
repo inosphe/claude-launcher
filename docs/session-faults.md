@@ -384,6 +384,13 @@ API 오류 뒤 클라이언트가 재시도하는 동안 그리는 스피너 줄
     모달의 수동 키 전환(`POST /api/sessions/<name>/key` → `h_session_key`)도
     같은 자동 전환과 같은 순서(`await_input_ready` 뒤 `type_line`)로 그 한 줄을
     넣는다. 타이핑이 실패해도 이미 끝난 전환은 응답에서 성공으로 남는다.
+  - 재시작 없는 저장 (claunch-5sqqy): 키 모달의 「Save without restart」 버튼은
+    체크박스 값을 `POST /api/sessions/<name>/auto-key-switch`로 쓰고, 라디오로
+    고른 키가 현재 핀과 다르면 `POST /api/sessions/<name>/key-pin`으로 그 키를
+    다음 실행의 핀으로만 저장한다(`SessionManager.set_key_pin`). 실행 중
+    프로세스는 재시작하지 않으며, 핀은 다음 실행과 그 뒤의 복원부터 적용된다.
+    핀을 해제할 때는 `set_key(None)`과 같이 풀 전략을 먼저 실행해 토큰 파일을
+    전략의 선택으로 갱신한다(다음 복원이 방금 핀했던 키를 이어받지 않게).
   - 한 fault당 시도 횟수는 설정 키 `daemon.fault_key_switch_retries`(기본 1, 0이면
     전 기능 끔)로 제한한다. 시도 횟수는 세션 디렉터리의 `key-switch.json`에
     fault의 리셋 시각과 함께 남으므로 데몬을 재기동해도 이어진다 — pause 쪽의

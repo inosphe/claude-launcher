@@ -5234,28 +5234,12 @@ class SessionManager:
             )
         return relaunched
 
-    async def set_key(self, name: str, key_id: Optional[str]) -> Session:
-        """Restart a session pinned to one key of the pool it launches from.
+    def _validate_key_pin(self, name: str, key_id: Optional[str]):
+        """Check that ``key_id`` is a key (or None) this session may pin.
 
-        :meth:`redefine` for the key half of a definition, the way
-        :meth:`reborrow` is for the auth half: the pin is written to the
-        definition, so it holds across daemon restarts exactly like one made
-        at creation, and the relaunch goes through the restore path — the
-        same name, the same conversation (``--resume``), nothing to carry.
-
-        ``key_id`` must be a key of the pool the session's launch actually
-        reads (``profile_keys.owner`` — a child holding no token of its own
-        pins a key of its nearest ancestor's pool). For a borrowing session
-        that is the lender's pool, since the lender's token is what it
-        authenticates with (claunch-e48es). ``None`` unpins and runs the pool's
-        strategy now: this relaunch is a restore, which keeps the key already
-        in the token file, so the strategy has to pick before it — otherwise
-        "No pin — let the pool's strategy pick" would restart the session on
-        the key it was pinned to (claunch-hego3).
-
-        Refused while nothing has been stopped: a session with no profile, a
-        ``--null`` session (no token is injected, so there is no key to
-        switch), a profile chain with no pool, an unknown key, and a no-op.
+        Shared by :meth:`set_key` (pin and restart now) and
+        :meth:`set_key_pin` (pin for the next launch without restarting), so
+        both answers refuse the same things with the same message.
         """
         session = self.get(name)
         old = session.sdef
@@ -5293,6 +5277,60 @@ class SessionManager:
                 if key_id
                 else f"session {name!r} is not pinned to a key — nothing to clear"
             )
+        return session, old, prof, view
+
+    def set_key_pin(self, name: str, key_id: Optional[str]) -> AnySession:
+        """Pin a session to one key for its next launch, without restarting.
+
+        The definition edit of :meth:`set_key` without the relaunch: the
+        running process keeps the key it was launched with, and the pin
+        applies from the next launch (and every restore after it). ``None``
+        clears the pin; the next launch then follows the pool's strategy.
+        Nothing is stopped, so the ``key_id`` validation is the same one
+        :meth:`set_key` applies.
+        """
+        session, old, prof, view = self._validate_key_pin(name, key_id)
+        if key_id is None:
+            # Clearing the pin is a launch decision, like set_key(None): a
+            # restore keeps the key already in the token file, so the strategy
+            # has to pick before the pin goes, or the next restore is handed the
+            # key that was just pinned (and may be the spent one).
+            try:
+                profile_keys.select_for_launch(prof)
+            except (profile_keys.KeysError, credentials.CredentialsError) as exc:
+                raise ManagerError(str(exc)) from exc
+        session.sdef = replace(session.sdef, key_id=key_id)
+        self.persist()
+        self.events.record(
+            session, "key-pin", "세션 키 고정 저장",
+            profile=view["owner"], previous=old.key_id, current=key_id,
+        )
+        return session
+
+    async def set_key(self, name: str, key_id: Optional[str]) -> Session:
+        """Restart a session pinned to one key of the pool it launches from.
+
+        :meth:`redefine` for the key half of a definition, the way
+        :meth:`reborrow` is for the auth half: the pin is written to the
+        definition, so it holds across daemon restarts exactly like one made
+        at creation, and the relaunch goes through the restore path — the
+        same name, the same conversation (``--resume``), nothing to carry.
+
+        ``key_id`` must be a key of the pool the session's launch actually
+        reads (``profile_keys.owner`` — a child holding no token of its own
+        pins a key of its nearest ancestor's pool). For a borrowing session
+        that is the lender's pool, since the lender's token is what it
+        authenticates with (claunch-e48es). ``None`` unpins and runs the pool's
+        strategy now: this relaunch is a restore, which keeps the key already
+        in the token file, so the strategy has to pick before it — otherwise
+        "No pin — let the pool's strategy pick" would restart the session on
+        the key it was pinned to (claunch-hego3).
+
+        Refused while nothing has been stopped: a session with no profile, a
+        ``--null`` session (no token is injected, so there is no key to
+        switch), a profile chain with no pool, an unknown key, and a no-op.
+        """
+        session, old, prof, view = self._validate_key_pin(name, key_id)
         if key_id is None:
             # Clearing the pin is a launch decision, not a restore: the
             # relaunch below goes through the restore path, which deliberately
