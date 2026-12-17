@@ -735,3 +735,22 @@ def test_a_held_session_whose_run_waits_on_a_person_stays_person(home):
     row = ss.summarize(app, "w3", run=lambda n, c: {"person": "choice:merge"})
     assert row["state"] == "person"
     assert "asleep" not in row["why"]
+
+
+def test_falling_asleep_tells_no_parent():
+    # Being held is not a fault: the parent alert stays on stalled and error
+    # (claunch-8f6s2 review (a)).
+    assert ss.ASLEEP not in ss.ALERT_STATES
+    assert set(ss.ALERT_STATES) == {ss.STALLED, ss.ERROR}
+
+
+def test_the_child_stall_clock_does_not_time_an_asleep_child():
+    # cflow2_clock resets the stall clock for a child that is not stalled;
+    # an idle-held child read WAITING there before ASLEEP existed
+    # (claunch-8f6s2 review (b)).
+    import inspect
+
+    from claude_launcher.daemon import cflow2_clock
+
+    src = inspect.getsource(cflow2_clock)
+    assert "session_state.JOB, session_state.WAITING, session_state.ASLEEP" in src

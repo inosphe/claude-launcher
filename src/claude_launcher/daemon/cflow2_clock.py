@@ -2878,9 +2878,11 @@ class Cflow2Clock:
             if quiet is not None:
                 rec["since"] = min(float(rec["since"]), clock_now - quiet)
         if session_state.latest_state(session_name) in (
-                session_state.JOB, session_state.WAITING):
+                session_state.JOB, session_state.WAITING, session_state.ASLEEP):
             # A child that runs a job (holds a window grant) or waits on a
             # declared target is not stalled: its quiet terminal is the wait.
+            # Nor is a held child a message wakes (claunch-8f6s2): it has no
+            # program to be quiet, and before ASLEEP it read WAITING here.
             rec["since"] = None
         since = rec.get("since")
         idle_for = 0.0 if since is None else max(0.0, clock_now - float(since))
