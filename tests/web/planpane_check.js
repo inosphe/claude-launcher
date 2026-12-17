@@ -508,6 +508,7 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
     ${sliceTo('const MD_SAFE_SRC', ';')}
     ${sliceTo('const MD_URL', ';')}
     ${sliceTo('const MD_REF_KINDS = [', '\n];')}
+    ${sliceTo('const MD_THREAD_M_JOIN', ';')}
     ${sliceTo('const MD_BEADS_ID =', ';')}
     ${sliceTo('const MD_INTERNAL_ID_PREFIXES = new Set([', ']);')}
     ${sliceTo('let beadsIdPrefixes', ';')}

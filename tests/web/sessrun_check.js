@@ -55,6 +55,7 @@ const MARKDOWN =
    "const MD_SAFE_HREF", "const MD_BEADS_ID =", "let beadsIdPrefixes",
    "let mdRefThread", "let mdLinkDepth", "const mdCells ="].map((d) => sliceTo(d, ";")).join("") +
   sliceTo("const MD_REF_KINDS = [", "\n];") +
+  sliceTo("const MD_THREAD_M_JOIN", ";") +
   sliceTo("const MD_INLINE = [", "\n];") +
   ["mdWrap", "mdLink", "mdInline", "mdList", "mdTable", "mdTableStart", "mdBlocks", "mdInto"]
     .map(slice).join("\n");

@@ -39573,6 +39573,17 @@ const MD_REF_KINDS = [
        : "세션 " + base;
    }},
 ];
+/* An `m-…` written next to a `th-…` in the same line names a message in THAT
+   thread, even when the conversation on screen is another one: agents write
+   `(th-fb4789 m-f0912e79)`, `th-636741/m-6ac93cb0`, `th-0b77e4의 m-a0c000ef`.
+   Linking it with the page's own thread sent the reader to a thread that
+   holds no such message (the jump-miss note read 「이 메시지는 읽어 온 범위에
+   없습니다 — 위의 「이전 메시지 더 보기」…」), so 158 of the store's cross-thread
+   references failed while the rest of the line named the right thread.
+   Only a short connector binds the pair — whitespace, an opening bracket, a
+   slash, a comma, a middle dot, or the Korean possessive; anything with
+   other words is a new clause and keeps the conversation's own thread. */
+const MD_THREAD_M_JOIN = /^\s*(?:의\s*)?[(\[/,·]?\s*$/;
 /* Beads issue ids, as minted by `br`: a slug prefix, a dash, a base36
    suffix, and an optional `.N` comment ordinal (gds6-bfu7.1). The mention
    must not be glued to a word char, path, email, or another dash on either
@@ -39705,6 +39716,9 @@ function mdInline(src) {
   const flush = () => {
     if (plain) { out.push(document.createTextNode(plain)); plain = ""; }
   };
+  // The last `th-…` link this line drew, so an `m-…` right after it
+  // (`th-… m-…`) targets that thread. Line-scoped by construction.
+  let lastThreadRef = null;
   let i = 0;
   while (i < text.length) {
     const c = text[i];
@@ -39738,9 +39752,13 @@ function mdInline(src) {
     // session. The kind is read from the id's shape, so a message id never
     // reaches the beads rule below and never opens a board page for an issue
     // that does not exist. Guarded like the beads rule: not in a link label,
-    // not glued to a word char, path, email or another dash.
-    if (!mdLinkDepth && /[@a-z0-9]/i.test(c) &&
-        !(i > 0 && /[\w/.@-]/.test(text[i - 1]))) {
+    // not glued to a word char, path, email or another dash. One exception:
+    // `th-…/m-…` written as one token names the message in that thread, so a
+    // `/` right after a thread id just drawn keeps the pair linkable.
+    const glued = i > 0 && /[\w/.@-]/.test(text[i - 1]);
+    const afterThreadSlash = glued && text[i - 1] === "/" && lastThreadRef
+      && lastThreadRef.end === i - 1;
+    if (!mdLinkDepth && /[@a-z0-9]/i.test(c) && (!glued || afterThreadSlash)) {
       let ref = null;
       for (const k of MD_REF_KINDS) {
         const m = k.re.exec(text.slice(i));
@@ -39748,16 +39766,28 @@ function mdInline(src) {
       }
       if (ref) {
         const [k, token, m] = ref;
-        const href = k.href(token, mdRefThread, m);
+        const start = i;
         i += token.length;
+        // A message named right after a thread id belongs to that thread
+        // (`th-… m-…`), whatever conversation is on screen.
+        let context = mdRefThread;
+        let joined = false;
+        if (k.kind === "tmsg" && lastThreadRef
+            && MD_THREAD_M_JOIN.test(text.slice(lastThreadRef.end, start))) {
+          context = lastThreadRef.id;
+          joined = true;
+        }
+        const href = k.href(token, context, m);
         // The kind claimed the token but has no page for it (a suffixed
         // session name, a handle, a round branch): draw it as text so the
         // beads rule below never opens a board page for it either.
         if (!href) { plain += token; continue; }
+        if (k.kind === "thread") lastThreadRef = {id: token.toLowerCase(), end: i};
+        else if (joined) lastThreadRef.end = i;   // `th-… m-a·m-b` keeps the same thread
         flush();
         const a = el("a", "md-link md-ref-link md-ref-" + k.kind, token);
         a.setAttribute("href", href);
-        a.title = k.title(token, mdRefThread, m);
+        a.title = k.title(token, context, m);
         out.push(a);
         continue;
       }

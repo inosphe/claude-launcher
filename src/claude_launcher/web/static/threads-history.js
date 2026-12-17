@@ -1815,8 +1815,14 @@
     // did reach scrolls instead; there is no note then.
     if (state.jumpMiss && state.jump && state.jump.id === t.id
         && state.jump.mid === state.jumpMiss) {
-      box.append(node("p", "wf-note thh-jump-miss",
-                      `이 메시지(${state.jumpMiss})는 읽어 온 범위에 없습니다 — 위의 「이전 메시지 더 보기」로 더 읽어 보세요.`));
+      // applyJump already read up to its 20-page bound: only a thread with
+      // pages left has a 「이전 메시지」 button to point at. Every page read
+      // and still no such message means the address named another thread's
+      // message (a cross-thread reference used to be linked with this one).
+      const miss = d.has_older
+        ? `이 메시지(${state.jumpMiss})는 읽어 온 범위에 없습니다 — 위의 「이전 메시지 더 보기」로 더 읽어 보세요.`
+        : `이 메시지(${state.jumpMiss})는 이 스레드에서 찾지 못했습니다 — 다른 스레드의 메시지일 수 있습니다.`;
+      box.append(node("p", "wf-note thh-jump-miss", miss));
     }
     if (d.more) {
       box.append(node("p", "wf-note", "Later messages not shown — the session's threads pane has the whole thread."));

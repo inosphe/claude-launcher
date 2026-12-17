@@ -1828,6 +1828,10 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     const note = view.byClass('thh-jump-miss');
     assert.strictEqual(note.length, 1, 'the page says the message is not in the pages it read');
     assert.ok(note[0].textContent.includes('m-deadbeef'), '…naming the message it could not reach');
+    assert.ok(!note[0].textContent.includes('이전 메시지 더 보기'),
+              '…without pointing at an older-messages button when every page was already read');
+    assert.ok(note[0].textContent.includes('다른 스레드'),
+              '…saying the message may belong to another thread');
     delete ctx.document.querySelector;
   }
 
