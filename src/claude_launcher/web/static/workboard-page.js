@@ -104,6 +104,7 @@ globalThis.WorkboardPage = (() => {
   let recentDays = 7;
   let groupMode = "auto";
   const collapsedGroups = new Set();
+  const expandedClosed = new Set();
   const drafts = new Map();      // session -> unsent text of its input box
   const flowScroll = new Map();  // row id -> horizontal scroll of its flow canvas
   let selected = null;           // {rowId, key} of the node open in the detail panel
@@ -179,6 +180,12 @@ globalThis.WorkboardPage = (() => {
     const days = Number(row.active_days) || 0;
     return spanSec >= LONGTAIL_MIN_SPAN_DAYS * 86400
       && days >= LONGTAIL_MIN_ACTIVE_DAYS;
+  }
+
+  /* A closed issue row draws as its header only by default; the user can
+     expand it to see its flow graph and detail panel. */
+  function isClosedRow(row) {
+    return !!(row && row.issue && row.issue.status === "closed");
   }
 
   function rowMatchesFilter(row, mode, days, nowS) {
@@ -1689,12 +1696,32 @@ globalThis.WorkboardPage = (() => {
   }
 
   function rowView(row, nowS) {
+    const closed = isClosedRow(row);
+    const expanded = !closed || expandedClosed.has(row.id);
     const el = node("div", "wb-row"
       + (row.pinned ? " pinned" : "")
-      + (row.needs_user ? " has-needs" : ""));
+      + (row.needs_user ? " has-needs" : "")
+      + (closed ? " wb-row-closed" : "")
+      + (closed && !expanded ? " collapsed" : ""));
     el.dataset.issue = row.id;
     el.dataset.kind = row.kind;
-    el.appendChild(epicCell(row, nowS));
+    const epic = epicCell(row, nowS);
+    if (closed) {
+      const toggle = node("button", "wb-row-toggle" + (expanded ? " open" : ""),
+        expanded ? "▾ 닫기" : "▸ 펼치기");
+      toggle.type = "button";
+      toggle.title = expanded ? "closed 항목 접기" : "closed 항목 펼치기";
+      toggle.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (expandedClosed.has(row.id)) expandedClosed.delete(row.id);
+        else expandedClosed.add(row.id);
+        render();
+      });
+      const head = epic.querySelector ? epic.querySelector(".wb-epic-head") : null;
+      (head || epic).appendChild(toggle);
+    }
+    el.appendChild(epic);
+    if (!expanded) return el;
     const layout = layoutRow(row);
     el.appendChild(flowCanvas(row, layout, nowS));
     el.appendChild(detailPanel(row, layout, nowS));
@@ -2047,7 +2074,7 @@ globalThis.WorkboardPage = (() => {
   return {
     open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges, flowGraph,
     nodeClass, isDecision, isRecentRow, isLongTailRow, rowMatchesFilter,
-    arrangeGroups,
+    isClosedRow, arrangeGroups,
     COL_W, NODE_W, LANE_H, GUTTER,
   };
 })();
