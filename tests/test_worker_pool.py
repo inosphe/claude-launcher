@@ -395,6 +395,46 @@ def test_remote_config_refusals(tmp_path):
     assert exc.value.code == "unknown_change"
 
 
+def test_a_person_removes_a_worker_record_unless_it_is_online_or_busy(tmp_path):
+    clock = Clock()
+    pool = _pool(tmp_path, clock)
+    wid, token, rec = _approved(pool)
+    pool.heartbeat(rec, {"protocol": 1})
+    with pytest.raises(PoolError) as exc:
+        pool.remove(wid)
+    assert (exc.value.status, exc.value.code) == (409, "worker_online")
+    clock.now += 100.0
+    assert pool.remove(wid) == {"worker_id": wid, "removed": True}
+    assert pool.list_workers() == []
+    assert _pool(tmp_path, clock).list_workers() == []
+    with pytest.raises(PoolError) as exc:
+        pool.remove(wid)
+    assert (exc.value.status, exc.value.code) == (404, "unknown_worker")
+
+
+def test_a_person_removes_only_an_ended_lease_record(tmp_path):
+    clock = Clock()
+    pool = _pool(tmp_path, clock)
+    wid, token, rec = _approved(pool)
+    pool.heartbeat(rec, {"protocol": 1})
+    pool.offer(dict(JOB))
+    lid = _claim(pool, rec)["lease_id"]
+    with pytest.raises(PoolError) as exc:
+        pool.remove_lease(lid)
+    assert (exc.value.status, exc.value.code) == (409, "lease_active")
+    clock.now += 100.0
+    with pytest.raises(PoolError) as exc:
+        pool.remove(wid)
+    assert (exc.value.status, exc.value.code) == (409, "worker_busy")
+    pool.result(rec, lid, {"protocol": 1, "outcome": "passed"})
+    assert pool.remove_lease(lid) == {"lease_id": lid, "removed": True}
+    assert lid not in pool.leases and lid not in _pool(tmp_path, clock).leases
+    with pytest.raises(PoolError) as exc:
+        pool.remove_lease(lid)
+    assert (exc.value.status, exc.value.code) == (404, "unknown_lease")
+    assert pool.remove(wid) == {"worker_id": wid, "removed": True}
+
+
 # ---- HTTP: a fake worker against the daemon app ---------------------------- #
 
 def test_http_fake_worker_end_to_end(tmp_path):
@@ -481,6 +521,78 @@ def test_http_fake_worker_end_to_end(tmp_path):
             await manager.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_http_remove_routes_are_a_persons(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        person = {"Authorization": "Bearer secret"}
+        agent = {**person, actors.HEADER: "agent:s1"}
+        try:
+            reg = await (await client.post("/pool/register", json={
+                "protocol": 1, "name": "fake", "platform": PLATFORM, "version": "0.1",
+                "workspaces": ["claunch"], "enroll_secret": SECRET})).json()
+            wid = reg["worker_id"]
+            refused = await client.delete(f"/api/pool/workers/{wid}", headers=agent)
+            refused_body = await refused.json()
+            removed = await client.delete(f"/api/pool/workers/{wid}", headers=person)
+            gone = await client.delete(f"/api/pool/workers/{wid}", headers=person)
+            gone_body = await gone.json()
+
+            reg = await (await client.post("/pool/register", json={
+                "protocol": 1, "name": "busy", "platform": PLATFORM, "version": "0.1",
+                "workspaces": ["claunch"], "enroll_secret": SECRET})).json()
+            wid = reg["worker_id"]
+            await client.post(f"/api/pool/workers/{wid}/approve", headers=person)
+            token = (await (await client.post("/pool/register/status", json={
+                "protocol": 1, "worker_id": wid, "enroll_secret": SECRET})).json())["token"]
+            auth = {"Authorization": f"Bearer {token}"}
+            await client.post("/pool/heartbeat", headers=auth, json={"protocol": 1})
+            app["worker_pool"].offer(dict(JOB))
+            lease = (await (await client.post("/pool/lease", headers=auth, json={
+                "protocol": 1, "wait": 1})).json())["lease"]
+            lid = lease["lease_id"]
+            active = await client.delete(f"/api/pool/leases/{lid}", headers=agent)
+            active_body = await active.json()
+            online = await client.delete(f"/api/pool/workers/{wid}", headers=person)
+            online_body = await online.json()
+            await client.post(f"/pool/lease/{lid}/result", headers=auth,
+                              json={"protocol": 1, "outcome": "passed"})
+            ended = await client.delete(f"/api/pool/leases/{lid}", headers=person)
+            ended_body = await ended.json()
+            ended_again = await client.delete(f"/api/pool/leases/{lid}", headers=person)
+            ended_again_body = await ended_again.json()
+            await client.post(f"/api/pool/workers/{wid}/revoke", headers=person)
+            worker = await client.delete(f"/api/pool/workers/{wid}", headers=person)
+            return (refused.status, refused_body["code"],
+                    removed.status, await removed.json(), gone.status, gone_body["code"],
+                    active.status, active_body["code"], online.status, online_body["code"],
+                    ended.status, ended_body, ended_again.status, ended_again_body["code"],
+                    worker.status, await worker.json())
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    (refused, refused_code, removed, removed_body, gone, gone_code,
+     active, active_code, online, online_code, ended, ended_body,
+     ended_again, ended_again_code, worker, worker_body) = asyncio.run(run())
+    assert refused == 403 and refused_code == "agent_refused"
+    assert removed == 200 and removed_body["removed"] is True and removed_body["worker_id"].startswith("w-")
+    assert gone == 404 and gone_code == "unknown_worker"
+    assert active == 403 and active_code == "agent_refused"
+    assert online == 409 and online_code == "worker_online"
+    assert ended == 200 and ended_body["removed"] is True
+    assert ended_again == 404 and ended_again_code == "unknown_lease"
+    assert worker == 200 and worker_body["removed"] is True
 
 
 def test_result_body_lives_outside_leases_json_and_waits_for_ack(tmp_path):

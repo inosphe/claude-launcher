@@ -729,6 +729,37 @@ class WorkerPool:
                 self._end_lease(lease, "revoked", requeue=True)
         return self.public(rec)
 
+    def remove(self, worker_id: str) -> dict:
+        """A person drops a worker record from the registry (docs 2.1/2.4).
+        An approved worker that is online must be revoked and stopped first;
+        a worker holding an active lease is refused."""
+        rec = self._worker(worker_id)
+        if rec.get("status") == "approved" and self.liveness(rec) == "online":
+            raise PoolError(409, "worker_online",
+                            f"worker {worker_id} is online; revoke it and stop the worker first")
+        active = [lid for lid, lease in self.leases.items()
+                  if lease["worker_id"] == worker_id and lease["state"] == "active"]
+        if active:
+            raise PoolError(409, "worker_busy",
+                            f"worker {worker_id} has active lease(s): {', '.join(sorted(active))}")
+        self.workers.pop(worker_id, None)
+        self._save()
+        return {"worker_id": worker_id, "removed": True}
+
+    def remove_lease(self, lease_id: str) -> dict:
+        """A person drops an ended lease record from the list. An active lease
+        is refused: return, skip or reject it first (docs 4.5a)."""
+        lid = str(lease_id or "")
+        lease = self.leases.get(lid)
+        if lease is None:
+            raise PoolError(404, "unknown_lease", f"no lease {lease_id!r}")
+        if lease["state"] == "active":
+            raise PoolError(409, "lease_active",
+                            f"lease {lid} is active; return, skip or reject it first")
+        self.leases.pop(lid, None)
+        self._save_leases()
+        return {"lease_id": lid, "removed": True}
+
     def authenticate(self, authorization: Optional[str]) -> dict:
         """The approved worker behind an ``Authorization: Bearer`` header."""
         auth = str(authorization or "")
@@ -1560,6 +1591,12 @@ def install(app, router) -> None:
     async def h_revoke(request):
         return 200, {"worker": pool.revoke(request.match_info["worker_id"])}
 
+    async def h_worker_remove(request):
+        return 200, pool.remove(request.match_info["worker_id"])
+
+    async def h_lease_remove(request):
+        return 200, pool.remove_lease(request.match_info["lease_id"])
+
     async def h_config(request):
         try:
             body = await request.json()
@@ -1644,6 +1681,23 @@ def install(app, router) -> None:
             sched._wake.set()
         return 202, {"baseline": pool_baseline.view(doc)}
 
+    async def h_baseline_delete(request):
+        sched = scheduler()
+        workspace, key = request.match_info["workspace"], request.match_info["platform"]
+        doc = sched.baselines.get(workspace, key)
+        if doc is None:
+            raise PoolError(404, "unknown_baseline", f"no baseline of {workspace} on {key}")
+        run = doc.get("run") or {}
+        if run.get("state") in ("requested", "running"):
+            raise PoolError(409, "baseline_running",
+                            f"a baseline of {workspace} on {key} is {run.get('state')} "
+                            "and cannot be removed")
+        sched.baselines.delete(workspace, key)
+        sched._demand.pop((workspace, key), None)
+        if getattr(sched, "_wake", None) is not None:
+            sched._wake.set()
+        return 200, {"deleted": True, "workspace": workspace, "platform": key}
+
     # The refs of requests (claunch-i5bqz.19, docs 10.2): the local
     # refs/claunch/window/* and the remote refs/claunch/pool/* of the known
     # repositories, each live or orphaned. Listing is open; deleting is a
@@ -1672,6 +1726,8 @@ def install(app, router) -> None:
     router.add_get("/api/pool/baselines", h_baselines)
     router.add_post("/api/pool/baselines/{workspace}/{platform}/rerun",
                     person_route(h_baseline_rerun, "a baseline is run again"))
+    router.add_delete("/api/pool/baselines/{workspace}/{platform}",
+                      person_route(h_baseline_delete, "a baseline record is removed"))
 
     async def h_setting_get(request):
         return web.json_response(setting_state())
@@ -1694,6 +1750,10 @@ def install(app, router) -> None:
     router.add_post("/api/pool/workers/{worker_id}/approve", person_route(h_approve))
     router.add_post("/api/pool/workers/{worker_id}/reject", person_route(h_reject))
     router.add_post("/api/pool/workers/{worker_id}/revoke", person_route(h_revoke))
+    router.add_delete("/api/pool/workers/{worker_id}",
+                      person_route(h_worker_remove, "a worker record is removed"))
+    router.add_delete("/api/pool/leases/{lease_id}",
+                      person_route(h_lease_remove, "a lease record is removed"))
     router.add_post("/api/pool/workers/{worker_id}/config", person_route(h_config))
     for _action in INTERVENTIONS:
         router.add_post(f"/api/pool/leases/{{lease_id}}/{_action}",
