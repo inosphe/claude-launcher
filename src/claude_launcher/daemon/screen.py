@@ -157,6 +157,12 @@ def _char_attrs(char) -> Tuple:
     )
 
 
+#: A blank row with the ordinary default cell (space, SGR "0"). One instance
+#: is shared by every such scrollback row: blank lines are common in scrollback
+#: and the row carries no data, so a whole screen of them costs one object.
+_EMPTY_COMPRESSED_ROW = _CompressedRow(0, "", None, (), (), " ", "0")
+
+
 def _compress_row(row) -> _CompressedRow:
     """Turn one pyte row (a sparse column -> Char mapping) into a compressed row.
 
@@ -201,6 +207,8 @@ def _compress_row(row) -> _CompressedRow:
 
     width = max_x + 1
     if width == 0:
+        if default_data == " " and default_sgr == "0":
+            return _EMPTY_COMPRESSED_ROW
         return _CompressedRow(
             0, "", None, (), (), default_data, default_sgr
         )

@@ -337,6 +337,47 @@ def test_compressed_row_handles_odd_cells_and_renderers_agree():
     assert _compress_for_history(broken, 10) is broken
 
 
+def test_blank_scrollback_rows_share_one_canonical_row():
+    s = ScreenState(20, 3, history=10)
+    s.feed(b"\r\n" * 9)
+    rows = list(s._screen.history.top)
+    assert len(rows) >= 2
+    assert all(isinstance(row, _CompressedRow) for row in rows)
+    assert len({id(row) for row in rows}) == 1
+    assert s.render_history() == [""] * len(rows)
+
+    # The shared shortcut still matches pyte's raw rendering.
+    raw, fast = _pair(20, 3, history=10)
+    for data in (b"\r\n" * 9, b"a\r\nb\r\nc\r\nd\r\n"):
+        raw.feed(data)
+        fast.feed(data)
+        _assert_same(raw, fast)
+    assert fast.history_len == raw.history_len
+    assert all(isinstance(row, _CompressedRow) for row in fast._screen.history.top)
+
+
+def test_adopt_carries_compressed_history_and_applies_local_limit():
+    src = ScreenState(24, 4, history=20)
+    for i in range(12):
+        src.feed(("\x1b[31mrow %d\x1b[0m\r\n" % i).encode())
+    snap = _snapshot(src)
+    dst = ScreenState(24, 4, history=20)
+    dst.feed(b"old\r\n")
+    dst.adopt(src)
+    assert _snapshot(dst) == snap
+    assert all(isinstance(row, _CompressedRow) for row in dst._screen.history.top)
+
+    src2 = ScreenState(24, 4, history=20)
+    for i in range(12):
+        src2.feed(("line %d\r\n" % i).encode())
+    expected = src2.render_history()[-5:]
+    small = ScreenState(24, 4, history=5)
+    small.feed(b"stale\r\n")
+    small.adopt(src2)
+    assert small.history_limit == 5
+    assert small.render_history() == expected
+
+
 def test_paging_is_blocked_and_history_stays_usable():
     s = ScreenState(20, 3, history=10)
     for i in range(8):
