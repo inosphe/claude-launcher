@@ -196,13 +196,28 @@ def _cmd_scope_checkout(args) -> int:
     if not repo:
         raise milestone.MilestoneError("scope-checkout: no --repo and the planner "
                                        "names no repo")
-    out = milestone.scope_checkout(
-        repo, args.scope, args.sha,
-        scratch=args.scratch or os.environ.get("CLAUNCH_SCRATCH") or "",
-        session=os.environ.get("CLAUNCH_SESSION") or "")
+    try:
+        out = milestone.scope_checkout(
+            repo, args.scope, args.sha,
+            scratch=args.scratch or os.environ.get("CLAUNCH_SCRATCH") or "",
+            session=os.environ.get("CLAUNCH_SESSION") or "", worker=args.worker,
+            integration_branch=str(planner.get("integration_branch") or ""),
+            remote=args.remote or str(planner.get("remote") or "origin"))
+    except milestone.ScopeCheckoutRefused as exc:
+        # 6: uncommitted changes; 7: the previous scope's HEAD is nowhere
+        # else -- the fixed checkout is left as it is (claunch-xneb1.1).
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc), "refused": exc.to_json()},
+                             ensure_ascii=False))
+        print(f"error: {exc}", file=sys.stderr)
+        for line in exc.files:
+            print(f"  {line}", file=sys.stderr)
+        return exc.exit_code
     _emit(args, {"ok": True, **out},
           f"{out['worktree']}: {out['branch']} @ {out['head'][:12]} "
           + ("created" if out["created"] else "reused")
+          + (f" (moved from {out['moved_from']})" if out.get("moved_from") else "")
+          + (f", {out['cleaned']} untracked file(s) removed" if out.get("cleaned") else "")
           + "".join(f"\n  note: {n}" for n in out.get("notes", [])))
     return 0
 
@@ -219,8 +234,13 @@ def _cmd_scope_prune(args) -> int:
         repo, board, integration_branch=str(planner.get("integration_branch") or ""),
         remote=args.remote or str(planner.get("remote") or "origin"),
         session=os.environ.get("CLAUNCH_SESSION") or "", dry_run=args.dry_run,
-        scratch=os.environ.get("CLAUNCH_SCRATCH") or "")
+        scratch=os.environ.get("CLAUNCH_SCRATCH") or "",
+        worker=args.worker if args.worker is not None
+        else os.environ.get("CLAUNCH_SESSION") or "")
     lines = [("would remove " if args.dry_run else "removed ") + p for p in out["removed"]]
+    lines += [("would adopt " if args.dry_run else "adopted ")
+              + f"{a['moved_from']} as {a['worktree']}" for a in out.get("adopted", [])]
+    lines += [f"fixed {f['worktree']}: {f['state']}" for f in out.get("fixed", [])]
     lines += [f"kept {k['worktree']}: {k['reason']}" for k in out["kept"]]
     lines += [f"unlinked {p} (a link to the removed checkout; not followed)"
               for p in out.get("unlinked", [])]
@@ -1376,17 +1396,31 @@ def register(sub) -> None:
                    help="default: $CLAUNCH_SCRATCH. No longer where the checkout goes "
                         "(CLAUNCH_WORKTREE_DIR moves every checkout); <scratch>/scope-<id> "
                         "is only looked at, a link there never followed")
+    s.add_argument("--worker", default="",
+                   help="use this worker's fixed checkout <worktrees_dir>/sc/w-<worker>, "
+                        "reused for every scope: refused with exit 6 on uncommitted changes, "
+                        "7 when the previous scope's HEAD is on no remote ref and not in the "
+                        "integration branch; else switch -C and untracked files removed "
+                        "(ignored build output kept) (claunch-xneb1.1)")
+    s.add_argument("--remote", default="",
+                   help="default: the planner's remote, else origin")
     s = verb("scope-prune", _cmd_scope_prune,
              "remove this session's scope checkouts whose scope is closed and whose "
              "HEAD is in the integration branch, through claunch's own removal "
              "(links removed as themselves, never followed; long paths; one retry); "
-             "a changed one or one that cannot be told stays, with the reason. Exit 0: none left; 4: "
+             "a changed one or one that cannot be told stays, with the reason. A worker's fixed "
+             "checkout sc/w-<worker> is never removed (its scope is emptied); with none yet, "
+             "the latest finished scope checkout is moved there instead. Exit 0: none left; 4: "
              "some kept; 5: some partial (files left; still registered, prune again)")
     s.add_argument("--repo", default="",
                    help="this host's clone (default: the planner's repo)")
     s.add_argument("--remote", default="",
                    help="default: the planner's remote, else origin")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--worker", default=None,
+                   help="the worker whose fixed checkout sc/w-<worker> takes the latest "
+                        "finished scope checkout when it has none (default: $CLAUNCH_SESSION; "
+                        "'' for none)")
     s = verb("fail", _cmd_fail, "record one failure (defer at the limit), "
              "or --retract one counted wrongly")
     s.add_argument("scope")

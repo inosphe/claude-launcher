@@ -428,6 +428,245 @@ def test_files_beside_the_checkout_are_kept(repo):
 
 
 # --------------------------------------------------------------------------- #
+# a worker's fixed checkout sc/w-<worker>, reused for every scope (claunch-xneb1.1)
+# --------------------------------------------------------------------------- #
+
+def _wc(repo, issue="s1", worker="w1", session="w1", sha=None, **kw):
+    return milestone.scope_checkout(str(repo["main"]), issue, sha or repo["tip"],
+                                    scratch=str(repo["scratch"]), session=session,
+                                    worker=worker, integration_branch=INTEGRATION, **kw)
+
+
+def _fixed(repo, worker="w1") -> Path:
+    from claude_launcher import worktree as worktree_mod
+
+    return worktree_mod.worktrees_dir(repo["main"]) / "sc" / f"w-{worker}"
+
+
+def _done(repo, path, name):
+    """A scope's work: committed at ``path`` and merged into the integration branch."""
+    commit(path, name)
+    return _merge(repo, path)
+
+
+def test_the_fixed_checkout_is_made_once_and_recorded_as_the_workers(repo):
+    out = _wc(repo)
+    assert out["worktree"] == str(_fixed(repo)) and out["created"] and out["worker"] == "w1"
+    assert git(out["worktree"], "symbolic-ref", "--short", "HEAD") == "scope/s1"
+    record = _record(out["worktree"])
+    assert (record["purpose"], record["worker"], record["scope"], record["owner"]) == \
+        ("worker", "w1", "s1", "w1")
+    assert not _sc(repo).exists()
+
+
+def test_the_fixed_checkout_is_reused_for_the_next_scope(repo):
+    first = _wc(repo)
+    tip = _done(repo, first["worktree"], "b.txt")
+    second = _wc(repo, issue="s2", sha=tip)
+    assert second["worktree"] == first["worktree"] and second["created"] is False
+    assert git(second["worktree"], "symbolic-ref", "--short", "HEAD") == "scope/s2"
+    assert second["head"] == tip and _record(second["worktree"])["scope"] == "s2"
+
+
+@pytest.mark.parametrize("change", ["tracked", "untracked"])
+def test_uncommitted_changes_stop_the_switch(repo, change):
+    first = _wc(repo)
+    tip = _done(repo, first["worktree"], "b.txt")
+    if change == "tracked":
+        (Path(first["worktree"]) / "a.txt").write_text("changed", encoding="utf-8")
+    else:
+        (Path(first["worktree"]) / "loose.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(milestone.ScopeCheckoutRefused) as err:
+        _wc(repo, issue="s2", sha=tip)
+    assert err.value.kind == "dirty" and err.value.exit_code == milestone.EXIT_SCOPE_DIRTY
+    assert any(("a.txt" if change == "tracked" else "loose.txt") in f for f in err.value.files)
+    assert git(first["worktree"], "symbolic-ref", "--short", "HEAD") == "scope/s1"
+
+
+def test_ignored_files_are_no_uncommitted_change(repo):
+    (repo["main"] / ".gitignore").write_text("Intermediate/\n", encoding="utf-8")
+    git(repo["main"], "add", ".gitignore")
+    git(repo["main"], "commit", "-qm", "ignore")
+    git(repo["main"], "branch", "-f", INTEGRATION, "HEAD")
+    tip = git(repo["main"], "rev-parse", "HEAD")
+    first = _wc(repo, sha=tip)
+    (Path(first["worktree"]) / "Intermediate").mkdir()
+    (Path(first["worktree"]) / "Intermediate" / "obj.bin").write_text("o", encoding="utf-8")
+    tip = _done(repo, first["worktree"], "b.txt")
+    _wc(repo, issue="s2", sha=tip)
+    assert (Path(first["worktree"]) / "Intermediate" / "obj.bin").read_text(encoding="utf-8") == "o"
+
+
+def test_a_previous_scope_head_on_no_remote_and_not_merged_stops_the_switch(repo):
+    first = _wc(repo)
+    head = commit(first["worktree"], "b.txt")
+    with pytest.raises(milestone.ScopeCheckoutRefused) as err:
+        _wc(repo, issue="s2")
+    assert err.value.kind == "unpublished" and err.value.head == head
+    assert err.value.exit_code == milestone.EXIT_SCOPE_UNPUBLISHED
+    assert git(first["worktree"], "rev-parse", "HEAD") == head
+    # published (a remote-tracking ref holds it): the switch goes ahead
+    git(repo["main"], "update-ref", "refs/remotes/origin/scope/s1", head)
+    again = _wc(repo, issue="s2")
+    assert again["head"] == repo["tip"]
+    assert git(repo["main"], "rev-parse", "refs/remotes/origin/scope/s1") == head
+
+
+def test_the_previous_scope_head_in_the_remote_integration_branch_is_kept(repo):
+    first = _wc(repo)
+    head = commit(first["worktree"], "b.txt")
+    git(repo["main"], "update-ref", f"refs/remotes/origin/{INTEGRATION}", head)
+    assert _wc(repo, issue="s2", remote="origin")["head"] == repo["tip"]
+
+
+def _ignore_then_unignore(repo, tmp_path, first, names):
+    """The previous scope ignores ``Binaries/`` and ``names``; the next
+    scope's start ignores ``Binaries/`` only. Files made under ``names``
+    before the switch are ignored (no uncommitted change) and untracked after
+    it. Answers the next start."""
+    wt = Path(first["worktree"])
+    (wt / ".gitignore").write_text("Binaries/\n" + "".join(n + "\n" for n in names),
+                                   encoding="utf-8")
+    git(wt, "add", ".gitignore")
+    git(wt, "commit", "-qm", "ignore")
+    head = _merge(repo, wt)
+    other = tmp_path / "other"
+    git(repo["main"], "worktree", "add", "-q", "--detach", str(other), head)
+    (other / ".gitignore").write_text("Binaries/\n", encoding="utf-8")
+    git(other, "commit", "-qam", "unignore")
+    tip = git(other, "rev-parse", "HEAD")
+    git(repo["main"], "worktree", "remove", "--force", str(other))
+    git(repo["main"], "branch", "-f", INTEGRATION, tip)
+    (wt / "Binaries").mkdir()
+    (wt / "Binaries" / "game.dll").write_text("b", encoding="utf-8")
+    return tip
+
+
+def test_the_switch_removes_untracked_files_and_keeps_ignored_ones(repo, tmp_path):
+    first = _wc(repo)
+    tip = _ignore_then_unignore(repo, tmp_path, first, ["gen.txt", "gen/"])
+    (Path(first["worktree"]) / "gen.txt").write_text("g", encoding="utf-8")
+    (Path(first["worktree"]) / "gen").mkdir()
+    (Path(first["worktree"]) / "gen" / "x.txt").write_text("g", encoding="utf-8")
+    out = _wc(repo, issue="s2", sha=tip)
+    wt = Path(out["worktree"])
+    assert not (wt / "gen.txt").exists() and not (wt / "gen" / "x.txt").exists()
+    assert out["cleaned"] == 2
+    assert (wt / "Binaries" / "game.dll").read_text(encoding="utf-8") == "b"
+    assert git(wt, "status", "--porcelain") == ""
+
+
+def test_the_clean_up_removes_a_link_as_itself_and_never_follows_it(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(worktree_remove, "REMOVE_LINKS", True)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "keep.bin").write_text("x", encoding="utf-8")
+    first = _wc(repo)
+    tip = _ignore_then_unignore(repo, tmp_path, first, ["Cache"])
+    _link(shared, Path(first["worktree"]) / "Cache")
+    out = _wc(repo, issue="s2", sha=tip)
+    assert (shared / "keep.bin").read_text(encoding="utf-8") == "x"
+    assert not os.path.lexists(Path(out["worktree"]) / "Cache")
+
+
+def test_the_files_a_create_hook_brought_are_no_change_and_stay(repo):
+    (repo["main"] / "brought.txt").write_text("hook", encoding="utf-8")
+    hook = HOOK.replace('"ignored.txt"), os.path.join(path, "ignored.txt"))',
+                        '"ignored.txt"), os.path.join(path, "ignored.txt")); '
+                        'shutil.copy(os.path.join(root, "brought.txt"), '
+                        'os.path.join(path, "brought.txt"))')
+    _hooked(repo["main"], cow=False)
+    (repo["main"] / "hook.py").write_text(hook, encoding="utf-8")
+    first = _wc(repo)
+    assert (Path(first["worktree"]) / "brought.txt").is_file()
+    tip = _done(repo, first["worktree"], "b.txt")
+    out = _wc(repo, issue="s2", sha=tip)
+    assert (Path(out["worktree"]) / "brought.txt").read_text(encoding="utf-8") == "hook"
+
+
+def test_a_non_worker_checkout_never_takes_over_the_fixed_one(repo):
+    fixed = _wc(repo)
+    with pytest.raises(milestone.MilestoneError):
+        _checkout(repo)  # scope/s1 is the fixed checkout's branch; no takeover
+    assert _record(fixed["worktree"])["purpose"] == "worker"
+
+
+def test_the_same_scopes_old_checkout_is_moved_in(repo):
+    old = _checkout(repo)
+    head = commit(old["worktree"], "b.txt")
+    git(repo["main"], "update-ref", "refs/remotes/origin/scope/s1", head)
+    out = _wc(repo, sha=head)
+    assert out["moved_from"] == old["worktree"] and out["worktree"] == str(_fixed(repo))
+    assert not Path(old["worktree"]).exists() and (_fixed(repo) / "b.txt").is_file()
+    assert _record(out["worktree"])["purpose"] == "worker"
+
+
+def test_prune_keeps_the_fixed_checkout_and_empties_its_scope(repo):
+    out = _wc(repo)
+    _done(repo, out["worktree"], "b.txt")
+    got = _prune(repo, Board(s1="closed"))
+    assert got["removed"] == [] and got["kept"] == []
+    assert got["fixed"] == [{"worktree": out["worktree"], "worker": "w1", "scope": "s1",
+                             "state": "released"}]
+    assert Path(out["worktree"]).is_dir() and _record(out["worktree"])["scope"] == ""
+
+
+def test_prune_keeps_an_unfinished_fixed_checkout_with_its_scope(repo):
+    out = _wc(repo)
+    got = _prune(repo, Board(s1="open"))
+    assert got["fixed"][0]["state"] == "kept: scope s1 is open"
+    assert _record(out["worktree"])["scope"] == "s1"
+
+
+def _two_done(repo):
+    a = _checkout(repo, issue="s1")
+    tip = _done(repo, a["worktree"], "b.txt")
+    b = _checkout(repo, issue="s2", sha=tip)
+    _done(repo, b["worktree"], "c.txt")
+    return a["worktree"], b["worktree"]
+
+
+def test_prune_moves_the_latest_scope_checkout_in_and_removes_the_rest(repo):
+    a, b = _two_done(repo)
+    got = _prune(repo, Board(s1="closed", s2="closed"), worker="w1")
+    assert got["adopted"] == [{"worktree": str(_fixed(repo)), "moved_from": b,
+                               "scope": "s2", "worker": "w1"}]
+    assert got["removed"] == [a] and got["kept"] == []
+    assert not Path(a).exists() and not Path(b).exists()
+    record = _record(_fixed(repo))
+    assert (record["purpose"], record["worker"], record["scope"]) == ("worker", "w1", "")
+    assert (_fixed(repo) / "c.txt").is_file()
+
+
+def test_a_failed_move_removes_nothing(repo, monkeypatch):
+    a, b = _two_done(repo)
+    monkeypatch.setattr(milestone, "_move_checkout", lambda *_a: "Permission denied")
+    got = _prune(repo, Board(s1="closed", s2="closed"), worker="w1")
+    assert got["adopted"] == [] and got["removed"] == []
+    assert sorted(k["worktree"] for k in got["kept"]) == sorted([a, b])
+    assert all("Permission denied" in k["reason"] and "nothing removed" in k["reason"]
+               for k in got["kept"])
+    assert Path(a).is_dir() and Path(b).is_dir() and not _fixed(repo).exists()
+
+
+def test_with_a_fixed_checkout_the_old_scope_checkouts_are_removed(repo):
+    a, b = _two_done(repo)
+    milestone.scope_checkout(str(repo["main"]), "s3", git(repo["main"], "rev-parse",
+                                                          INTEGRATION),
+                             session="w1", worker="w1", integration_branch=INTEGRATION)
+    got = _prune(repo, Board(s1="closed", s2="closed", s3="open"), worker="w1")
+    assert got["adopted"] == [] and sorted(got["removed"]) == sorted([a, b])
+    assert _fixed(repo).is_dir()
+
+
+def test_a_dry_run_adopts_nothing(repo):
+    a, b = _two_done(repo)
+    got = _prune(repo, Board(s1="closed", s2="closed"), worker="w1", dry_run=True)
+    assert got["adopted"][0]["moved_from"] == b and Path(b).is_dir()
+    assert not _fixed(repo).exists()
+
+
+# --------------------------------------------------------------------------- #
 # the canonical workflows call the commands
 # --------------------------------------------------------------------------- #
 
@@ -476,13 +715,25 @@ def test_the_commands_take_the_repo_and_branch_from_the_planner(repo, monkeypatc
     assert out["owner"]["session"] == "w1"
     commit(out["worktree"], "b.txt")
     _merge(repo, out["worktree"])
-    got = run("scope-prune")
+    # --worker defaults to $CLAUNCH_SESSION: with no sc/w-w1 yet, the
+    # finished scope checkout is moved in, not removed (claunch-xneb1.1)
+    dry = run("scope-prune", "--dry-run")
+    assert dry["adopted"][0]["moved_from"] == out["worktree"] and dry["removed"] == []
+    got = run("scope-prune", "--worker", "")
     assert got["removed"] == [out["worktree"]] and got["kept"] == []
 
     # what is left behind shows in the exit code: 4 kept, 5 partial
     s2 = run("scope-checkout", "--scope", "s2", "--sha", repo["tip"])["worktree"]
     board.status["s2"] = "open"
-    assert run("scope-prune", code=4)["kept"][0]["worktree"] == s2
+    assert run("scope-prune", "--worker", "", code=4)["kept"][0]["worktree"] == s2
     board.status["s2"] = "closed"
     _held(monkeypatch, "a.txt", 4)
-    assert run("scope-prune", code=5)["partial"][0]["worktree"] == s2
+    assert run("scope-prune", "--worker", "", code=5)["partial"][0]["worktree"] == s2
+
+    # the fixed checkout: --worker on scope-checkout, exit 6 on changes
+    fixed = run("scope-checkout", "--scope", "s3", "--sha", repo["tip"], "--worker", "w1")
+    assert fixed["worktree"] == str(_fixed(repo)) and fixed["worker"] == "w1"
+    (Path(fixed["worktree"]) / "loose.txt").write_text("x", encoding="utf-8")
+    refused = run("scope-checkout", "--scope", "s4", "--sha", repo["tip"], "--worker", "w1",
+                  code=milestone.EXIT_SCOPE_DIRTY)
+    assert refused["refused"]["kind"] == "dirty" and refused["ok"] is False
