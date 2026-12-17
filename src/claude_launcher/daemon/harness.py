@@ -1472,6 +1472,12 @@ def build_command(
             )
         except borrowing.BorrowError as exc:
             raise HarnessError(str(exc)) from exc
+    # A compaction range on codex or pi compacts at its min (claunch-2cqjp):
+    # the translator gets it in place of the profile's auto_compact_at, in
+    # the launch args (Codex's -c limit) and the home files (Pi's reserve).
+    # Imported late, like declared_context_window; None for claude.
+    from .ctxsize import fallback_compact_at
+    range_compact_at = fallback_compact_at(sdef)
     # A new session is a launch, so a profile holding several keys advances
     # its strategy here (claunch-wllke). A restore reopens the same work and
     # keeps the key it was already using; a null-token session never uses one.
@@ -1667,6 +1673,7 @@ def build_command(
                     effort=sdef.effort,
                     model=sdef.model,
                     borrow=borrow_prof,
+                    compact_at=range_compact_at,
                 )
             except runner.RunnerError as exc:
                 raise HarnessError(str(exc)) from exc
@@ -1823,6 +1830,7 @@ def build_command(
                 model=sdef.model,
                 args=sdef.args,
                 frozen_settings=frozen_settings,
+                compact_at=range_compact_at,
             )
         except runner.RunnerError as exc:
             raise HarnessError(str(exc)) from exc

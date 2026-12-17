@@ -1140,6 +1140,7 @@ def harness_translation(
     *,
     borrow: Optional[Profile] = None,
     effort: Optional[str] = None,
+    compact_at: Optional[int] = None,
 ) -> translators.Translation:
     """The harness's translation of the backend this launch talks to.
 
@@ -1153,6 +1154,10 @@ def harness_translation(
     while every other spec field stays the running profile's, so a declared
     harness lists the lender's models the same way a Claude launch asks for
     them.
+
+    ``compact_at`` replaces the profile's ``auto_compact_at``: a compaction
+    range on a harness without one compacts at the range's min
+    (claunch-2cqjp, ``ctxsize.fallback_compact_at``).
     """
     auth_source = borrow if borrow is not None else profile
     try:
@@ -1168,6 +1173,8 @@ def harness_translation(
         except pi_provider.PiProviderError as exc:
             raise RunnerError(str(exc)) from exc
         spec = replace(spec, reasoning_effort=projected)
+    if compact_at:
+        spec = replace(spec, auto_compact_at=int(compact_at))
     if harness.provider_adapter == dsh_provider.ADAPTER:
         # The dsh provider, model list and effort ride in the overlay file
         # written by dsh_provider; only the declared option env stays here.
@@ -1191,6 +1198,7 @@ def harness_launch_args(
     effort: Optional[str] = None,
     model: Optional[str] = None,
     borrow: Optional[Profile] = None,
+    compact_at: Optional[int] = None,
 ) -> list[str]:
     """Prepend the harness's translated launch arguments, then its adapter.
 
@@ -1205,7 +1213,7 @@ def harness_launch_args(
     if harness.builtin:
         return list(args)
     translated = harness_translation(
-        profile, harness, borrow=borrow, effort=effort
+        profile, harness, borrow=borrow, effort=effort, compact_at=compact_at
     ).args
     try:
         args_out = pi_provider.launch_args(
@@ -1240,6 +1248,7 @@ def finalize_harness_env(
     model: Optional[str] = None,
     args: Optional[Sequence[str]] = None,
     frozen_settings: Optional[Mapping[str, str]] = None,
+    compact_at: Optional[int] = None,
 ) -> None:
     """Enforce profile auth/storage boundaries after all environment layers.
 
@@ -1278,7 +1287,7 @@ def finalize_harness_env(
             # API keys happened to start claunch choose Pi's backend.
             env.pop(key, None)
     translation = harness_translation(
-        profile, harness, borrow=borrow, effort=effort
+        profile, harness, borrow=borrow, effort=effort, compact_at=compact_at
     )
     # harness_options.<harness>.env is the declared raw channel for this
     # harness: applied after the Claude-namespace filter above (so it is the

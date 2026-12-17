@@ -1200,6 +1200,12 @@ def compact_window_of(sdef) -> Optional[int]:
         rng = compact_range_mod.of_env(own, context_window=declared_context_window(sdef))
         if rng is not None:
             return rng[1]
+    if not claude:
+        # A range on a codex or pi session compacts at its min, which the
+        # spawn handed the translator (claunch-2cqjp).
+        fallback = fallback_compact_at(sdef)
+        if fallback is not None:
+            return fallback
     if COMPACT_WINDOW_ENV in own and not (
             claude and compact_range_mod.RANGE_ENV in lineage_env_of(sdef)):
         return _window_value(own[COMPACT_WINDOW_ENV])
@@ -1244,6 +1250,28 @@ def compact_window_of(sdef) -> Optional[int]:
             value = declared
     _windows[key] = (value, now)
     return value
+
+
+def fallback_compact_at(sdef) -> Optional[int]:
+    """Where a codex or pi session compacts under a compaction range, or ``None``.
+
+    Those harnesses have no idle ``/compact`` of their own, so a range there
+    falls back to compacting at its ``min`` (claunch-2cqjp): the translator
+    writes it as the harness's own threshold (Codex's ``-c`` limit, Pi's
+    reserve). The env is layered as :func:`compact_range_of` layers it, and
+    auto compact switched off wins the same way. Claude sessions use the
+    range itself and get ``None``."""
+    if getattr(sdef, "harness", None) in (None, "", CLAUDE_HARNESS):
+        return None
+    own = getattr(sdef, "env", None) or {}
+    merged = dict(lineage_env_of(sdef)) if compact_range_mod.RANGE_ENV not in own else {}
+    merged.update(own)
+    # The provider lookup behind the window cut runs only for a session that
+    # has a range: every other codex or pi launch pays for the env read alone.
+    if compact_range_mod.of_env(merged) is None:
+        return None
+    rng = compact_range_mod.of_env(merged, context_window=declared_context_window(sdef))
+    return rng[0] if rng is not None else None
 
 
 def compact_range_of(sdef) -> Optional[Tuple[int, int]]:

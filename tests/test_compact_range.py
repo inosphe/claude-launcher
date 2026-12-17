@@ -433,3 +433,90 @@ def test_deliver_command_refuses_anything_but_one_slash_line():
     for bad in ("compact", "/compact\nmore", "/compact\r"):
         with pytest.raises(ValueError):
             asyncio.run(Session.deliver_command(fake, bad))
+
+
+# --------------------------------------------------------------------------- #
+# codex and pi compact at the range's min (claunch-2cqjp)
+# --------------------------------------------------------------------------- #
+_DS = {
+    "api_key": "sk-ds",
+    "endpoints": {"openai": "https://api.example.com"},
+    "models": {"default": "flash", "small": "flash", "large": "pro"},
+    "context_window": 1_000_000,
+    "auto_compact_at": 900_000,
+}
+
+
+def _harness_profile(name, harness):
+    from claude_launcher import lineage, profile as profile_mod, store
+
+    store.update(lambda doc: doc.setdefault("providers", {}).update({"ds": _DS}))
+    p = profile_mod.create(name)
+    store.set_profile_field(p.name, "provider", "ds")
+    lineage.set_harness(p, harness)
+    return p
+
+
+def _fallback(monkeypatch, *, harness, env, lineage_env=None):
+    from claude_launcher.daemon import ctxsize
+
+    monkeypatch.setattr(ctxsize, "lineage_env_of", lambda sdef: dict(lineage_env or {}))
+    monkeypatch.setattr(ctxsize, "declared_context_window", lambda sdef: None)
+    return ctxsize.fallback_compact_at(_NS(harness=harness, env=env))
+
+
+def test_fallback_is_the_range_min_for_codex_and_pi(monkeypatch):
+    rng = {compact_range.RANGE_ENV: "400000,600000"}
+    assert _fallback(monkeypatch, harness="codex", env=rng) == 400_000
+    assert _fallback(monkeypatch, harness="pi", env={}, lineage_env=rng) == 400_000
+
+
+def test_fallback_is_none_for_claude_without_a_range_or_with_auto_compact_off(monkeypatch):
+    rng = {compact_range.RANGE_ENV: "400000,600000"}
+    assert _fallback(monkeypatch, harness="claude", env=rng) is None
+    assert _fallback(monkeypatch, harness=None, env=rng) is None
+    assert _fallback(monkeypatch, harness="codex", env={}) is None
+    assert _fallback(monkeypatch, harness="codex",
+                     env={**rng, "DISABLE_AUTO_COMPACT": "1"}) is None
+
+
+def test_codex_translation_takes_the_range_min(home):
+    from claude_launcher import harnesses, runner
+
+    p = _harness_profile("cx", "codex")
+    entry = harnesses.get("codex")
+    assert "model_auto_compact_token_limit=900000" in runner.harness_launch_args(p, entry, [])
+    args = runner.harness_launch_args(p, entry, [], compact_at=400_000)
+    assert "model_auto_compact_token_limit=400000" in args
+    assert "model_auto_compact_token_limit=900000" not in args
+
+
+def test_pi_reserve_follows_the_range_min(home):
+    import json
+
+    from claude_launcher import credentials, harnesses, runner
+
+    p = _harness_profile("pw", "pi")
+    credentials.save_token(p, "stored")
+    entry = harnesses.get("pi")
+    settings_file = p.config_dir / "pi" / "settings.json"
+    runner.finalize_harness_env(p, entry, {})
+    assert json.loads(settings_file.read_text())["compaction"]["reserveTokens"] == 100_000
+    runner.finalize_harness_env(p, entry, {}, compact_at=400_000)
+    assert json.loads(settings_file.read_text())["compaction"]["reserveTokens"] == 600_000
+
+
+def test_codex_launch_compacts_at_the_range_min(home, tmp_path, monkeypatch):
+    from claude_launcher.daemon import ctxsize, harness as harness_mod
+    from claude_launcher.daemon.harness import SessionDef
+
+    _harness_profile("cx", "codex")
+    monkeypatch.setattr(ctxsize, "declared_context_window", lambda sdef: None)
+    sdef = harness_mod.normalize(SessionDef(
+        name="x", harness="codex", profile="cx", cwd=str(tmp_path),
+        env={compact_range.RANGE_ENV: "400000,600000"},
+    ))
+    argv, env, _ = harness_mod.build_command(sdef)
+    assert "model_auto_compact_token_limit=400000" in argv
+    assert COMPACT_WINDOW_ENV not in env       # claude's knob is not written
+    assert ctxsize.compact_window_of(sdef) == 400_000
