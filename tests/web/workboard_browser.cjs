@@ -187,6 +187,17 @@ const BOARD = {
       assert.ok(edgeClasses.some(c => c.includes(want)), want);
     }
 
+    // drag-pan the time axis: the flow canvas scrolls horizontally with the pointer
+    const flowBox = await first.locator(".wb-flow").boundingBox();
+    assert.ok(flowBox && flowBox.width > 200);
+    const scrollBefore = await first.locator(".wb-flow").evaluate(e => e.scrollLeft);
+    await page.mouse.move(flowBox.x + 700, flowBox.y + 40);
+    await page.mouse.down();
+    await page.mouse.move(flowBox.x + 300, flowBox.y + 40, { steps: 8 });
+    await page.mouse.up();
+    const scrollAfter = await first.locator(".wb-flow").evaluate(e => e.scrollLeft);
+    assert.ok(scrollAfter > scrollBefore, `drag panned the canvas (${scrollBefore} -> ${scrollAfter})`);
+
     // 3. interested decisions are hot and repeated in the attention strip
     const gateNode = first.locator('.wb-node[data-node="gate:g"]');
     assert.match(await gateNode.getAttribute("class"), /\bhot\b/);
