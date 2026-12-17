@@ -176,6 +176,10 @@ harnesses:
     models: [default, small, medium, large, xlarge, subagent]
     efforts: [low, medium, high]
     skip_permissions_args: [--claunch-full-auto]
+    # dsh-tui is an Ink TUI whose launchpad is skipped by the dsh-tui env
+    # (DSH_TUI_NO_LAUNCHPAD/WORKSPACE_TARGET/RESUME_SESSION); wait for the
+    # TUI's bracketed-paste mode and a quiet screen before typing the opening.
+    input_readiness: bracketed-paste
     description: >-
       DeepSeek Harness terminal UI (`@deepseek-harness-tui/dsh-tui`), with
       claunch's provider projection written as a dsh patch overlay.

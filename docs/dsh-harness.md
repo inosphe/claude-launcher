@@ -9,10 +9,10 @@ share one provider projection and install path:
   delegates to `dsh --profile dsh-tui` for a terminal UI session.
 
 Both use API-key auth with `token_env: DEEPSEEK_API_KEY`. The `dsh-acp`
-session driver is implemented in `daemon/dsh_acp_session.py`; the `dsh-tui`
-PTY driver is a follow-up issue. This document covers the declaration,
-provider projection, install layout, the ACP driver and the isolation facts
-measured so far.
+session driver is in `daemon/dsh_acp_session.py`; `dsh-tui` runs in the
+generic PTY `Session` with the helpers in `daemon/dsh_tui_session.py` and
+`DshTuiSession`. This document covers the declaration, provider projection,
+install layout, both drivers and the isolation facts measured so far.
 
 ## dsh-acp session driver
 
@@ -77,6 +77,49 @@ Fork is refused for both dsh harnesses for now (d-fork: add later). The
 transport capability report says `conversation_fork: false`, the ACP surface
 has no fork method, and the refusal texts say the harness does not support
 conversation fork instead of claiming only a missing transcript.
+
+## dsh-tui session driver
+
+`DshTuiSession` keeps the generic PTY driver (screen rendering, idle/busy from
+output timing, interrupt, web-terminal projection, opening delivery) and adds
+the dsh-tui-specific pieces:
+
+- **launchpad and workspace.** `daemon/harness.build_command` sets
+  `DSH_TUI_NO_LAUNCHPAD=1`, `DSH_TUI_BACKEND=dsh` and, for a fresh session,
+  `DSH_TUI_WORKSPACE_TARGET=<session cwd>`; the launchpad's workspace picker
+  is therefore skipped and the TUI opens the session's directory. The opening
+  message is typed into the chat after the TUI's bracketed-paste mode appears
+  and the screen goes quiet (`input_readiness: bracketed-paste`).
+- **session id and resume.** dsh-tui records its active session in
+  `$HOME/.dsh-tui/last-run.json` (`{backendId, sessionId, cwd, attemptId}`)
+  and `resume.txt`. Because the launch redirects `HOME`/`USERPROFILE` to the
+  isolated per-session home (`<DSH_HOME>/homes/<session>`), the manager
+  snapshots that home before launch and claims a new `sessionId` after launch
+  (`dsh_tui_session.claim_new`, pending claims retried by the listing poll).
+  The claimed id is stored as `SessionDef.conversation_id`; a restore or
+  respawn passes it as `DSH_TUI_RESUME_SESSION` and no workspace target, so
+  dsh-tui reopens the same conversation. A record from another backend
+  (`backendId` not `dsh`) is ignored. If the TUI never writes a new record
+  the id stays unpinned and a restore starts a fresh session (the session log
+  is still under `$DSH_HOME/sessions` for context-size reading by cwd).
+- **commands and model/effort.** Slash commands (`/model`, `/effort`,
+  `/permission`, ...) are ordinary TUI input; `DshTuiSession.send_command`
+  types one with Enter, and the web terminal passes raw typing through the
+  same PTY. Startup model/effort come from the isolated home's
+  `.dsh-tui/model.json` and `effort.json` written on every launch; the session
+  log reader (`daemon/ctxsize.py`) observes the resulting model/effort and
+  context size.
+- **preference isolation.** `HOME` and `USERPROFILE` point at the per-session
+  tree, so the machine-wide `~/.dsh-tui` cannot leak into or out of a claunch
+  session. Tools dsh-tui spawns inherit that `HOME` (see the Isolation caveat
+  below).
+
+Not supported: fork (refused for both dsh harnesses), multi-session
+switching inside one claunch session (the TUI `/resume` picker can park
+another session in the same process but claunch pins one session id), and
+uncontrolled changes made through the TUI's own `/restart` or `/new` (the
+manager's pending claim for a launch settles the id once; a `/new` inside the
+TUI is not tracked yet).
 
 ## Provider projection
 
@@ -154,8 +197,9 @@ Measured caveats (2026-12-17, dsh 0.3.0-rc.3 and dsh-tui 0.21.3):
 
 ## Follow-up work
 
-The dsh-tui PTY session driver is a follow-up issue, as are the end-to-end
-integration checks and the README install instructions.
+End-to-end live verification on real ds4 sessions is tracked in
+`claunch-vhk1t.5.1`; the README install instructions are recorded there and
+above.
 
 ## CLI install
 
@@ -191,7 +235,11 @@ which needs package-feed access once per profile/harness home. A minimal ds4
   first real `session/prompt` was refused by Fireworks with an invalid API
   key (`Authentication Fails`), so a full live model conversation over ACP
   has not been verified yet (issue `claunch-vhk1t.5`).
+- `dsh-tui` driver unit coverage: `tests/test_dsh_tui_session.py` (launch
+  env, session-id claim from `last-run.json`/`resume.txt`, slash command
+  typing); the real TUI has not been exercised end to end on this machine
+  because the dsh-tui profile bootstrap/real ds4 prompt path is not verified
+  yet.
 - Not yet verified end to end: live daemon restart/resume, provider switch
   and borrow on real ds4 sessions, MCP tool calls from a live dsh-acp
-  session, and the dsh-tui PTY session driver (follow-up
-  `claunch-vhk1t.6`).
+  session, and a real dsh-tui TUI turn (follow-up `claunch-vhk1t.5.1`).

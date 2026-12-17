@@ -1731,6 +1731,10 @@ def build_command(
                     )
             except runner.RunnerError as exc:
                 raise HarnessError(str(exc)) from exc
+        if sdef.harness == dsh_provider.TUI_HARNESS:
+            from . import dsh_tui_session
+
+            dsh_tui_session.build_launch_env(sdef, env, restoring=restoring)
         if (
             sdef.harness == PI_HARNESS
             and sdef.conversation_id

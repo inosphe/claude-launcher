@@ -1436,9 +1436,11 @@ claunch ships two harness declarations for DeepSeek Harness
   `session/request_permission` replies).
 - `dsh-tui` runs `dsh-tui` (`@deepseek-harness-tui/dsh-tui`, source at
   https://github.com/ccch1mneyyy/dsh-TUI), which delegates to
-  `dsh --profile dsh-tui` for a terminal UI. Its PTY session driver is a
-  follow-up issue; the declaration, provider projection and prompt/prefs
-  isolation are already in place.
+  `dsh --profile dsh-tui` for a terminal UI. claunch runs it in the generic
+  PTY session driver with `daemon/dsh_tui_session.py`: the launchpad is
+  skipped, the session directory is opened directly, and the session id is
+  claimed from the isolated `$HOME/.dsh-tui` and resumed across daemon
+  restarts.
 
 Install both CLIs globally (npm):
 

@@ -56,7 +56,9 @@ from .session import (
     STATUS_BUSY, DeadSession, Session, _utcnow, delivery_wake, lost_output_note,
     unlaunched,
 )
+from . import dsh_tui_session
 from .dsh_acp_session import DshAcpSession
+from .dsh_tui_session import DshTuiSession
 
 #: Either a live session or the record left behind by one that ended.
 AnySession = Union[Session, DeadSession]
@@ -902,6 +904,7 @@ class SessionManager:
         #: cannot be confused by a cwd-wide "latest" lookup.
         self._codex_switch_tasks: Dict[str, asyncio.Task] = {}
         self._codex_launch_tasks: Dict[str, asyncio.Task] = {}
+        self._dsh_tui_launch_tasks: Dict[str, asyncio.Task] = {}
         #: Background flushes of operator lines queued while a session was
         #: exited (see :meth:`flush_queued_input`); held so none is collected.
         self._input_flush_tasks: Set[asyncio.Task] = set()
@@ -1029,13 +1032,20 @@ class SessionManager:
         try:
             normalized = harness_mod.normalize(sdef, restoring=restoring)
             entry = harness_registry.get(normalized.harness)
-            session_cls = (
-                DshAcpSession
-                if entry is not None
+            if (
+                entry is not None
                 and entry.provider_adapter == dsh_provider.ADAPTER
                 and normalized.harness == "dsh-acp"
-                else Session
-            )
+            ):
+                session_cls = DshAcpSession
+            elif (
+                entry is not None
+                and entry.provider_adapter == dsh_provider.ADAPTER
+                and normalized.harness == dsh_provider.TUI_HARNESS
+            ):
+                session_cls = DshTuiSession
+            else:
+                session_cls = Session
             session = session_cls(
                 normalized,
                 idle_threshold=self.idle_threshold,
@@ -1726,6 +1736,20 @@ class SessionManager:
                         )
                     else:
                         known_codex_sessions = codex_sessions.snapshot(codex_home)
+        if (
+            session.sdef.harness == dsh_provider.TUI_HARNESS
+            and not session.sdef.conversation_id
+            and not harness_mod.steers_conversation(session.sdef.args)
+        ):
+            # dsh-tui records its active session in the isolated home; take
+            # the pre-launch snapshot before the process can replace it, so
+            # the manager can claim only the session this launch creates.
+            tui_home = dsh_tui_session.home_for(session.sdef)
+            if tui_home is not None:
+                session._dsh_tui_claim = (
+                    tui_home,
+                    dsh_tui_session.snapshot(tui_home),
+                )
         if session.sdef.harness == harness_mod.CLAUDE_HARNESS:
             # Claude Code reads its MCP entries when it starts: set the
             # claunch entry to daemon.mcp_transport first (claunch-2tt2r.2).
@@ -1921,6 +1945,34 @@ class SessionManager:
                 task.add_done_callback(
                     functools.partial(self._codex_launch_finished, session.sdef.name)
                 )
+        tui_claim = getattr(session, "_dsh_tui_claim", None)
+        if tui_claim is not None:
+            session._dsh_tui_claim = None
+            tui_home, known_tui = tui_claim
+            self._arm_claim(
+                session,
+                what="dsh-tui launch",
+                cwd=cwd,
+                claim=lambda timeout: dsh_tui_session.claim_new(
+                    tui_home, known_tui, timeout=timeout
+                ),
+                previous=None,
+                give_up=self._CODEX_CLAIM_GIVE_UP,
+            )
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                task = loop.create_task(
+                    self._claim_in_thread(session, timeout=5.0)
+                )
+                self._dsh_tui_launch_tasks[session.sdef.name] = task
+                task.add_done_callback(
+                    functools.partial(
+                        self._dsh_tui_launch_finished, session.sdef.name
+                    )
+                )
         self.flush_queued_input(session)
         self._run_launch_hooks(session)
         if restoring and not self._loading:
@@ -2063,6 +2115,10 @@ class SessionManager:
     def _codex_launch_finished(self, name: str, task: asyncio.Task) -> None:
         if self._codex_launch_tasks.get(name) is task:
             self._codex_launch_tasks.pop(name, None)
+
+    def _dsh_tui_launch_finished(self, name: str, task: asyncio.Task) -> None:
+        if self._dsh_tui_launch_tasks.get(name) is task:
+            self._dsh_tui_launch_tasks.pop(name, None)
 
     def _pinned_conversations(self, *, except_for: str = "") -> Set[str]:
         """Every conversation id another session definition already holds.
