@@ -1426,6 +1426,12 @@ class Session(_StateNotified):
         self._finished = False
         self._exit_event = asyncio.Event()
         self._started_mono = time.monotonic()
+        #: Whether the current process was inherited from a surviving PTY host
+        #: across a daemon restart: set by :meth:`adopt`, cleared by a fresh
+        #: :meth:`start`/:meth:`start_async`. The keep-warm clock trusts this
+        #: instance mark rather than the manager's name list, which outlives a
+        #: respawn under the same name (claunch-j0ixf.1).
+        self.adopted_process = False
         self._subscribers: Set[asyncio.Queue] = set()
         #: The viewer whose resizes reach the PTY (see :meth:`claim_size`).
         self._size_owner: Optional[object] = None
@@ -1592,6 +1598,7 @@ class Session(_StateNotified):
         """Spawn the child and begin reading it. Called once, by the manager."""
         self.argv = argv
         self._started_mono = time.monotonic()
+        self.adopted_process = False
         spawn_argv, spawn_env = self._spawn_command(argv, env)
         self._attach(pty_backend.spawn(
             spawn_argv,
@@ -1622,6 +1629,7 @@ class Session(_StateNotified):
         """
         self.argv = argv
         self._started_mono = time.monotonic()
+        self.adopted_process = False
         # ``self.argv`` stays the command the session asked for; only the
         # spawn goes through the reg.exe shim (daemon.wsl_hide_reg_exe, WSL).
         spawn_argv, spawn_env = self._spawn_command(argv, env)
@@ -1669,6 +1677,7 @@ class Session(_StateNotified):
             )
         self.argv = list(saved.get("argv") or [])
         self._started_mono = time.monotonic()
+        self.adopted_process = True
         gap = int(reply.get("gap") or 0)
         if saved.get("seq") is not None:
             if gap:

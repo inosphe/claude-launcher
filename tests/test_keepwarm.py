@@ -299,9 +299,37 @@ def test_clock_pings_an_adopted_process_across_a_daemon_restart(tmp_path):
     s = _Session(_sdef(name="a", window_keepwarm=True))
     # Adoption resets the process mark although the process itself survived.
     s._started_mono = time.monotonic() - 100
+    s.adopted_process = True
     clock = _clock(tmp_path, [s], {"a": t - 600}, {"a": t - 280}, adopted=("a",))
     assert asyncio.run(clock.tick(now=t)) == ["a"]
     assert not clock.view("a")["deferred"]
+
+
+def test_clock_defers_a_respawn_under_an_adopted_sessions_name(tmp_path):
+    import time
+    from datetime import datetime, timezone
+
+    t = time.time()
+    # The earlier incarnation was adopted across a daemon restart, so its name
+    # stays in manager.adopted for the rest of the daemon's life. When it
+    # exits and the same name respawns, the fresh process has no instance mark
+    # and must still be held until its first model activity.
+    respawned = _Session(_sdef(name="a", window_keepwarm=True))
+    respawned._started_mono = time.monotonic() - 100
+    clock = _clock(tmp_path, [respawned], {"a": t - 600}, {"a": t - 280},
+                   adopted=("a",))
+    assert asyncio.run(clock.tick(now=t)) == []
+    assert respawned.typed == []
+    view = clock.view("a")
+    assert view["state"] == "on" and view["deferred"] and not view["due"]
+    # The respawned process finishes a model turn 10 s ago: the hold releases.
+    with (tmp_path / "a.jsonl").open("a", encoding="utf-8") as fh:
+        iso = datetime.fromtimestamp(t - 10, timezone.utc).isoformat()
+        fh.write(_assistant(iso, five=1) + "\n")
+    assert asyncio.run(clock.tick(now=t)) == []
+    assert not clock.view("a")["deferred"]
+    assert asyncio.run(clock.tick(now=t + 261)) == ["a"]
+    assert respawned.typed == [kw.PING_TEXT]
 
 
 def test_clock_refresh_reflects_a_new_timer_without_a_ping(tmp_path):

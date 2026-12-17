@@ -525,8 +525,11 @@ class KeepWarmClock:
         held = bool(getattr(session, "held_at", None))
         armed = self._armed.get(name)
         # A process adopted from a surviving PTY host kept its prompt prefix
-        # across a daemon restart, so it is not held like a new process.
-        adopted = name in (getattr(self.manager, "adopted", None) or ())
+        # across a daemon restart, so it is not held like a new process. The
+        # mark is on the session instance: ``manager.adopted`` keeps the name
+        # for the daemon's lifetime, so a later respawn under the same name
+        # must not inherit the exception (claunch-j0ixf.1).
+        adopted = bool(getattr(session, "adopted_process", False))
         process_started = None if adopted else session_process_started(session)
         view = evaluate(
             now=stamp,
