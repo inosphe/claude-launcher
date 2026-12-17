@@ -4031,7 +4031,7 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
 
     target = worker_checkout_path(repo, worker) if worker else ""
     if target and done_scopes and not os.path.exists(target):
-        path, issue, _ = max(done_scopes, key=lambda d: (_when(d[2]), d[0]))
+        path, issue, _ = max(done_scopes, key=lambda d: (_when(d[2]) or 0.0, d[0]))
         err = "" if dry_run else _move_checkout(repo, path, target)
         if err:
             for p, i, _ in done_scopes:
@@ -4070,13 +4070,6 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
     return {"removed": removed, "kept": kept, "partial": partial, "unlinked": unlinked,
             "fixed": fixed, "adopted": adopted, "dry_run": dry_run}
 
-
-def _when(at: str) -> float:
-    """``at`` (an ISO time, any offset) as a timestamp; 0 when unreadable."""
-    try:
-        return datetime.fromisoformat(str(at).replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError):
-        return 0.0
 
 
 # --------------------------------------------------------------------------- #
