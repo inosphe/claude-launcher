@@ -61,11 +61,19 @@ class LfsPushError(Exception):
 
 def _run(cwd: str, args: Sequence[str], *, timeout: Optional[float],
          stdin: Optional[str] = None, env: Optional[dict] = None):
-    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=timeout,
-                          input=stdin if stdin is not None else None,
-                          stdin=None if stdin is not None else subprocess.DEVNULL,
-                          env=env)
+    """One git call; a hang or a missing binary is an :class:`LfsPushError`
+    (the ref is then not pushed), never a crash of the caller."""
+    try:
+        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              input=stdin,
+                              stdin=None if stdin is not None else subprocess.DEVNULL,
+                              env=env)
+    except subprocess.TimeoutExpired:
+        raise LfsPushError(f"git {' '.join(args[:3])}: no answer within "
+                           f"{timeout:.0f}s") from None
+    except OSError as exc:
+        raise LfsPushError(f"git {' '.join(args[:3])}: {exc}") from None
 
 
 def _tail(text: str, n: int = TAIL_LINES) -> str:
@@ -120,10 +128,7 @@ def ensure_objects(cwd: str, remote: str, sha: str, *, base_refs: Sequence[str] 
     upload fails."""
     if not uses_lfs(cwd, sha, env=env):
         return {"lfs": False}
-    try:
-        ver = _run(cwd, ["lfs", "version"], timeout=60, env=env)
-    except OSError as exc:
-        raise LfsPushError(f"git-lfs: {exc}") from None
+    ver = _run(cwd, ["lfs", "version"], timeout=60, env=env)
     if ver.returncode != 0:
         raise LfsPushError(
             f"{sha[:12]} has filter=lfs attributes but git-lfs is not installed "
@@ -139,14 +144,8 @@ def ensure_objects(cwd: str, remote: str, sha: str, *, base_refs: Sequence[str] 
     out = {"lfs": True, "base": base, "oids": len(oids)}
     if not oids:
         return out
-    try:
-        up = _run(cwd, ["lfs", "push", "--object-id", "--stdin", remote],
-                  timeout=timeout, stdin="\n".join(oids) + "\n", env=env)
-    except subprocess.TimeoutExpired:
-        raise LfsPushError(f"git lfs push --object-id {remote}: {len(oids)} objects "
-                           f"not uploaded within {timeout:.0f}s") from None
-    except OSError as exc:
-        raise LfsPushError(f"git lfs push --object-id {remote}: {exc}") from None
+    up = _run(cwd, ["lfs", "push", "--object-id", "--stdin", remote],
+              timeout=timeout, stdin="\n".join(oids) + "\n", env=env)
     if up.returncode != 0:
         said = up.stderr or up.stdout
         hint = (" -- an LFS object of this commit has no body in the local store; "
