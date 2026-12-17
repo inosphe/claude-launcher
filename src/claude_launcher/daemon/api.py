@@ -7791,7 +7791,10 @@ def _reduce_settings_state() -> dict:
         else:
             value = cfg.get(key, default)
         if kind is str:
-            values[key] = value if isinstance(value, str) and value in low else default
+            # Read the file value as cflow2.reply_schema.policy() does: strip
+            # and lower-case before the membership test (claunch-kj99i.2).
+            text = value.strip().lower() if isinstance(value, str) else ""
+            values[key] = text if text in low else default
             continue
         try:
             values[key] = kind(value)

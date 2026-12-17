@@ -395,6 +395,32 @@ def test_unknown_flow_reply_schema_in_the_file_reads_as_v2(home):
     assert store.load()["daemon"]["flow_reply_schema"] == "v9"
 
 
+def test_flow_reply_schema_file_value_is_normalized_like_policy(home):
+    """A raw file value with different case or surrounding spaces (what
+    store.set_daemon_field writes without normalizing) is read the way
+    reply_schema.policy() reads it: GET reports v3 and policy() picks v3.
+    The PUT stays strict and refuses such a value (400)."""
+    from claude_launcher.cflow2 import reply_schema
+
+    for raw in ("V3", " v3 ", "v3 "):
+        store.set_daemon_field("flow_reply_schema", raw)
+        assert reply_schema.policy() == {"schema": "v3"}, raw
+
+        async def body(client):
+            data = await (await client.get("/api/reduce-settings", headers=BEARER)).json()
+            assert data["values"]["flow_reply_schema"] == "v3", raw
+            assert data["defaults"]["flow_reply_schema"] == "v2", raw
+
+        _serve(body)
+
+    async def bad_put(client):
+        resp = await client.put("/api/reduce-settings", headers=BEARER,
+                                json={"values": {"flow_reply_schema": " V3 "}})
+        assert resp.status == 400
+
+    _serve(bad_put)
+
+
 def test_claunch_sessions_asks_for_the_configured_limit(home, monkeypatch, capsys):
     """``claunch sessions`` with no --limit asks the daemon for the setting's
     rows on that call; --limit still wins; the setting's 0 asks for every row."""
