@@ -1077,6 +1077,10 @@ def build_app(
     #: Whether the shutdown now in progress should spawn a successor. Read by
     #: ``__main__`` after the loop drains — the handler only marks intent.
     app["restart_requested"] = False
+    #: Who asked for the shutdown now in progress (claunch-uvm1o.1): the
+    #: request's route, address, client and auth kind -- never a credential.
+    #: ``__main__`` puts it on the "shutdown requested" line.
+    app["shutdown_caller"] = None
     #: How the shutdown now in progress treats the PTY host and its sessions
     #: (claunch-xnnct.1): "keep" leaves them running for the successor to
     #: adopt, "full" and "stop" end them and the host. Read by ``__main__``
@@ -4735,9 +4739,37 @@ async def h_daemon_shutdown(request: web.Request) -> web.Response:
     # A CLI restart is this call followed by a fresh start (daemon_client.
     # restart): "keep" is how it says so, "stop" (and no body) is a stop.
     request.app["restart_mode"] = mode
+    request.app["shutdown_caller"] = shutdown_caller(request, "api-shutdown")
     loop = asyncio.get_running_loop()
     loop.call_later(0.1, request.app["shutdown_event"].set)
     return json_response({"ok": True, "mode": mode})
+
+
+def shutdown_caller(request: web.Request, via: str) -> Dict[str, Any]:
+    """Who sent a stop or restart request, as far as the request says.
+
+    The afternoon of 2026-12-17 saw six restarts through
+    ``/api/daemon/restart`` that left nothing behind but ``via: api``
+    (claunch-uvm1o.1): no address, no client, no session. This is what the
+    log line and the restart record keep from now on. Only the kind of
+    authentication is kept, never a cookie or token value, and the Referer
+    loses its query string (a token can ride there). Every field is a
+    declaration by the client except ``remote`` and ``auth``.
+    """
+    headers = request.headers
+    referer = str(headers.get("Referer") or "")
+    if referer:
+        referer = referer.split("?", 1)[0].split("#", 1)[0]
+    return {
+        "via": via,
+        "remote": request.remote or "",
+        "auth": actors._auth_via(request) or "none",
+        "actor": str(headers.get(actors.HEADER) or "")[:120],
+        "session": str(headers.get(actors.SESSION_HEADER) or "")[:120],
+        "user_agent": str(headers.get("User-Agent") or "")[:160],
+        "origin": str(headers.get("Origin") or "")[:160],
+        "referer": referer[:160],
+    }
 
 
 #: What ``/api/daemon/shutdown`` accepts as ``mode`` (claunch-xnnct.1).
@@ -4792,7 +4824,9 @@ async def h_daemon_restart(request: web.Request) -> web.Response:
     request.app["restart_requested"] = True
     request.app["restart_mode"] = mode
     request.app["restart_profiling"] = profiled
-    restart_notice.record_request(via="api")
+    caller = shutdown_caller(request, "api")
+    request.app["shutdown_caller"] = caller
+    restart_notice.record_request(via="api", caller=caller)
     loop = asyncio.get_running_loop()
     loop.call_later(0.1, request.app["shutdown_event"].set)
     return json_response(

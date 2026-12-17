@@ -425,3 +425,68 @@ def test_a_boot_in_process_leaves_the_real_environment_as_it_found_it(home, monk
         _drive_main(monkeypatch, 0)
         assert "CLAUNCH_WINDOW_GRANT_ID" not in os.environ
     assert dict(os.environ) == before
+
+
+# --------------------------------------------------------------------------- #
+# who asked (claunch-uvm1o.1): six restarts on 2026-12-17 left only "via: api"
+# --------------------------------------------------------------------------- #
+@pytest.mark.usefixtures("daemon_config")
+def test_restart_keeps_who_sent_it_and_never_the_credential(home):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def run():
+        mgr = _manager()
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            resp = await client.post(
+                "/api/daemon/restart",
+                headers={
+                    "Authorization": "Bearer sekrit",
+                    "User-Agent": "some-tool/1.0",
+                    "Referer": "http://127.0.0.1:8378/?token=sekrit#x",
+                    "X-Claunch-Session": "s42",
+                },
+            )
+            assert resp.status == 200
+            caller = app["shutdown_caller"]
+            assert caller["via"] == "api"
+            assert caller["auth"] == "bearer"
+            assert caller["user_agent"] == "some-tool/1.0"
+            assert caller["referer"] == "http://127.0.0.1:8378/"
+            assert caller["session"] == "s42"
+            assert caller["remote"]
+            assert "sekrit" not in repr(caller)
+            await asyncio.wait_for(app["shutdown_event"].wait(), timeout=2.0)
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_shutdown_line_names_the_caller_and_the_hold_that_stood():
+    from claude_launcher.daemon.restart_notice import describe_shutdown
+
+    caller = {"via": "api", "remote": "127.0.0.1", "auth": "cookie",
+              "user_agent": "Mozilla/5.0", "session": "", "origin": ""}
+    hold = {"active": True, "until": "2026-12-17T07:35:00Z",
+            "session": "sched", "reason": "integrate 1z8"}
+    line = describe_shutdown(caller, hold)
+    assert 'via="api"' in line and 'remote="127.0.0.1"' in line
+    assert 'auth="cookie"' in line and 'user_agent="Mozilla/5.0"' in line
+    assert "session=" not in line and "origin=" not in line  # empty fields left out
+    assert 'hold=2026-12-17T07:35:00Z by=sched reason="integrate 1z8"' in line
+    assert describe_shutdown(None, {"active": False}) == "via=unknown hold=none"
+
+
+def test_a_boot_carries_the_caller_of_the_request_it_answers(home):
+    from claude_launcher.daemon import restart_notice
+
+    restart_notice.record_request(
+        via="api", daemon={"pid": 1, "started_at": "t"},
+        caller={"via": "api", "remote": "127.0.0.1", "auth": "cookie"})
+    assert restart_notice.read_requests()[-1]["caller"]["auth"] == "cookie"
+    restart_notice.note_boot(pid=2, started_at="t2", version="v", port=1)
+    assert restart_notice.read_ledger()["boots"][-1]["requested_caller"]["remote"] == "127.0.0.1"

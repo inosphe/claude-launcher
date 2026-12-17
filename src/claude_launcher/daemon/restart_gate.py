@@ -357,12 +357,16 @@ class RestartGate:
         record = self._settle("approved", decided_by)
         if record is None:
             return None
+        caller = {"via": "agent-approval", "session": record.get("session") or "",
+                  "decided_by": decided_by}
         restart_notice.record_request(
             kind=restart_notice.KIND_RESTART,
             via="agent-approval",
             session=record.get("session"),
             cwd="",
+            caller=caller,
         )
+        self.app["shutdown_caller"] = caller
         self.app["restart_requested"] = True
         self.app["restart_mode"] = record.get("pty_host") or "keep"
         self.app["restart_profiling"] = bool(record.get("profiling"))

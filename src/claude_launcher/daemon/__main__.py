@@ -208,6 +208,22 @@ _stack_dump_problem = ""
 _PREV_USR1 = None
 
 
+def _shutdown_who(app) -> str:
+    """Who asked for this shutdown and which restart hold stood
+    (claunch-uvm1o.1). Best effort: a log line must not stop a shutdown."""
+    try:
+        from .restart_hold import status as hold_status
+        from .restart_notice import describe_shutdown
+
+        try:
+            hold = hold_status()
+        except Exception:  # noqa: BLE001 -- an unreadable hold is no hold
+            hold = None
+        return describe_shutdown(app.get("shutdown_caller"), hold)
+    except Exception as exc:  # noqa: BLE001
+        return f"caller=unreadable ({exc})"
+
+
 def stack_dump_path() -> Path:
     return paths.daemon_dir() / "stacks.log"
 
@@ -1223,8 +1239,9 @@ async def _serve(
     try:
         await app["shutdown_event"].wait()
         log.info(
-            "shutdown requested%s",
+            "shutdown requested%s %s",
             " (restart)" if app["restart_requested"] else "",
+            _shutdown_who(app),
         )
     except asyncio.CancelledError:
         log.info("cancelled; shutting down")

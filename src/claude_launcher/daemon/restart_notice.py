@@ -118,6 +118,7 @@ def record_request(
     session: Optional[str] = None,
     cwd: str = "",
     daemon: Optional[dict] = None,
+    caller: Optional[dict] = None,
 ) -> Optional[dict]:
     """Write one request line and make sure it is on disk. Returns the record.
 
@@ -156,6 +157,9 @@ def record_request(
         "daemon_pid": daemon.get("pid"),
         "daemon_started_at": daemon.get("started_at"),
     }
+    if caller:
+        # Who sent it, as the API saw the request (claunch-uvm1o.1).
+        record["caller"] = dict(caller)
     path = requests_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -287,6 +291,7 @@ def note_boot(
         # of when the previous daemon stopped.
         "requested_at": min((r["requested_at"] for r in requests if r.get("requested_at")), default=None),
         "requested_via": next((r.get("via") for r in requests if r.get("via")), None),
+        "requested_caller": next((r.get("caller") for r in requests if r.get("caller")), None),
     }
     ledger["boots"] = (ledger["boots"] + [boot])[-BOOT_HISTORY:]
 
@@ -641,3 +646,28 @@ class RestartNotice:
                 return time.monotonic() - held >= BUSY_GRACE
             return False
         return True
+
+
+def describe_shutdown(caller: Optional[dict], hold: Optional[dict]) -> str:
+    """The tail of the daemon's "shutdown requested" log line
+    (claunch-uvm1o.1): who asked, and which restart hold stood then.
+
+    ``caller`` is what the API or the approval gate recorded (None for a
+    signal or anything else that names nobody); ``hold`` is
+    ``restart_hold.status()``. Empty fields are left out.
+    """
+    parts: List[str] = []
+    if caller:
+        for key in ("via", "session", "actor", "decided_by", "remote", "auth",
+                    "user_agent", "origin", "referer"):
+            value = caller.get(key)
+            if value:
+                parts.append(f"{key}={json.dumps(str(value), ensure_ascii=False)}")
+    else:
+        parts.append("via=unknown")
+    if hold and hold.get("active"):
+        parts.append(f"hold={hold.get('until')} by={hold.get('session') or '-'}"
+                     f" reason={json.dumps(str(hold.get('reason') or ''), ensure_ascii=False)}")
+    else:
+        parts.append("hold=none")
+    return " ".join(parts)
