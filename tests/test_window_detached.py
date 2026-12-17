@@ -25,6 +25,7 @@ in this process, made anew to stand for a restart.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -470,6 +471,42 @@ def test_a_task_inside_a_kill_on_close_job_refuses_to_run(env, tmp_path):
     assert rec["outcome"] == "not_durable" and "kill-on-close" in rec["reason"]
     assert not window_task.files(directory, task_id)["out"].exists()
     del tasks
+
+
+@pytest.mark.skipif(os.name != "nt", reason="CREATE_NO_WINDOW is Windows'")
+def test_the_task_starts_window_run_without_a_console(env, monkeypatch, tmp_path):
+    """``window run`` starts with CREATE_NO_WINDOW from the task process.
+
+    The task is DETACHED_PROCESS (no console): a console child started without
+    the flag gets a new console, and Windows Terminal (the default terminal)
+    fails to host it with ERROR_NO_DATA (0x800700e8)."""
+    task_id = window_task.new_id()
+    spec_path = tmp_path / f"{task_id}.spec.json"
+    window_task.write_json(spec_path, {
+        "id": task_id, "session": SESSION, "cwd": str(env),
+        "argv": [sys.executable, "-c", "pass"], "options": {"no_lend": True},
+    })
+    seen = {}
+
+    class _Proc:
+        pid = 4242
+
+        def __init__(self):
+            self.stdout = io.BytesIO(b"done\n")
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(argv, **kw):
+        seen["argv"] = argv
+        seen.update(kw)
+        return _Proc()
+
+    monkeypatch.setattr(window_task, "_durability_problem", lambda: None)
+    monkeypatch.setattr(window_task.subprocess, "Popen", fake_popen)
+    assert window_task.run(spec_path) == 0
+    assert "--no-lend" in seen["argv"]
+    assert seen["creationflags"] & subprocess.CREATE_NO_WINDOW
 
 
 # ---- what the files keep -------------------------------------------------- #

@@ -575,6 +575,37 @@ def run_command(argv: Sequence[str], env: Optional[Mapping[str, str]] = None) ->
     return run_command_report(argv, env=env)[0]
 
 
+def _detached_creationflags() -> int:
+    """Windows: ``CREATE_NO_WINDOW`` under a detached window task.
+
+    A window run started by ``window_task`` (``CLAUNCH_WINDOW_TASK`` in its
+    environment) has no console: the task process runs ``DETACHED_PROCESS``.
+    Starting a console program from it without ``CREATE_NO_WINDOW`` gives the
+    child a new console; with Windows Terminal as the default terminal that
+    opens a window which fails with ``ERROR_NO_DATA`` (0x800700e8). A run in
+    a session keeps its inherited console and passes no flag."""
+    if os.name != "nt":
+        return 0
+    from . import window_task
+
+    if not os.environ.get(window_task.TASK_ENV):
+        return 0
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def _inherited_std_streams(flags: int) -> dict:
+    """The stream kwargs that name the parent's standard handles explicitly.
+
+    ``CREATE_NO_WINDOW`` gives a console child no standard handles unless
+    STARTUPINFO names them, and ``subprocess`` only fills STARTUPINFO when a
+    stream is passed. Passing fds 1 and 2 keeps the inherited stdout and stderr
+    (the detached run's output pipe) on the child; stdin ``None`` makes
+    ``subprocess`` read the parent's ``STD_INPUT_HANDLE`` itself."""
+    if not flags:
+        return {}
+    return {"stdout": 1, "stderr": 2}
+
+
 def run_command_report(
     argv: Sequence[str], env: Optional[Mapping[str, str]] = None
 ) -> Tuple[int, dict]:
@@ -604,8 +635,10 @@ def run_command_report(
     from .daemon import win_job
 
     job = win_job.ProcessJob.create()
+    flags = _detached_creationflags()
+    kw: dict = {"creationflags": flags, **_inherited_std_streams(flags)} if flags else {}
     try:
-        proc = subprocess.Popen(list(argv), env=env)
+        proc = subprocess.Popen(list(argv), env=env, **kw)
     except BaseException:
         # The command did not start (FileNotFoundError, PermissionError,
         # ...): nothing was put in the job, so closing it ends nothing.
@@ -786,7 +819,9 @@ def _start_runner(grant: WindowGrant, argv: Sequence[str],
     env[WINDOW_DEFER_RUNNER_ENV] = json.dumps(spec)
     kw: dict = {}
     if os.name == "nt":
-        kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | _detached_creationflags()
+        kw["creationflags"] = flags
+        kw.update(_inherited_std_streams(_detached_creationflags()))
     else:
         # Its own session: the root's caller (a shell, a ``timeout``) may end
         # the root's process group once the root exits 75.
@@ -1314,10 +1349,12 @@ def _pool_on() -> bool:
 
 
 def _git_out(cwd: Path, *args: str) -> Optional[str]:
+    flags = _detached_creationflags()
+    kw: dict = {"creationflags": flags} if flags else {}
     try:
         proc = subprocess.run(
             ["git", "-C", str(cwd), *args], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=30,
+            encoding="utf-8", errors="replace", timeout=30, **kw,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

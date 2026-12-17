@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from claude_launcher import test_window, window_enforce
+from claude_launcher import test_window, window_enforce, window_task
 
 
 @pytest.fixture(autouse=True)
@@ -699,3 +699,81 @@ def test_a_refused_request_leaves_no_local_measuring_ref(monkeypatch, tmp_path):
     with pytest.raises(test_window.WindowUnavailable):
         test_window.acquire("targeted", borrow_args=["tests"])
     assert run("for-each-ref", "refs/claunch/window/") == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="CREATE_NO_WINDOW is Windows'")
+def test_a_detached_run_starts_its_command_without_a_console(monkeypatch):
+    """A console command under ``CLAUNCH_WINDOW_TASK`` gets CREATE_NO_WINDOW.
+
+    The task process is DETACHED_PROCESS (no console); a console child started
+    without the flag gets a new console whose Windows Terminal host fails with
+    ERROR_NO_DATA (0x800700e8). A session run keeps its inherited console."""
+    import subprocess
+
+    from claude_launcher.daemon import win_job
+
+    seen = []
+
+    class _Proc:
+        pid = 4242
+
+        def wait(self):
+            return 0
+
+    def fake_popen(argv, **kw):
+        seen.append(kw)
+        return _Proc()
+
+    monkeypatch.setattr(test_window.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(win_job.ProcessJob, "create", staticmethod(lambda: None))
+    for marker, want in (("wd-0123456789ab", True), (None, False)):
+        if marker is None:
+            monkeypatch.delenv(window_task.TASK_ENV, raising=False)
+        else:
+            monkeypatch.setenv(window_task.TASK_ENV, marker)
+        seen.clear()
+        code, info = test_window.run_command_report([sys.executable, "-c", "pass"])
+        assert (code, info) == (0, {})
+        flags = seen[0].get("creationflags", 0)
+        assert bool(flags & subprocess.CREATE_NO_WINDOW) is want
+        assert (seen[0].get("stdout"), seen[0].get("stderr")) == \
+            ((1, 2) if want else (None, None))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="CREATE_NO_WINDOW is Windows'")
+def test_a_detached_runner_and_git_call_get_no_console(monkeypatch, tmp_path):
+    import subprocess
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    seen = []
+
+    class _Proc:
+        pid = 4242
+
+    def fake_popen(argv, **kw):
+        seen.append(kw)
+        return _Proc()
+
+    def fake_run(argv, **kw):
+        seen.append(kw)
+        return SimpleNamespace(stdout="abc\n", returncode=0)
+
+    monkeypatch.setattr(test_window.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(test_window.subprocess, "run", fake_run)
+    monkeypatch.setenv(window_task.TASK_ENV, "wd-0123456789ab")
+    grant = test_window.WindowGrant("targeted", "g-3", 1, "daemon", 0.0, "s1")
+    test_window._start_runner(grant, ["true"], tmp_path)
+    assert seen[-1]["creationflags"] & subprocess.CREATE_NO_WINDOW
+    # CREATE_NO_WINDOW leaves a console child without handles unless named:
+    # the inherited stdout/stderr must be passed on explicitly.
+    assert (seen[-1].get("stdout"), seen[-1].get("stderr")) == (1, 2)
+    assert test_window._git_out(Path("."), "rev-parse", "HEAD") == "abc"
+    assert seen[-1]["creationflags"] & subprocess.CREATE_NO_WINDOW
+
+    monkeypatch.delenv(window_task.TASK_ENV, raising=False)
+    test_window._start_runner(grant, ["true"], tmp_path)
+    assert not seen[-1]["creationflags"] & subprocess.CREATE_NO_WINDOW
+    assert "stdout" not in seen[-1]
+    test_window._git_out(Path("."), "rev-parse", "HEAD")
+    assert "creationflags" not in seen[-1]
