@@ -1,11 +1,17 @@
 # 작업 보드 (claunch-7oy1d)
 
 대시보드 rail 메뉴 **Work**(`#/work`)가 여는 페이지다. 목적은 진행 중인 모든 작업의 맥락을
-한 화면에서 모아 보는 것이다. 화면의 기본 구조는 2차원 매트릭스이다.
+한 화면에서 모아 보는 것이다. 화면의 기본 구조는 에픽 단위의 행과, 각 행 안의 가로
+시간 흐름 그래프이다(2026-12-17 사용자 요청으로 2차원 매트릭스에서 바뀌다).
 
-- 왼쪽(행): 최상위 beads 일감(에픽). 이슈에 속하지 않는 세션 트리는 세션 행으로 따로 둔다.
-- 오른쪽(진행): 담당 세션, 하위 일감, 관련 thread 메시지, 사용자 입력(`type for this session`),
-  메시지, plan, 사용자 결정이 필요한 게이트·nudge, 그리고 세션이 건 interest pin.
+- 행: 최상위 beads 일감(에픽). 이슈에 속하지 않는 세션 트리는 세션 행으로 따로 둔다.
+- 흐름 그래프: 행의 모든 진행 요소(세션, 하위 일감, plan, 스레드, mesh 메시지, 사용자 결정이
+  필요한 게이트·nudge, interest pin)를 노드로 두고, 시간순으로 왼쪽에서 오른쪽으로
+  배치한다(오른쪽이 최신). 관련된 작업은 가로 밴드(flow)로 묶는다.
+- 노드를 누르면 그래프 아래 상세 패널이 열리고 세션 노드에는 `type for this session`
+  입력창이 붙는다.
+- 사용자 결정을 기다리는 이벤트가 관심(pin)을 건 일감 행에 있거나 그 이벤트 자체에 pin이
+  걸려 있으면 `hot`으로 강조하고, 페이지 위의 「관심 대기」 띠에 모아 보여 준다.
 
 claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·`#/context`는 여전히 이
 페이지를 연다.
@@ -14,9 +20,10 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 
 | 단위 | 내용 |
 |---|---|
-| 행 (에) | `parent-child` 관계로 최상위에 있는 beads 일감. 아래에 연결된 세션, 진행 중인 하위 일감(`in_progress`·`in_review`·`blocked`), 또는 pin이 있으면 행이 된다 |
+| 행 (에픽) | `parent-child` 관계로 최상위에 있는 beads 일감. 아래에 연결된 세션, 진행 중인 하위 일감(`in_progress`·`in_review`·`blocked`), 또는 pin이 있으면 행이 된다 |
 | 세션 행 | 이슈와 연결되지 않은 세션 트리(루트 세션과 그 자식). 루트의 `task_line`을 제목으로 쓴다 |
-| 이벤트 | 행 오른쪽에 놓이는 모든 진행 요소. 공통 필드 `id`, `kind`, `issue`, `session`, `title`, `detail`, `at`, `href`, `needs_user`, `urgent`, `pinned`, `parked`를 갖는다 |
+| 이벤트 | 행의 흐름 그래프에 놓이는 모든 진행 요소. 공통 필드 `id`, `kind`, `issue`, `session`, `title`, `detail`, `at`, `href`, `needs_user`, `urgent`, `pinned`, `parked`, `interested`를 갖는다 |
+| 밴드 (flow) | 노드를 묶는 가로 줄. 에픽 바로 아래 하위 일감 가지(그 하위 트리 전체) 또는 이슈 가지가 없는 세션 계보 단위다 |
 
 ## 2. 이벤트의 종류
 
@@ -44,6 +51,12 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 - `parked`: 기다리는 세션이 실행 중이 아닐 때(보류·일시정지·지연·실패) 참이다. 이벤트는
   표시하지만 행의 `needs_user` 수에 넣지 않고, 행 정렬에서도 실행 중 대기 뒤에 둔다.
 - `for_parent`: 부모 세션이 답하는 게이트다. `needs_user`는 거짓이다.
+- `interested`: 이벤트 자체에 pin이 걸렸거나 그 이벤트가 pin이 걸린 행에 있을 때 참이다.
+  `interested`이면서 `needs_user`이고 `parked`·`for_parent`가 아니면 `hot`이다. `hot`
+  이벤트는 보드 응답의 `attention` 목록에 `{row_id, row_title, row_issue, event_id, kind,
+  kind_label, title, session, at, href, urgent}`로 실려 페이지 위 「관심 대기」 띠에
+  표시되고, 흐름 그래프에서도 「관심 · 결정」 배지와 강조 테두리로 그려진다. 수는
+  `counts.interested_waiting`이다.
 
 ## 3. 세션과 일감의 연결
 
@@ -81,7 +94,19 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 응답의 행은 다음 필드를 갖는다: `id`, `kind`(`epic`·`issue`·`session`), `issue_id`,
 `issue`, `title`, `project`, `pinned`, `needs_user`, `parked`, `live`, `busy`, `sessions`,
 `ended`, `progress`(`total`, `done`, `current`, `percent`), `last_activity_at`, `counts`,
-`events`. 행 정렬은 `pinned` → 사용자 결정 대기 → 실행 세션 있음 → 최근 활동 순이다.
+`issue_edges`, `events`. 행 정렬은 `pinned` → 사용자 결정 대기 → 실행 세션 있음 →
+최근 활동 순이다.
+
+흐름 그래프를 그리기 위한 필드:
+
+- `issue_edges`: 행의 이슈 집합(루트와 그 하위 일감) 안에 양 끝이 있는 엣지
+  `{from, to, type}`. `parent-child`(`from`이 자식)와 의존성 엣지(`blocks`·`related` 등)를
+  담고, 부모 엣지가 빠진 하위 일감에는 `parent-child`를 합성해 넣는다.
+- `issue` 이벤트의 `parent_issue`: 그 하위 일감의 부모 id(없으면 `null`).
+- `session` 이벤트의 `issues`: 그 세션에 연결된 일감 id 목록(정렬). 이벤트 공통 필드
+  `issue`는 행의 루트 id이므로 세션 연결에는 쓰지 않는다.
+- `pin` 이벤트의 `pin_issue`: 세션이 pin을 건 일감 id.
+- 보드 응답의 `attention`과 `counts.interested_waiting`(위 「결정의 상태」 절).
 
 ## 5. interest pin
 
@@ -102,20 +127,30 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
 
 ## 6. 화면 (`web/static/workboard-page.js`)
 
-- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중), 프로젝트 선택, 새로 읽기 버튼,
-  기준 시각.
-- 매트릭스 머리줄: 「에픽 · 최상위 일감」, 「결정 필요」, 「세션」, 「plan」, 「하위 일감」,
-  「스레드」, 「메시지」, 「pin」의 8열.
-- 행 왼쪽: 일감 id 링크(또는 세션 루트 링크), `pin` 표시, 결정 수 배지, 제목, 상태·종류·
+- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기), 프로젝트 선택,
+  새로 읽기 버튼, 기준 시각.
+- 「관심 대기」 띠: `hot` 이벤트를 종류 배지·제목·행 id·세션·경과 시간과 함께 나열한다.
+  항목을 누르면 그 행의 노드로 스크롤하고 상세 패널을 연다.
+- 행 머리: 일감 id 링크(또는 세션 루트 링크), `pin` 표시, 결정 수 배지, 제목, 상태·종류·
   우선순위·프로젝트·세션 수·최종 활동, 하위 일감 진행 막대.
-- 행 오른쪽: 열마다 그 종류의 이벤트 카드. 이벤트 카드는 종류 배지, 제목 링크, 경과 시간,
-  본문, 선택지, 마감 시각을 담는다. `needs_user` 이벤트는 강조하고, `parked` 이벤트는
-  흐리게 표시한다.
-- 세션 이벤트에는 `type for this session` 입력창이 있다. Enter는 `POST /api/sessions/<name>/keys`로
-  한 줄(또는 줄바꿈이 있으면 붙여넣기)을 보낸다. 종료된 세션은 데몬이 입력 일지에 대기시키고
-  그 결과를 표시한다. 입력 중인 초안과 포커스는 15초 주기의 다시 그리기에서도 유지한다.
+- 흐름 그래프(`workboard-page.js`의 순수 함수 `layoutRow`가 계산): 한 열에 노드 하나가
+  놓이고 열은 시간순이다(에픽 루트 노드가 있는 행은 맨 왼쪽 0열에 루트 노드). 밴드는
+  에픽 루트 밴드, 하위 일감 가지 밴드, 이슈 가지가 없는 세션 계보 밴드 순서다. 세션은
+  연결된 첫 비루트 일감 가지의 밴드를 따르고, 연결 일감이 없으면 spawn 부모의 밴드를
+  물려받고, 그것도 없으면 자기 이름의 밴드를 연다. 그래프 위에는 열별 시각 눈금이 있고
+  호(弧) 엣지가 관계를 그린다: `parent`(이슈 트리, 부모→자식), `dep`(의존성), `works`
+  (일감→세션), `spawn`(세션 부모→자식), `thread`(일감→스레드), `pin`(일감→pin),
+  `attach`(세션→plan·스레드·메시지·결정·pin). 부모 관계가 순환해도 레이아웃이 멈추지
+  않는다.
+- 노드: 종류 배지, 제목, 상태·경과 시간. `hot`은 「관심 · 결정」 배지와 강조 테두리,
+  `urgent`는 「긴급」, `needs_user`는 「결정」, `pinned`는 `pin` 배지로 표시한다.
+  `parked`는 흐리게, `for-parent`는 점선 테두리다.
+- 상세 패널: 노드를 누르면 그래프 아래에 그 이벤트 카드가 열린다. 이벤트 카드는 종류 배지,
+  제목 링크, 경과 시간, 본문, 선택지, 마감 시각을 담는다. 세션 노드의 패널에는
+  `type for this session` 입력창이 있다. Enter는 `POST /api/sessions/<name>/keys`로 한 줄
+  (줄바꿈이 있으면 붙여넣기)을 보낸다. 입력 중인 초안과 포커스, 그래프의 가로 스크롤
+  위치는 15초 주기의 다시 그리기에서도 유지한다.
 - 페이지가 보이는 동안 15초마다 다시 읽는다. 다른 페이지로 가면 멈춘다(`WorkboardPage.stop`).
-  좁은 화면에서는 열을 세로로 쌓는다.
 
 ## 7. 이 회차에서 하지 않은 것
 

@@ -1,11 +1,12 @@
-"""The work board (claunch-7oy1d): a 2-D matrix of open epics and progress.
+"""The work board (claunch-7oy1d): open epics and their progress events.
 
 Rows are the top-level beads issues (epics, or a session tree when the work
-has no issue on the board). Each row's right side is a list of ``events``:
-every element a person watches on a piece of work -- the sessions on it and
-their state, the child issues, the thread messages, the plan, the mesh
-messages, the gates and nudges that wait on a person, and the pins a session
-put on the issue as its interest.
+has no issue on the board). Each row carries a list of ``events``: every
+element a person watches on a piece of work -- the sessions on it and their
+state, the child issues, the thread messages, the plan, the mesh messages,
+the gates and nudges that wait on a person, and the pins a session put on
+the issue as its interest -- plus the row's ``issue_edges`` for the flow
+graph the page draws (time left to right, related work in bands).
 
 One read, ``GET /api/workboard``, built on demand from the daemon's own
 records -- the session registry, the beads boards' issue graphs, the gate
@@ -355,7 +356,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
           messages: Iterable[Mapping[str, Any]] = (),
           nudges: Iterable[Mapping[str, Any]] = (),
           now: Optional[float] = None, project: str = "") -> dict:
-    """The matrix from session rows, decisions and the issue graph.
+    """The board from session rows, decisions and the issue graph.
 
     ``sessions``: dicts with ``name``, ``parent``, ``category``, ``status``
     and optionally ``project``, ``issue``, ``refs``, ``task_line``, ``role``,
@@ -421,11 +422,19 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
         if it["id"]:
             by_id[it["id"]] = it
     parent_of: Dict[str, str] = {}
+    edge_list: List[dict] = []
     for e in edges or ():
-        if not isinstance(e, Mapping) or str(e.get("type") or "") != "parent-child":
+        if not isinstance(e, Mapping):
             continue
-        child, parent = str(e.get("from") or ""), str(e.get("to") or "")
-        if child and parent and child != parent and child in by_id and parent in by_id:
+        frm, to = str(e.get("from") or ""), str(e.get("to") or "")
+        typ = str(e.get("type") or "")
+        if not frm or not to or frm == to:
+            continue
+        edge_list.append({"from": frm, "to": to, "type": typ})
+        if typ != "parent-child":
+            continue
+        child, parent = frm, to
+        if child in by_id and parent in by_id:
             parent_of.setdefault(child, parent)
     for iid, it in by_id.items():
         p = it.get("parent")
@@ -535,6 +544,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "last_activity_at": None,
             "counts": {},
             "events": [],
+            "issue_edges": [],
         }
 
     # A session tree with no issue root of its own is a row of its own.
@@ -553,6 +563,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "live": 0, "busy": 0, "sessions": 0, "ended": 0,
             "progress": {"total": 0, "done": 0, "current": 0, "percent": 0},
             "last_activity_at": None, "counts": {}, "events": [],
+            "issue_edges": [],
         }
 
     # -- which sessions belong to which row --------------------------------
@@ -595,6 +606,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             title=rec["session"], detail=rec["note"], at=rec["at"],
             session=rec["session"], href=f"#/s/{rec['session']}",
             pinned=True, note=rec["note"], live=sess_live,
+            pin_issue=rec["issue"],
         ))
 
     # -- child issues and progress -----------------------------------------
@@ -614,6 +626,14 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             ISSUE_STATUS_RANK.get(by_id[k]["status"], 9),
             -(by_id[k]["updated_at"] or 0.0), k))
         row["counts"]["issues"] = total
+        id_set = set(kids) | {key}
+        row_edges = [dict(e) for e in edge_list if e["from"] in id_set and e["to"] in id_set]
+        have_parent = {(e["from"], e["to"]) for e in row_edges if e["type"] == "parent-child"}
+        for kid in kids:
+            parent = parent_of.get(kid)
+            if parent in id_set and (kid, parent) not in have_parent:
+                row_edges.append({"from": kid, "to": parent, "type": "parent-child"})
+        row["issue_edges"] = row_edges
         for kid in ordered[:ISSUE_EVENT_LIMIT]:
             itk = by_id[kid]
             who = itk.get("assignee") or ""
@@ -624,6 +644,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
                 href=f"#/beads/{kid}",
                 issue_id=kid, status=itk["status"], priority=itk.get("priority"),
                 issue_type=itk.get("issue_type"), assignee=who,
+                parent_issue=parent_of.get(kid),
                 depth=1 + _depth_in_tree(kid, key, parent_of),
                 sessions=sorted(issue_sessions.get(kid, ())),
             ))
@@ -643,7 +664,8 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
                 state=st, status=s["status"], category=s["category"],
                 live=s["live"], busy=s["status"] == "busy",
                 role=s["role"], parent=s["parent"], project=s["project"],
-                issue=s["issue"], task=s["task_line"],
+                issue=s["issue"], issues=sorted(session_issues.get(name, ())),
+                task=s["task_line"],
                 input=True,
             ))
 
@@ -833,6 +855,22 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
         )
 
     rows.sort(key=row_key)
+    attention: List[dict] = []
+    for r in rows:
+        for e in r["events"]:
+            interested = bool(e.get("pinned") or r["pinned"])
+            e["interested"] = interested
+            if not (interested and e["needs_user"] and not e["parked"]
+                    and not e.get("for_parent")):
+                continue
+            attention.append({
+                "row_id": r["id"], "row_title": r["title"],
+                "row_issue": r["issue_id"], "event_id": e["id"],
+                "kind": e["kind"], "kind_label": e["kind_label"],
+                "title": e["title"], "session": e.get("session"),
+                "at": e.get("at"), "href": e.get("href"),
+                "urgent": bool(e.get("urgent")),
+            })
     all_events = [e for r in rows for e in r["events"]]
     return {
         "generated_at": now,
@@ -846,7 +884,9 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "events": len(all_events),
             "live_sessions": sum(r["live"] for r in rows),
             "busy_sessions": sum(r["busy"] for r in rows),
+            "interested_waiting": len(attention),
         },
+        "attention": attention,
         "rows": rows,
     }
 

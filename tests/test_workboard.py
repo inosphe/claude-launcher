@@ -1,17 +1,25 @@
 """The work board (daemon/workboard.py, claunch-7oy1d).
 
-The board is the 2-D matrix: one row per open top-level beads issue (epic)
-or per session tree without an issue, and each row's right side is a list of
-``events`` built from the daemon's own records. What these tests pin:
+The board gives one row per open top-level beads issue (epic) or per session
+tree without an issue, and each row carries a list of ``events`` built from
+the daemon's own records (the page lays them out as a time-flow graph). What
+these tests pin:
 
 * rows are the open epics (and session trees), child issues nest under their
   root through ``parent-child`` edges, and progress counts them;
 * a session is linked to an issue by ``sdef.issue``, task refs, assignee or
   a pin; a pin promotes its row and rides as a ``pin`` event;
+* the row's ``issue_edges`` carry the row's issue graph (parent-child and
+  dependency edges, with missing parent links synthesized), an issue event
+  names its ``parent_issue``, a session event lists its linked ``issues``
+  and a pin event names its ``pin_issue``, so the page can draw the flow;
 * decisions (gates, requests, QA, asks, nudges), plans, threads, mesh
   messages and sessions all become events of the common shape;
 * a live session's decision counts on the row's ``needs_user``; a session
   that is no longer running marks its decision ``parked``;
+* decisions waiting on the user on an interested (pinned) row or the event
+  itself pinned are ``interested`` and repeated in the board's
+  ``attention`` list;
 * every source is read from the daemon's own records, and the routes answer.
 """
 
@@ -88,6 +96,65 @@ def test_rows_are_open_epics_with_children_sessions_and_progress():
     assert all(e["issue"] == "c-0" for e in row["events"])
     assert kinds["session"][0]["input"] is True
     assert row["live"] == 2 and row["busy"] == 1
+    # the flow edges and links the page draws
+    assert {(e["from"], e["to"], e["type"]) for e in row["issue_edges"]} == {
+        ("c-1", "c-0", "parent-child"), ("c-2", "c-0", "parent-child")}
+    assert {e["issue_id"]: e["parent_issue"] for e in kinds["issue"]} == {
+        "c-1": "c-0", "c-2": "c-0"}
+    assert {e["session"]: e["issues"] for e in kinds["session"]} == {
+        "s1": ["c-1"], "s1-a": ["c-2"]}
+
+
+def test_issue_edges_keep_dependencies_and_synthesize_missing_parents():
+    board = workboard.build(
+        [S("s1", issue="c-1")], [],
+        issues=[ISSUE("c-0", issue_type="epic"),
+                ISSUE("c-1", parent="c-0", status="in_progress"),
+                ISSUE("c-2", parent="c-1", status="in_progress"),
+                ISSUE("out", issue_type="epic")],
+        edges=[{"from": "c-2", "to": "c-0", "type": "blocks"},
+               {"from": "c-2", "to": "out", "type": "related"}],
+        now=NOW)
+    row = next(r for r in board["rows"] if r["id"] == "c-0")
+    edges = {(e["from"], e["to"], e["type"]) for e in row["issue_edges"]}
+    assert ("c-2", "c-0", "blocks") in edges
+    assert ("c-1", "c-0", "parent-child") in edges      # synthesized from parent
+    assert ("c-2", "c-1", "parent-child") in edges
+    # an edge leaving the row's issue set is not on the row
+    assert all(e["to"] != "out" and e["from"] != "out" for e in row["issue_edges"])
+    events = {e["issue_id"]: e for e in row["events"] if e["kind"] == "issue"}
+    assert events["c-2"]["parent_issue"] == "c-1"
+
+
+def test_interested_decisions_are_listed_in_attention():
+    board = workboard.build(
+        [S("s1", issue="c-1", status="busy"), S("s2", issue="c-2", status="busy"),
+         S("s3", issue="c-3", category="hold")],
+        [D("gate:g1", "s1"), D("gate:g2", "s2"), D("gate:g3", "s1", for_parent=True),
+         D("gate:g9", "s3")],
+        issues=[ISSUE("c-1", issue_type="epic"), ISSUE("c-2", issue_type="epic"),
+                ISSUE("c-3", issue_type="epic")],
+        pins=[{"session": "s1", "issue": "c-1", "note": "", "at": NOW}],
+        now=NOW)
+    rows = {r["id"]: r for r in board["rows"]}
+    assert rows["c-1"]["pinned"] and not rows["c-2"]["pinned"]
+    g1 = next(e for e in rows["c-1"]["events"] if e["id"] == "gate:g1")
+    g2 = next(e for e in rows["c-2"]["events"] if e["id"] == "gate:g2")
+    gp = next(e for e in rows["c-1"]["events"] if e["id"] == "gate:g3")
+    pin = next(e for e in rows["c-1"]["events"] if e["kind"] == "pin")
+    assert g1["interested"] is True and g2["interested"] is False
+    assert gp["interested"] is True      # on the pinned row, but not a user wait
+    assert pin["pin_issue"] == "c-1"
+    attention = board["attention"]
+    assert [(a["row_id"], a["event_id"]) for a in attention] == [("c-1", "gate:g1")]
+    assert board["counts"]["interested_waiting"] == 1
+    assert attention[0]["kind"] == "gate" and attention[0]["row_issue"] == "c-1"
+    # a pinned event on an unpinned row is interested too
+    board2 = workboard.build(
+        [S("s2", issue="c-2", status="busy")], [D("gate:g2", "s2")],
+        issues=[ISSUE("c-2", issue_type="epic")], pins=[], now=NOW)
+    ev = next(e for e in board2["rows"][0]["events"] if e["id"] == "gate:g2")
+    assert ev["interested"] is False and board2["attention"] == []
 
 
 def test_a_pin_promotes_its_row_and_is_an_event():
