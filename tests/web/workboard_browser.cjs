@@ -195,16 +195,23 @@ const BOARD = {
       .evaluateAll(els => els.map(e => e.getAttribute("d")));
     assert.ok(edgeDs.every(d => !/C/.test(d)), "no cubic curves in edge paths");
 
-    // drag-pan the time axis: the flow canvas scrolls horizontally with the pointer
+    // a canvas opens at its right edge (the newest end of the time axis), and
+    // drag-panning scrolls it horizontally with the pointer
     const flowBox = await first.locator(".wb-flow").boundingBox();
     assert.ok(flowBox && flowBox.width > 200);
-    const scrollBefore = await first.locator(".wb-flow").evaluate(e => e.scrollLeft);
-    await page.mouse.move(flowBox.x + 700, flowBox.y + 40);
+    const flowPos = await first.locator(".wb-flow").evaluate(e => ({
+      left: e.scrollLeft, max: e.scrollWidth - e.clientWidth,
+    }));
+    assert.ok(flowPos.max > 0, "the fixture canvas is wider than the viewport");
+    assert.ok(flowPos.left >= flowPos.max - 2,
+      `the first view opens at the newest end (${flowPos.left}/${flowPos.max})`);
+    const scrollBefore = flowPos.left;
+    await page.mouse.move(flowBox.x + 300, flowBox.y + 40);
     await page.mouse.down();
-    await page.mouse.move(flowBox.x + 300, flowBox.y + 40, { steps: 8 });
+    await page.mouse.move(flowBox.x + 700, flowBox.y + 40, { steps: 8 });
     await page.mouse.up();
     const scrollAfter = await first.locator(".wb-flow").evaluate(e => e.scrollLeft);
-    assert.ok(scrollAfter > scrollBefore, `drag panned the canvas (${scrollBefore} -> ${scrollAfter})`);
+    assert.ok(scrollAfter < scrollBefore, `drag panned the canvas (${scrollBefore} -> ${scrollAfter})`);
 
     // 3. interested decisions are hot and repeated in the attention strip
     const gateNode = first.locator('.wb-node[data-node="gate:g"]');

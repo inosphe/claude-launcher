@@ -8,6 +8,12 @@ the gates and nudges that wait on a person, and the pins a session put on
 the issue as its interest -- plus the row's ``issue_edges`` for the flow
 graph the page draws (time left to right, related work in bands).
 
+Each row also carries its activity dispersion: ``first_activity_at``,
+``last_activity_at``, ``activity_span`` (seconds), ``active_days`` (UTC days
+with events) and ``activity_count`` (events with a timestamp). The page uses
+them to keep recent or long-running recurring rows (and always pinned rows
+or rows with a user decision) visible while hiding stale one-off rows.
+
 An open issue an agent session filed (``created_by`` is a session name) that
 belongs to no row -- unassigned, not in progress, under no row -- is kept in
 the board's ``unclaimed`` list so issues that would otherwise fall off the
@@ -370,9 +376,10 @@ def _norm_issue(raw: Mapping[str, Any]) -> dict:
 def issue_summary(it: Optional[Mapping[str, Any]], fallback_id: str) -> dict:
     if not it:
         return {"id": fallback_id, "title": fallback_id, "status": "", "priority": None,
-                "issue_type": "", "assignee": "", "updated_at": None, "board": ""}
+                "issue_type": "", "assignee": "", "created_at": None, "updated_at": None,
+                "board": ""}
     return {k: it.get(k) for k in ("id", "title", "status", "priority", "issue_type",
-                                   "assignee", "updated_at", "board")}
+                                   "assignee", "created_at", "updated_at", "board")}
 
 
 def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str, Any]],
@@ -612,6 +619,10 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "ended": 0,
             "progress": {"total": 0, "done": 0, "current": 0, "percent": 0},
             "last_activity_at": None,
+            "first_activity_at": None,
+            "activity_span": 0.0,
+            "active_days": 0,
+            "activity_count": 0,
             "counts": {},
             "events": [],
             "issue_edges": [],
@@ -634,7 +645,10 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "pinned": False, "needs_user": 0, "parked": 0,
             "live": 0, "busy": 0, "sessions": 0, "ended": 0,
             "progress": {"total": 0, "done": 0, "current": 0, "percent": 0},
-            "last_activity_at": None, "counts": {}, "events": [],
+            "last_activity_at": None,
+            "first_activity_at": None, "activity_span": 0.0,
+            "active_days": 0, "activity_count": 0,
+            "counts": {}, "events": [],
             "issue_edges": [],
             "waits": [], "bottlenecks": [],
         }
@@ -945,7 +959,23 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
         acts += [sess[n].get("last_activity_at") for n in names if sess[n].get("last_activity_at")]
         if row["issue"] and row["issue"].get("updated_at"):
             acts.append(row["issue"]["updated_at"])
-        row["last_activity_at"] = max(acts) if acts else None
+        bounds = [a for a in acts if a is not None]
+        for n in names:
+            for field in ("created_at", "held_at"):
+                val = sess[n].get(field)
+                if val is not None:
+                    bounds.append(val)
+        if row["issue"]:
+            for field in ("created_at", "updated_at"):
+                val = row["issue"].get(field)
+                if val is not None:
+                    bounds.append(val)
+        row["last_activity_at"] = max(bounds) if bounds else None
+        row["first_activity_at"] = min(bounds) if bounds else None
+        row["activity_span"] = (max(bounds) - min(bounds)) if bounds else 0.0
+        event_times = [e["at"] for e in events if e.get("at") is not None]
+        row["active_days"] = len({int(t // 86400) for t in event_times})
+        row["activity_count"] = len(event_times)
 
     rows = list(row_map.values())
     projects = sorted({r["project"] for r in rows})

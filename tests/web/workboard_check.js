@@ -376,4 +376,31 @@ const rootSpine = wf.find(e => e.type === 'flow' && e.from === 'epic:w-0');
 const waitRail = waitEdges.find(e => e.from === 'issue:w-2');
 assert.notStrictEqual(waitRail.hops[0][0].y, rootSpine.hops[0][0].y);
 
+// ---- row filters: recent activity and long tail ----------------------------
+const filterNow = 2_000_000_000;
+const recentRow = { id: 'r1', last_activity_at: filterNow - 3600, activity_span: 0, active_days: 1 };
+const oldRow = { id: 'r2', last_activity_at: filterNow - 40 * 86400, activity_span: 3600, active_days: 1 };
+const longTail = { id: 'r3', last_activity_at: filterNow - 40 * 86400,
+  activity_span: 20 * 86400, active_days: 5 };
+// span long but seen on one day: not long tail
+const oneDaySpan = { id: 'r4', last_activity_at: filterNow - 40 * 86400,
+  activity_span: 20 * 86400, active_days: 1 };
+const pinnedOld = { id: 'r5', pinned: true, last_activity_at: filterNow - 40 * 86400 };
+const needsOld = { id: 'r6', needs_user: 2, last_activity_at: filterNow - 40 * 86400 };
+assert.ok(page.isRecentRow(recentRow, filterNow, 7));
+assert.ok(!page.isRecentRow(oldRow, filterNow, 7));
+assert.ok(page.isLongTailRow(longTail));
+assert.ok(!page.isLongTailRow(oneDaySpan));
+assert.ok(page.rowMatchesFilter(recentRow, 'focus', 7, filterNow));
+assert.ok(!page.rowMatchesFilter(oldRow, 'focus', 7, filterNow));
+assert.ok(page.rowMatchesFilter(longTail, 'focus', 7, filterNow));
+assert.ok(page.rowMatchesFilter(longTail, 'longtail', 7, filterNow));
+assert.ok(!page.rowMatchesFilter(recentRow, 'longtail', 7, filterNow));
+assert.ok(page.rowMatchesFilter(recentRow, 'recent', 7, filterNow));
+assert.ok(!page.rowMatchesFilter(longTail, 'recent', 7, filterNow));
+assert.ok(page.rowMatchesFilter(oldRow, 'all', 7, filterNow));
+// pinned rows and rows with a user decision stay visible under every filter
+assert.ok(page.rowMatchesFilter(pinnedOld, 'recent', 7, filterNow));
+assert.ok(page.rowMatchesFilter(needsOld, 'longtail', 7, filterNow));
+
 console.log('workboard_check: ok');
