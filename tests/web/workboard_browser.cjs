@@ -186,6 +186,10 @@ const BOARD = {
     for (const want of ["e-parent", "e-works", "e-spawn", "e-attach"]) {
       assert.ok(edgeClasses.some(c => c.includes(want)), want);
     }
+    // edges are rounded orthogonal grid paths (no bezier curves)
+    const edgeDs = await first.locator("svg.wb-edges path.wb-edge")
+      .evaluateAll(els => els.map(e => e.getAttribute("d")));
+    assert.ok(edgeDs.every(d => !/C/.test(d)), "no cubic curves in edge paths");
 
     // drag-pan the time axis: the flow canvas scrolls horizontally with the pointer
     const flowBox = await first.locator(".wb-flow").boundingBox();

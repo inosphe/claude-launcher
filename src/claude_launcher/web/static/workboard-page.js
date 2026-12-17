@@ -50,6 +50,18 @@ globalThis.WorkboardPage = (() => {
 
   const DECISION_KINDS = ["nudge", "gate", "ask", "qa", "spawn", "kill", "adopt", "restart"];
 
+  /* When two relations join the same nodes, one line is drawn: the type with
+     the smaller rank names it. */
+  const EDGE_TYPE_RANK = {
+    parent: 0, spawn: 1, dep: 2, works: 3, thread: 4, pin: 5, attach: 6,
+  };
+
+  /* Routing thresholds (Manhattan distance in px, and columns spanned): a
+     longer edge turns on a vertical track near the middle of its span, a
+     shorter one near its source. */
+  const LONG_SPAN_COLS = 3;
+  const LONG_MANHATTAN = 360;
+
   /* Tie-break when two nodes share a timestamp: structure first. */
   const KIND_RANK = {
     issue: 0, session: 1, plan: 2, thread: 3, pin: 4, message: 5,
@@ -375,14 +387,19 @@ globalThis.WorkboardPage = (() => {
     });
 
     const edges = [];
-    const edgeSeen = new Set();
+    const edgePairs = new Map();
     const addEdge = (from, to, type) => {
       if (!from || !to || from === to) return;
       if (!nodeByKey.has(from) || !nodeByKey.has(to)) return;
-      const sig = `${from}\u0000${to}\u0000${type}`;
-      if (edgeSeen.has(sig)) return;
-      edgeSeen.add(sig);
-      edges.push({ from, to, type });
+      const sig = `${from}\u0000${to}`;
+      const prev = edgePairs.get(sig);
+      if (prev) {
+        if (EDGE_TYPE_RANK[type] < EDGE_TYPE_RANK[prev.type]) prev.type = type;
+        return;
+      }
+      const edge = { from, to, type };
+      edgePairs.set(sig, edge);
+      edges.push(edge);
     };
     const issueKeyOf = (iid) => {
       if (rootId && iid === rootId) return rootKey;
@@ -460,7 +477,269 @@ globalThis.WorkboardPage = (() => {
       else if (rootKey) addEdge(rootKey, ek, "attach");
     }
 
-    return { root: rootKey, rootBand: rootBandKey, columns: col, bands, nodes, edges };
+    return {
+      root: rootKey, rootBand: rootBandKey, columns: col, bands, nodes,
+      edges: simplifyDepEdges(edges),
+    };
+  }
+
+  /* Merge dependency edges so related issues read as one line: a dependency
+     that is reachable through other dependencies (transitive reduction) is
+     dropped, and a linear chain of dependency edges becomes one edge with
+     the intermediate nodes in `via`. The exact directed graph is not the
+     goal; fewer, flatter lines are. */
+  function simplifyDepEdges(edges) {
+    const deps = edges.filter((e) => e.type === "dep");
+    if (deps.length < 2) return edges;
+    const adj = new Map();
+    for (const e of deps) {
+      if (!adj.has(e.from)) adj.set(e.from, new Set());
+      adj.get(e.from).add(e.to);
+    }
+    const dropped = new Set();
+    const kept = [];
+    for (const e of deps) {
+      let reachable = false;
+      const seen = new Set();
+      const queue = [];
+      for (const nxt of adj.get(e.from) || []) {
+        if (nxt === e.to || seen.has(nxt)) continue;
+        seen.add(nxt);
+        queue.push(nxt);
+      }
+      while (queue.length && !reachable) {
+        const cur = queue.shift();
+        if (cur === e.to) { reachable = true; break; }
+        for (const nxt of adj.get(cur) || []) {
+          if (nxt === e.from || seen.has(nxt)) continue;
+          seen.add(nxt);
+          queue.push(nxt);
+        }
+      }
+      if (reachable) dropped.add(e);
+      else kept.push(e);
+    }
+    const outMap = new Map();
+    const inMap = new Map();
+    for (const e of kept) {
+      if (!outMap.has(e.from)) outMap.set(e.from, []);
+      outMap.get(e.from).push(e);
+      if (!inMap.has(e.to)) inMap.set(e.to, []);
+      inMap.get(e.to).push(e);
+    }
+    const visited = new Set();
+    const replacement = new Map();
+    const walk = (startEdge) => {
+      const chainNodes = [startEdge.from, startEdge.to];
+      const chainEdges = [startEdge];
+      const seenNodes = new Set(chainNodes);
+      visited.add(startEdge);
+      let cur = startEdge.to;
+      for (;;) {
+        const outs = (outMap.get(cur) || []).filter((e) => !visited.has(e));
+        const ins = inMap.get(cur) || [];
+        if (outs.length !== 1 || ins.length !== 1) break;
+        const next = outs[0];
+        if (seenNodes.has(next.to)) break;
+        visited.add(next);
+        chainEdges.push(next);
+        chainNodes.push(next.to);
+        seenNodes.add(next.to);
+        cur = next.to;
+      }
+      if (chainEdges.length >= 2) {
+        replacement.set(startEdge, {
+          from: chainNodes[0], to: chainNodes[chainNodes.length - 1], type: "dep",
+          via: chainNodes.slice(1, -1), chain: true,
+        });
+        for (let i = 1; i < chainEdges.length; i++) dropped.add(chainEdges[i]);
+      }
+    };
+    for (const e of kept) {
+      if (visited.has(e)) continue;
+      if ((inMap.get(e.from) || []).length !== 1) walk(e);
+    }
+    for (const e of kept) {
+      if (!visited.has(e)) walk(e);
+    }
+    const out = [];
+    for (const e of edges) {
+      if (dropped.has(e)) continue;
+      out.push(replacement.get(e) || e);
+    }
+    return out;
+  }
+
+  /* Orthogonal routing of the flow edges: every line is a rounded grid path
+     (horizontal and vertical segments only). Edges are drawn on Manhattan
+     terms: an edge whose Manhattan span is long picks a vertical track in a
+     corridor near the middle of its span, short edges turn near their
+     source; each vertical track gets its own x slot in its corridor. In
+     each band the horizontal runs get a rail (a y slot inside the band)
+     by interval coloring, so two runs that overlap in x take different
+     rails instead of drawing over each other. A chain edge (`via`) is drawn
+     as consecutive hops through its nodes, one path. Returns one entry per
+     edge: {from, to, type, via, d, hops: [[{x, y}, ...], ...]} */
+  function routeEdges(layout) {
+    const laneIndex = new Map();
+    layout.bands.forEach((b, i) => laneIndex.set(b.key, i));
+    const bandCy = new Map();
+    layout.bands.forEach((b, i) => bandCy.set(b.key, AXIS_H + i * LANE_H + LANE_H / 2));
+    const geometry = new Map();
+    for (const n of layout.nodes) {
+      const x = GUTTER + n.col * COL_W;
+      geometry.set(n.key, { x, cy: bandCy.get(n.band) || 0, col: n.col, band: n.band });
+    }
+    const totalWidth = GUTTER + layout.columns * COL_W + PAD_X;
+    const corridorStart = (k) => GUTTER + k * COL_W + NODE_W;
+    const corridorEnd = (k) => (k >= layout.columns - 1
+      ? totalWidth : GUTTER + (k + 1) * COL_W);
+    const corridorSlots = (k) => {
+      const w = corridorEnd(k) - corridorStart(k);
+      return Math.max(1, Math.floor((w - 8) / 4) + 1);
+    };
+    const trackCount = new Map();
+    function allocateTrack(lo, hi, preferred) {
+      let chosen = -1;
+      for (let step = 0; step <= hi - lo; step++) {
+        for (const k of (step === 0 ? [preferred] : [preferred + step, preferred - step])) {
+          if (k < lo || k > hi) continue;
+          const used = trackCount.get(k) || 0;
+          if (used < corridorSlots(k)) { chosen = k; break; }
+        }
+        if (chosen >= 0) break;
+      }
+      if (chosen < 0) chosen = preferred;
+      const slot = trackCount.get(chosen) || 0;
+      trackCount.set(chosen, slot + 1);
+      const start = corridorStart(chosen);
+      const end = corridorEnd(chosen);
+      const slots = corridorSlots(chosen);
+      const clampedSlot = Math.min(slot, slots - 1);
+      return Math.min(end - 2, Math.max(start + 2, start + 4 + clampedSlot * 4));
+    }
+
+    // phase 1: the shape of each hop and the horizontal intervals it needs
+    const intervals = [];
+    const addInterval = (band, x1, x2) => {
+      const iv = { band, x1, x2, y: 0 };
+      intervals.push(iv);
+      return iv;
+    };
+    const plan = [];
+    for (const e of layout.edges) {
+      const keys = e.via && e.via.length ? [e.from, ...e.via, e.to] : [e.from, e.to];
+      const hops = [];
+      for (let i = 0; i + 1 < keys.length; i++) {
+        const a = geometry.get(keys[i]);
+        const b = geometry.get(keys[i + 1]);
+        if (!a || !b) continue;
+        const forward = b.x > a.x;
+        const sx = forward ? a.x + NODE_W : a.x;
+        const tx = forward ? b.x : b.x + NODE_W;
+        if (a.band === b.band) {
+          const iv = addInterval(a.band, Math.min(sx, tx), Math.max(sx, tx));
+          hops.push({ sameBand: true, sx, tx, iv });
+          continue;
+        }
+        const lo = Math.min(a.col, b.col);
+        const hi = Math.max(a.col, b.col) - 1;
+        const colSpan = Math.abs(b.col - a.col);
+        const manhattan = Math.abs(tx - sx) + Math.abs(b.cy - a.cy);
+        const long = colSpan >= LONG_SPAN_COLS || manhattan >= LONG_MANHATTAN;
+        const preferred = long ? lo + Math.floor((hi - lo) / 2) : (forward ? lo : hi);
+        const trackX = allocateTrack(lo, Math.max(lo, hi), preferred);
+        const srcIv = addInterval(a.band, Math.min(sx, trackX), Math.max(sx, trackX));
+        const tgtIv = addInterval(b.band, Math.min(trackX, tx), Math.max(trackX, tx));
+        hops.push({ sameBand: false, sx, tx, trackX, srcIv, tgtIv });
+      }
+      if (hops.length) plan.push({ e, hops });
+    }
+
+    // phase 2: one rail per rule: overlapping x intervals in a band get
+    // different y offsets (inside the node's side height, 3 px apart)
+    const RAIL_OFFSETS = [0];
+    for (let d = 3; d <= 33; d += 3) RAIL_OFFSETS.push(d, -d);
+    const byBand = new Map();
+    for (const iv of intervals) {
+      if (!byBand.has(iv.band)) byBand.set(iv.band, []);
+      byBand.get(iv.band).push(iv);
+    }
+    for (const [band, list] of byBand) {
+      list.sort((p, q) => (p.x1 - q.x1) || (p.x2 - q.x2));
+      const used = [];
+      for (const iv of list) {
+        let picked = null;
+        for (const rail of used) {
+          if (rail.lastEnd <= iv.x1 - 3) { picked = rail; break; }
+        }
+        if (!picked && used.length < RAIL_OFFSETS.length) {
+          picked = { offset: RAIL_OFFSETS[used.length], lastEnd: -Infinity };
+          used.push(picked);
+        }
+        if (!picked) {
+          picked = used.reduce((best, rail) => (rail.lastEnd < best.lastEnd ? rail : best), used[0]);
+        }
+        picked.lastEnd = Math.max(picked.lastEnd, iv.x2);
+        iv.y = (bandCy.get(band) || 0) + picked.offset;
+      }
+    }
+
+    // phase 3: the points of each hop
+    const out = [];
+    for (const { e, hops } of plan) {
+      const ptsList = [];
+      for (const h of hops) {
+        if (h.sameBand) {
+          ptsList.push([{ x: h.sx, y: h.iv.y }, { x: h.tx, y: h.iv.y }]);
+        } else {
+          const sy = h.srcIv.y;
+          const ty = h.tgtIv.y;
+          ptsList.push(sy === ty
+            ? [{ x: h.sx, y: sy }, { x: h.tx, y: sy }]
+            : [{ x: h.sx, y: sy }, { x: h.trackX, y: sy },
+               { x: h.trackX, y: ty }, { x: h.tx, y: ty }]);
+        }
+      }
+      const d = ptsList.map((pts) => roundedPath(pts, 7)).join(" ");
+      out.push({
+        from: e.from, to: e.to, type: e.type, via: e.via || null,
+        d, hops: ptsList,
+      });
+    }
+    return out;
+  }
+
+  /* An SVG path through orthogonal points with rounded corners of radius r. */
+  function roundedPath(points, r) {
+    const pts = [];
+    for (const p of points) {
+      const last = pts[pts.length - 1];
+      if (!last || Math.abs(last.x - p.x) > 0.01 || Math.abs(last.y - p.y) > 0.01) pts.push(p);
+    }
+    if (pts.length < 2) return "";
+    if (pts.length === 2) return `M ${pts[0].x} ${pts[0].y} L ${pts[1].x} ${pts[1].y}`;
+    let d = `M ${pts[0].x} ${pts[0].y}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const p2 = pts[i + 1];
+      const d1 = Math.abs(p1.x - p0.x) + Math.abs(p1.y - p0.y);
+      const d2 = Math.abs(p2.x - p1.x) + Math.abs(p2.y - p1.y);
+      const rr = Math.min(r, d1 / 2, d2 / 2);
+      const u1x = Math.sign(p1.x - p0.x);
+      const u1y = Math.sign(p1.y - p0.y);
+      const u2x = Math.sign(p2.x - p1.x);
+      const u2y = Math.sign(p2.y - p1.y);
+      const ax = p1.x - u1x * rr;
+      const ay = p1.y - u1y * rr;
+      const bx = p1.x + u2x * rr;
+      const by = p1.y + u2y * rr;
+      d += ` L ${ax} ${ay} Q ${p1.x} ${p1.y} ${bx} ${by}`;
+    }
+    const last = pts[pts.length - 1];
+    d += ` L ${last.x} ${last.y}`;
+    return d;
   }
 
   function saveFocus() {
@@ -728,16 +1007,6 @@ globalThis.WorkboardPage = (() => {
     return btn;
   }
 
-  function edgePath(x1, y1, x2, y2) {
-    const dx = x2 - x1;
-    const c = Math.max(36, Math.min(160, Math.abs(dx) * 0.45));
-    if (dx >= 0) {
-      return `M ${x1} ${y1} C ${x1 + c} ${y1}, ${x2 - c} ${y2}, ${x2} ${y2}`;
-    }
-    const bulge = 26;
-    return `M ${x1} ${y1} C ${x1 - c} ${y1 + bulge}, ${x2 + c} ${y2 + bulge}, ${x2} ${y2}`;
-  }
-
   function flowCanvas(row, layout, nowS) {
     const flow = node("div", "wb-flow");
     flow.dataset.row = row.id;
@@ -802,24 +1071,14 @@ globalThis.WorkboardPage = (() => {
     defs.appendChild(marker);
     svg.appendChild(defs);
 
-    const nodeByKey = new Map(layout.nodes.map((n) => [n.key, n]));
-    for (const ed of layout.edges) {
-      const a = nodeByKey.get(ed.from);
-      const b = nodeByKey.get(ed.to);
-      if (!a || !b) continue;
-      const ax = GUTTER + a.col * COL_W;
-      const bx = GUTTER + b.col * COL_W;
-      const ay = AXIS_H + (laneIndex.get(a.band) || 0) * LANE_H + LANE_H / 2;
-      const by = AXIS_H + (laneIndex.get(b.band) || 0) * LANE_H + LANE_H / 2;
-      const forward = bx >= ax;
-      const x1 = forward ? ax + NODE_W : ax;
-      const x2 = forward ? bx : bx + NODE_W;
+    for (const ed of routeEdges(layout)) {
       const path = document.createElementNS(SVG, "path");
-      path.setAttribute("class", `wb-edge e-${ed.type}`);
-      path.setAttribute("d", edgePath(x1, ay, x2, by));
+      path.setAttribute("class", `wb-edge e-${ed.type}${ed.via ? " chain" : ""}`);
+      path.setAttribute("d", ed.d);
       path.setAttribute("marker-end", `url(#${markerId})`);
       const tip = document.createElementNS(SVG, "title");
-      tip.textContent = `${ed.from} → ${ed.to} (${ed.type})`;
+      const pathNodes = ed.via ? [ed.from, ...ed.via, ed.to] : [ed.from, ed.to];
+      tip.textContent = `${pathNodes.join(" → ")} (${ed.type})`;
       path.appendChild(tip);
       svg.appendChild(path);
     }
@@ -1091,7 +1350,7 @@ globalThis.WorkboardPage = (() => {
   }
 
   return {
-    open, stop, span, ago, deadline, clock, stateOf, layoutRow, nodeClass, isDecision,
-    COL_W, NODE_W, LANE_H, GUTTER,
+    open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges,
+    nodeClass, isDecision, COL_W, NODE_W, LANE_H, GUTTER,
   };
 })();
