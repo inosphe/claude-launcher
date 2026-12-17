@@ -3601,6 +3601,28 @@ def _made_with(path: str) -> set:
     return {str(e.get("path")) for e in entries if isinstance(e, dict) and e.get("path")}
 
 
+def _made_links(path: str, made: set) -> set:
+    """The links (relative paths) the checkout at ``path`` was made with: the
+    first link on the path of each ``??`` file of its creation snapshot (git
+    lists the files inside a junction, never the junction). What is below
+    them is the create hook's or clone's, whatever appears there later."""
+    from pathlib import Path
+
+    from .worktree_clone import links
+
+    top = Path(path)
+    out = set()
+    for rel in made:
+        link = links.link_on_path(top, rel)
+        if link is not None:
+            out.add(link.relative_to(top).as_posix())
+    return out
+
+
+def _below(rel: str, tops) -> bool:
+    return any(rel == t or rel.startswith(t + "/") for t in tops)
+
+
 def _declared_kept(path: str) -> List[str]:
     """The ``junctions``/``plain_copy`` paths the repository's clone block
     declares: what a clone brought, kept by the clean-up like a temp
@@ -3623,6 +3645,7 @@ def _uncommitted(path: str) -> List[str]:
     """``git status`` lines (ignored files left out) of the checkout at
     ``path``, without the ``??`` files it was made with."""
     made = _made_with(path)
+    made_links = _made_links(path, made)
     out = _git(path, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
     lines: List[str] = []
     parts = out.split("\0")
@@ -3634,7 +3657,7 @@ def _uncommitted(path: str) -> List[str]:
             continue
         if entry[:1] in ("R", "C"):
             i += 1  # the rename's source path follows
-        if entry.startswith("?? ") and entry[3:] in made:
+        if entry.startswith("?? ") and (entry[3:] in made or _below(entry[3:], made_links)):
             continue
         lines.append(entry)
     return lines
@@ -3667,8 +3690,9 @@ def _clean_untracked(path: str) -> dict:
     untracked files ``git ls-files --others --exclude-standard`` lists go
     through :func:`worktree_remove.delete_entries` -- a link removed as
     itself and never followed, nothing below a link touched -- so ignored
-    files (build output) stay. The ``??`` files the checkout was made with
-    and the clone block's declared paths stay too. ``git clean`` itself is
+    files (build output) stay. The ``??`` files the checkout was made with,
+    the links it was made with (link and target both) and the clone block's
+    declared paths stay too. ``git clean`` itself is
     not run: what it does with a junction on Windows is not something this
     code can promise."""
     from . import worktree_remove
@@ -3677,8 +3701,9 @@ def _clean_untracked(path: str) -> dict:
     declared = _declared_kept(path)
     rels = [r for r in _git(path, "ls-files", "--others", "--exclude-standard", "-z")
             .stdout.split("\0") if r]
-    rels = [r for r in rels if r not in made
-            and not any(r == d or r.startswith(d + "/") for d in declared)]
+    made_links = _made_links(path, made)
+    rels = [r for r in rels if r not in made and not _below(r, declared)
+            and not _below(r, made_links)]
     # git walks into a junction and lists what is inside it: name the link
     # itself instead, which delete_entries removes as itself (the files
     # below it, in its target, are never touched).

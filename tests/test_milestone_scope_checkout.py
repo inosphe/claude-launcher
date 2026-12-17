@@ -584,6 +584,30 @@ def test_the_files_a_create_hook_brought_are_no_change_and_stay(repo):
     assert (Path(out["worktree"]) / "brought.txt").read_text(encoding="utf-8") == "hook"
 
 
+def test_a_link_the_create_hook_made_stays_with_its_target(repo, tmp_path):
+    """A hook's junction (a shared engine tree): files that appear in its
+    target later are no change of the checkout, and the switch removes
+    neither the link nor anything below it."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "engine.bin").write_text("e", encoding="utf-8")
+    link = ("import _winapi; _winapi.CreateJunction(%r, os.path.join(path, 'Linked'))"
+            if sys.platform == "win32" else
+            "os.symlink(%r, os.path.join(path, 'Linked'), target_is_directory=True)") \
+        % str(shared)
+    _hooked(repo["main"], cow=False)
+    (repo["main"] / "hook.py").write_text(HOOK + link + "\n", encoding="utf-8")
+    first = _wc(repo)
+    assert os.path.lexists(Path(first["worktree"]) / "Linked")
+    tip = _done(repo, first["worktree"], "b.txt")
+    (shared / "built.obj").write_text("o", encoding="utf-8")  # a build wrote there
+    out = _wc(repo, issue="s2", sha=tip)
+    wt = Path(out["worktree"])
+    assert os.path.lexists(wt / "Linked") and (wt / "Linked" / "built.obj").is_file()
+    assert (shared / "engine.bin").is_file() and (shared / "built.obj").is_file()
+    assert out["cleaned"] == 0
+
+
 def test_a_non_worker_checkout_never_takes_over_the_fixed_one(repo):
     fixed = _wc(repo)
     with pytest.raises(milestone.MilestoneError):
