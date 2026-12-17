@@ -4727,7 +4727,9 @@ async def h_daemon_shutdown(request: web.Request) -> web.Response:
     try: the immediate path stays for the operator's own CLI and the web UI.
     An agent session has no authority to call this (or ``restart`` below)
     regardless -- the CLI's approval gate (``restart_gate``) is the one door
-    a session's restart goes through, and ``stop`` has none.
+    a session's restart goes through, and the CLI refuses a session's
+    ``stop`` and ``start`` outright (``cli_sessions._session_refusal``,
+    claunch-5hjjt). This handler still accepts any caller with the token.
     """
     body = await _json_body(request)
     mode = body.get("mode") or "stop"

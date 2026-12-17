@@ -123,6 +123,44 @@ def _cflow_inputs(args: argparse.Namespace) -> Tuple[Optional[dict], Optional[st
     return out, None
 
 
+TASK_FILE_HELP = (
+    "read the opening instruction from PATH ('-' reads stdin) instead of "
+    "--task. Use this for any task text that holds backticks, $ or quotes: "
+    "a shell runs `...` and $(...) inside a double-quoted --task argument "
+    "as commands before claunch starts (claunch-5hjjt)"
+)
+
+
+def _task_from_file(args: argparse.Namespace) -> Tuple[Optional[str], Optional[str]]:
+    """``(task, error)`` from ``--task-file``; ``(None, None)`` when not given.
+
+    The file (or stdin for ``-``) carries the text past the shell: a task
+    passed as ``--task "..."`` has its backtick spans executed by the shell
+    as command substitutions, which is how a task that quoted
+    ``claunch daemon stop`` as a prohibition stopped the daemon
+    (claunch-5hjjt).
+    """
+    path = getattr(args, "task_file", None)
+    if not path:
+        return None, None
+    if getattr(args, "task", None):
+        return None, "--task and --task-file cannot be combined; give one"
+    try:
+        if path == "-":
+            raw = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") \
+                else sys.stdin.read().encode("utf-8")
+            text = raw.decode("utf-8")
+        else:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+    except (OSError, ValueError) as exc:
+        return None, f"--task-file {path}: {exc}"
+    text = text.lstrip("\ufeff").strip()
+    if not text:
+        return None, f"--task-file {path}: the task text is empty"
+    return text, None
+
+
 def _cmd_new_session(args: argparse.Namespace) -> int:
     inside = os.environ.get("CLAUNCH_SESSION") or ""
     if inside and not args.detached:
@@ -642,6 +680,12 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
     it is the person the parent picker exists for -- an agent has its parent
     in ``$CLAUNCH_SESSION`` and needs no list to pick from.
     """
+    task, bad = _task_from_file(args)
+    if bad:
+        print(f"error: {bad}", file=sys.stderr)
+        return 1
+    if task is not None:
+        args.task = task
     if getattr(args, "wizard", False) and not _run_wizard(args, spawn=True):
         return 1
     if getattr(args, "harness", None):
@@ -2399,6 +2443,26 @@ def _restart_must_run_detached() -> bool:
     return _detach_supported() and bool(os.environ.get(CLI_TAB_ENV))
 
 
+def _session_refusal(action: str) -> Optional[str]:
+    """Why ``daemon start``/``stop`` does not run in a managed session, or None.
+
+    ``stop`` had no check: a session's shell ran it at once, and on
+    2026-12-17 a shell command substitution inside a ``claunch spawn --task``
+    argument did exactly that and took 37 sessions down (claunch-5hjjt).
+    ``start`` is refused with it so that a session never decides when a
+    daemon the operator stopped comes back. Like the restart refusal this
+    reads ``CLAUNCH_SESSION`` only: the operator's own shell has no such
+    variable and keeps the immediate path.
+    """
+    session = os.environ.get("CLAUNCH_SESSION")
+    if not session:
+        return None
+    done = "started" if action == "start" else "stopped"
+    return (f"error: daemon {action} cannot run inside a managed session "
+            f"({session}); nothing was {done}. It is the operator's command: "
+            f"ask the user to run it from an external terminal.")
+
+
 def _restart_refusal(args: argparse.Namespace) -> Optional[str]:
     """Why this restart cannot do what it was asked, or None to go ahead.
 
@@ -2578,6 +2642,11 @@ def _confirm_all_restart_modes() -> bool:
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
     action = args.action
+    if action in ("start", "stop"):
+        refusal = _session_refusal(action)
+        if refusal is not None:
+            print(refusal, file=sys.stderr)
+            return RESTART_REFUSED
     if action in ("start", "restart"):
         _report_compact_problems()
     if action == "start":
@@ -4146,6 +4215,8 @@ def register(sub) -> None:
     p_spawn.add_argument("--input", action="append", metavar="NAME=VALUE", help=INPUT_HELP)
     p_spawn.add_argument("--inputs-file", metavar="PATH", help=INPUTS_FILE_HELP)
     p_spawn.add_argument("--task", help="opening instruction typed into the child")
+    p_spawn.add_argument("--task-file", metavar="PATH", dest="task_file",
+                         help=TASK_FILE_HELP)
     s_issue = p_spawn.add_mutually_exclusive_group()
     s_issue.add_argument("--issue", metavar="ID", help=ISSUE_HELP)
     s_issue.add_argument(
@@ -4779,10 +4850,21 @@ def register(sub) -> None:
                         "the web UI (unanswered, it counts as approved after "
                         "its timeout)."
                         if action == "restart"
-                        else "It is not gated: from inside a managed session "
-                        "it stops the daemon at once, so an agent must not "
-                        "run it at all."
+                        else "Run from inside a managed session "
+                        "(CLAUNCH_SESSION set) it is refused and stops "
+                        "nothing."
                     )
+                ),
+            )
+        elif action == "start":
+            p = dsub.add_parser(
+                action,
+                help="start the daemon (operator command -- refused inside "
+                     "a managed session)",
+                description=(
+                    "Start the daemon if none is running. This is an "
+                    "operator's command: run from inside a managed session "
+                    "(CLAUNCH_SESSION set) it is refused and starts nothing."
                 ),
             )
         else:

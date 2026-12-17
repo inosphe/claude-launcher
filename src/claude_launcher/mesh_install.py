@@ -249,6 +249,17 @@ yours to carry out, with `spawn`.
   what it runs. Give it a `role` from this mesh's vocabulary (`claunch mesh
   roles MESH`) and a `task` that says what it is for; a child that has to ask
   what it exists for has already cost you a turn.
+- **A task longer than one plain sentence does not go in `--task "..."`.**
+  Inside double quotes the shell runs every backtick span and `$(...)` as a
+  command *before* `claunch` starts, so a task that quotes a command runs
+  it. A task that listed the daemon stop command as something the child must
+  not run stopped the daemon and every session on it (claunch-5hjjt). Pass
+  such a task through the MCP `spawn` tool (its `task` field never reaches a
+  shell), or write it to a file under `$CLAUNCH_SCRATCH` with your file tool
+  and pass `claunch spawn --role ROLE --task-file PATH` (`-` reads stdin, for
+  a heredoc whose delimiter is quoted: `<<'EOF'`). The same holds for
+  `--issue-text`, `--context` and `claunch mesh send`: text with backticks
+  goes through a file, stdin or an MCP tool, not a double-quoted argument.
 - **Name the child's `model`: `large`, `medium` or `small`.** `large` for code
   changes and multi-step work, `medium` for somewhat hard tasks, `small` for
   lookups and light chores. A spawn with no

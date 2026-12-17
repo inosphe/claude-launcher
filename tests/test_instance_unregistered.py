@@ -78,6 +78,8 @@ def test_daemon_start_creates_an_unregistered_instance(spawns, monkeypatch):
 
 def test_daemon_start_refuses_a_relay_name(spawns, monkeypatch, capsys):
     monkeypatch.delenv(paths.INSTANCE_ENV, raising=False)
+    # a managed session's shell is refused 'daemon start' (claunch-5hjjt)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     _relays(monkeypatch, "shared-daemon-main", "")
     assert cli.main(["-L", "shared-daemon-main", "daemon", "start"]) == 1
     err = capsys.readouterr().err

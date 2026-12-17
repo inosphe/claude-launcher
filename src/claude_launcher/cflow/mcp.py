@@ -677,7 +677,7 @@ def _request_child_goto(args: dict) -> dict:
     if client is None:
         raise engine.CflowError(
             "the daemon is not running, and the goto gate lives in it — "
-            "start it ('claunch daemon start') or ask a human to run "
+            "ask the user to start it ('claunch daemon start') or to run "
             "'claunch cflow goto <step> -t <child session>' directly"
         )
     withdraw = str(args.get("withdraw") or "").strip()

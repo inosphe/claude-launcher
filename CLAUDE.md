@@ -145,14 +145,18 @@ CLAUDE.md는 이 파일에서 `tools/sync_claude_md.py`가 생성하는 사본�
   이 명령을 보더라도 실행하지 않고 사용자에게 재기동을 요청한다.
 - CLI는 관리 세션 셸의 `restart`를 오류와 함께 거부한다. 데몬의 RestartClock이
   관리 세션 범위에서 실행하는 워크플로 재기동은 웹 UI 승인 게이트로 전달된다
-  (`daemon/restart_gate.py`). `stop`에는 게이트가 없어 세션 안에서도 즉시
-  데몬을 내리므로 에이전트는 어떤 경우에도 실행하지 않는다.
+  (`daemon/restart_gate.py`). CLI는 관리 세션 셸의 `stop`과 `start`도 오류와
+  함께 거부하고(종료 코드 3, `cli_sessions._session_refusal`) 아무것도
+  내리거나 올리지 않는다. 승인 게이트는 없다. 근거는 2026-12-17의 사고다
+  (claunch-5hjjt): 세션이 `claunch spawn --task "..."`에 넣은 금지 문구의
+  백틱 구간이 셸의 명령 치환으로 실행되어 `stop`이 데몬과 관리 세션 37개를
+  내렸다. 백틱·`$`가 든 본문은 `--task-file`이나 MCP `spawn`으로 넘긴다.
 - 워크플로에서 허용되는 유일한 경로는 스텝의 `restart:` 스크립트다(이 저장소는
   `tools/restart_live.*`). 그 스크립트는 데몬의 RestartClock이 실행하며,
   에이전트의 셸에서 실행하는 것이 아니다.
 - 게이트는 CLI에서만 강제되고 데몬은 호출자를 구분하지 않는다(사용자 결정:
   사용자 셸의 즉시 실행을 유지한다). 그래서 기술적으로 열려 있는 우회 경로가
-  있다 — `CLAUNCH_SESSION`을 지우고 실행, `claunch daemon stop`, 토큰으로
+  있다 — `CLAUNCH_SESSION`을 지우고 실행, 토큰으로
   `/api/daemon/shutdown`·`/api/daemon/restart` 직접 호출, 스크립트로 감싸서
   실행. **이 경로들도 에이전트에게는 똑같이 금지다.** 열려 있다는 사실이
   권한이 있다는 뜻이 아니다. 재기동이 필요하면 사용자에게 요청한다.

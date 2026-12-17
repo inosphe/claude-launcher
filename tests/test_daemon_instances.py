@@ -110,6 +110,47 @@ def test_restart_all_is_refused_inside_a_managed_session(home, capsys,
     assert "skipped" not in captured.out
 
 
+@pytest.mark.parametrize("action,done", [("stop", "stopped"), ("start", "started")])
+def test_stop_and_start_are_refused_inside_a_managed_session(
+        home, capsys, monkeypatch, action, done):
+    """A session's shell neither stops nor starts the daemon (claunch-5hjjt):
+    a backtick span in a ``claunch spawn --task "..."`` argument ran
+    ``claunch daemon stop`` as a command substitution and took the daemon
+    and 37 sessions down. The refusal comes before the client is touched and
+    before the stop is recorded as a request."""
+    from claude_launcher import cli, cli_sessions, daemon_client, restart_notice
+
+    monkeypatch.setenv("CLAUNCH_SESSION", "s-test")
+    reached = []
+    for name in ("stop", "connect", "connect_or_start"):
+        monkeypatch.setattr(daemon_client, name,
+                            lambda *a, _n=name, **k: reached.append(_n))
+    monkeypatch.setattr(restart_notice, "record_request_from_env",
+                        lambda *a, **k: reached.append("record"))
+
+    assert cli.main(["daemon", action]) == cli_sessions.RESTART_REFUSED
+    err = capsys.readouterr().err
+    assert f"daemon {action} cannot run inside a managed session" in err
+    assert f"nothing was {done}" in err and "s-test" in err
+    assert reached == []
+
+
+def test_stop_and_start_run_from_the_operators_shell(home, capsys, monkeypatch):
+    """The other side: with no CLAUNCH_SESSION the immediate path stays."""
+    from claude_launcher import cli, daemon_client, restart_notice
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.setattr(daemon_client, "stop", lambda *a, **k: True)
+    monkeypatch.setattr(daemon_client, "connect", lambda *a, **k: object())
+    monkeypatch.setattr(restart_notice, "record_request_from_env",
+                        lambda *a, **k: None)
+
+    assert cli.main(["daemon", "stop"]) == 0
+    assert cli.main(["daemon", "start"]) == 0
+    out = capsys.readouterr().out
+    assert "daemon stopped" in out and "daemon is already running" in out
+
+
 def test_cli_rejects_bad_instance_flag(home, monkeypatch, capsys):
     monkeypatch.setenv(paths.INSTANCE_ENV, "placeholder")  # so teardown restores
     assert cli.main(["-L", "bad/name", "daemon", "status"]) == 2

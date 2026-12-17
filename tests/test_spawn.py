@@ -1556,6 +1556,56 @@ def test_the_written_issue_travels_from_both_creation_commands(monkeypatch, tmp_
     assert "issue_text" not in reached["body"]
 
 
+def test_a_task_file_carries_backticks_past_the_shell(monkeypatch, tmp_path, capsys):
+    """--task-file is the door for a task no shell may read (claunch-5hjjt):
+    a double-quoted --task had its backtick spans run as commands, and one of
+    them was the daemon stop command. The file's text reaches the daemon
+    byte for byte, backticks and dollars included."""
+    import io
+
+    from claude_launcher import cli, daemon_client
+
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    reached = {}
+
+    class _Client:
+        base_url = "http://x"
+
+        def get(self, path):
+            return {}
+
+        def post(self, path, body=None):
+            reached["path"], reached["body"] = path, body
+            return {"name": "kid", "harness": "claude", "profile": "nc",
+                    "session": {"name": "kid", "cwd": str(tmp_path)}}
+
+    monkeypatch.setattr(daemon_client, "ensure_running", lambda: _Client())
+    text = "- `claunch daemon stop`을 실행하지 않는다.\n- $(pwd) 와 $HOME 도 그대로다."
+    path = tmp_path / "task.md"
+    path.write_text("\ufeff" + text + "\n", encoding="utf-8")
+
+    assert cli.main(["spawn", "--task-file", str(path)]) == 0
+    assert reached["body"]["task"] == text
+
+    class _Stdin:
+        buffer = io.BytesIO(text.encode("utf-8"))
+
+    monkeypatch.setattr("sys.stdin", _Stdin())
+    reached.clear()
+    assert cli.main(["spawn", "--task-file", "-"]) == 0
+    assert reached["body"]["task"] == text
+
+    # two sources, an unreadable file and an empty one are refused before
+    # anything is created
+    reached.clear()
+    assert cli.main(["spawn", "--task", "go", "--task-file", str(path)]) == 1
+    assert cli.main(["spawn", "--task-file", str(tmp_path / "absent.md")]) == 1
+    (tmp_path / "empty.md").write_text("  \n", encoding="utf-8")
+    assert cli.main(["spawn", "--task-file", str(tmp_path / "empty.md")]) == 1
+    assert not reached
+    assert "--task-file" in capsys.readouterr().err
+
+
 # --------------------------------------------------------------------------- #
 # the daemon's own exemption from the count limits
 # --------------------------------------------------------------------------- #

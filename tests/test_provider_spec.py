@@ -896,6 +896,8 @@ def test_daemon_start_prints_the_problems(home, capsys, monkeypatch):
     store.update(lambda doc: doc.update({"template": {"auto_compact_at": 400_000}}))
     _profile_on("work", "small")
     monkeypatch.setattr(daemon_client, "connect", lambda *a, **k: object())
+    # a managed session's shell is refused 'daemon start' (claunch-5hjjt)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     assert cli_main(["daemon", "start"]) == 0
     err = capsys.readouterr().err
     assert "error: profile 'work': auto_compact_at 400000" in err
