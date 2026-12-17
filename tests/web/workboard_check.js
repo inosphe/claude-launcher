@@ -208,4 +208,104 @@ assert.strictEqual(scyc.bands.length, 1);
 const hotNode = page.nodeClass({ kind: 'gate', needs_user: true, interested: true }, false);
 assert.match(hotNode, /\bhot\b/);
 
+// ---- dependency flattening ------------------------------------------------
+// a transitive dependency is dropped and a linear chain becomes one edge
+const chainRow = {
+  id: 'r-1', kind: 'epic', issue_id: 'r-1', title: 'root', issue: { id: 'r-1', updated_at: 1 },
+  issue_edges: [
+    { from: 'a', to: 'r-1', type: 'parent-child' },
+    { from: 'b', to: 'r-1', type: 'parent-child' },
+    { from: 'c', to: 'r-1', type: 'parent-child' },
+    { from: 'a', to: 'b', type: 'blocks' },
+    { from: 'b', to: 'c', type: 'blocks' },
+    { from: 'a', to: 'c', type: 'blocks' },
+  ],
+  events: [
+    ev({ id: 'issue:a', kind: 'issue', issue_id: 'a', parent_issue: 'r-1', at: 2 }),
+    ev({ id: 'issue:b', kind: 'issue', issue_id: 'b', parent_issue: 'r-1', at: 3 }),
+    ev({ id: 'issue:c', kind: 'issue', issue_id: 'c', parent_issue: 'r-1', at: 4 }),
+  ],
+};
+const cl = page.layoutRow(chainRow);
+const deps = cl.edges.filter(e => e.type === 'dep');
+assert.strictEqual(deps.length, 1);
+assert.strictEqual(deps[0].from, 'issue:a');
+assert.strictEqual(deps[0].to, 'issue:c');
+assert.deepStrictEqual(Array.from(deps[0].via), ['issue:b']);
+assert.ok(deps[0].chain);
+assert.strictEqual(cl.edges.filter(e => e.type === 'parent').length, 3);
+
+// a pair joined by two relation kinds draws one line (the higher-ranked type)
+const dupRow = {
+  id: 'd-1', kind: 'issue', issue_id: 'd-1', title: 'root', issue: { id: 'd-1', updated_at: 1 },
+  issue_edges: [],
+  events: [
+    ev({ id: 'issue:x', kind: 'issue', issue_id: 'x', parent_issue: 'd-1', at: 2,
+         assignee: 'w', sessions: ['w'] }),
+    ev({ id: 'session:w', kind: 'session', session: 'w', issues: ['x'], at: 3 }),
+  ],
+};
+const dl = page.layoutRow(dupRow);
+const pairEdges = dl.edges.filter(e => e.from === 'issue:x' && e.to === 'session:w');
+assert.strictEqual(pairEdges.length, 1);
+
+// ---- orthogonal rounded routing ------------------------------------------
+const routed = page.routeEdges(lay);
+assert.strictEqual(routed.length, lay.edges.length);
+const verticalXs = [];
+for (const e of routed) {
+  assert.ok(e.d.length > 0, e.from);
+  assert.doesNotMatch(e.d, /C/, 'no bezier curves');
+  assert.ok(e.hops.length >= 1);
+  for (const hop of e.hops) {
+    assert.ok(hop.length >= 2);
+    for (let i = 1; i < hop.length; i++) {
+      const a = hop[i - 1], b = hop[i];
+      const sameX = Math.abs(a.x - b.x) < 0.01;
+      const sameY = Math.abs(a.y - b.y) < 0.01;
+      assert.ok(sameX || sameY, `segment not axis-aligned in ${e.from} -> ${e.to}`);
+      if (sameX && !sameY) verticalXs.push(a.x);
+    }
+  }
+}
+// rounded corners: every multi-segment hop carries a quadratic corner
+const multi = routed.find(e => e.hops.some(h => h.length > 2));
+assert.ok(multi && /Q/.test(multi.d));
+// each vertical track has its own x: no two vertical segments overlap
+assert.strictEqual(new Set(verticalXs).size, verticalXs.length);
+// a long edge (many columns / long Manhattan span) turns on a vertical track
+// near the middle of its span, inside a column corridor (never over a node)
+const longLayout = {
+  root: 'epic:f-1', rootBand: 'band:f-1', columns: 8,
+  bands: [{ key: 'band:f-1', nodes: [] }, { key: 'band:session:w', nodes: [] }],
+  nodes: [
+    { key: 'epic:f-1', col: 0, band: 'band:f-1' },
+    { key: 'session:w', col: 7, band: 'band:session:w' },
+  ],
+  edges: [{ from: 'epic:f-1', to: 'session:w', type: 'works' }],
+};
+const fr = page.routeEdges(longLayout)[0];
+assert.strictEqual(fr.hops[0].length, 4, 'a long edge is routed H-V-H');
+const fx = fr.hops[0][1].x;
+assert.strictEqual(fr.hops[0][2].x, fx);
+const midCorridor = 3;   // floor((0 + 6) / 2)
+const corridorLeft = page.GUTTER + midCorridor * page.COL_W + page.NODE_W;
+assert.ok(fx >= corridorLeft && fx <= corridorLeft + 24 + 0.01,
+  `vertical track ${fx} is not in the middle corridor`);
+
+// a short edge turns near its source column
+const shortLayout = {
+  ...longLayout,
+  nodes: [
+    { key: 'epic:f-1', col: 0, band: 'band:f-1' },
+    { key: 'session:w', col: 1, band: 'band:session:w' },
+  ],
+  edges: [{ from: 'epic:f-1', to: 'session:w', type: 'works' }],
+};
+const sr = page.routeEdges(shortLayout)[0];
+const sx = sr.hops[0][1].x;
+const srcCorridor = page.GUTTER + page.NODE_W;
+assert.ok(sx >= srcCorridor && sx <= srcCorridor + 24 + 0.01,
+  `a short edge turns next to its source (${sx})`);
+
 console.log('workboard_check: ok');
