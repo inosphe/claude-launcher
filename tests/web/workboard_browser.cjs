@@ -173,14 +173,14 @@ const BOARD = {
     assert.equal(byKey["epic:c-1"].left, Math.min(...nodes.map(n => n.left)));
     assert.ok(byKey["pin:s1:c-1"].left > byKey["gate:g"].left);
     assert.ok(byKey["gate:g"].left > byKey["session:s1"].left);
-    // bands by related work: the issue branch holds its issue, sessions and attachments
+    // bands by flow: the session lineage holds its issue, sessions and attachments
     assert.equal(byKey["epic:c-1"].band, "band:c-1");
     for (const k of ["issue:c-2", "session:s1", "session:s1-a", "gate:g", "nudge:n",
                      "plan:s1", "thread:th-abcdef", "message:msg-1", "pin:s1:c-1"]) {
-      assert.equal(byKey[k].band, "band:c-2", k);
+      assert.equal(byKey[k].band, "band:session:s1", k);
     }
     const bandKeys = await first.locator(".wb-band").evaluateAll(els => els.map(e => e.dataset.band));
-    assert.deepEqual(bandKeys, ["band:c-1", "band:c-2"]);
+    assert.deepEqual(bandKeys, ["band:c-1", "band:session:s1"]);
     const edgeClasses = await first.locator("svg.wb-edges path.wb-edge")
       .evaluateAll(els => els.map(e => e.getAttribute("class")));
     for (const want of ["e-parent", "e-works", "e-spawn", "e-attach"]) {
