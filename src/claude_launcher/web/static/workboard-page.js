@@ -1295,7 +1295,6 @@ globalThis.WorkboardPage = (() => {
     flow.addEventListener("pointerdown", (ev) => {
       if (ev.pointerType === "touch" || ev.button !== 0) return;
       drag = { x: ev.clientX, left: flow.scrollLeft, moved: false, id: ev.pointerId };
-      try { flow.setPointerCapture(ev.pointerId); } catch { /* not capturable */ }
     });
     flow.addEventListener("pointermove", (ev) => {
       if (!drag || ev.pointerId !== drag.id) return;
@@ -1303,6 +1302,10 @@ globalThis.WorkboardPage = (() => {
       if (!drag.moved && Math.abs(dx) > 4) {
         drag.moved = true;
         flow.classList.add("dragging");
+        /* Capture only once a drag starts: capturing on pointerdown retargets
+           the following click to the canvas, so a plain click never reaches
+           the node button underneath. */
+        try { flow.setPointerCapture(ev.pointerId); } catch { /* not capturable */ }
       }
       if (drag.moved) {
         flow.scrollLeft = drag.left - dx;
