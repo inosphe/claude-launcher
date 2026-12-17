@@ -118,7 +118,8 @@ def test_stop_and_start_are_refused_inside_a_managed_session(
     ``claunch daemon stop`` as a command substitution and took the daemon
     and 37 sessions down. The refusal comes before the client is touched and
     before the stop is recorded as a request."""
-    from claude_launcher import cli, cli_sessions, daemon_client, restart_notice
+    from claude_launcher import cli, cli_sessions, daemon_client
+    from claude_launcher.daemon import restart_notice
 
     monkeypatch.setenv("CLAUNCH_SESSION", "s-test")
     reached = []
@@ -137,7 +138,8 @@ def test_stop_and_start_are_refused_inside_a_managed_session(
 
 def test_stop_and_start_run_from_the_operators_shell(home, capsys, monkeypatch):
     """The other side: with no CLAUNCH_SESSION the immediate path stays."""
-    from claude_launcher import cli, daemon_client, restart_notice
+    from claude_launcher import cli, daemon_client
+    from claude_launcher.daemon import restart_notice
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     monkeypatch.setattr(daemon_client, "stop", lambda *a, **k: True)
