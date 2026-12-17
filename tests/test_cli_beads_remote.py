@@ -297,3 +297,84 @@ def test_the_route_refuses_a_local_board_and_a_policy_refused_call(tmp_path):
     board = _Board("other-host")
     _route(board, refused)
     assert board.calls == []
+
+
+class _Clock:
+    """``time`` as ``cli_beads`` sees it: sleeping advances the clock, and
+    each sleep is recorded."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps: list = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.now += s
+
+
+def _looks(monkeypatch, states, clock, *, client):
+    """``connect_with_diagnosis`` answering ``states`` in turn (the last one
+    repeats); each look costs the 3s observation it stands for."""
+    seen: list = []
+
+    def connect(**kw):
+        state = states[min(len(seen), len(states) - 1)]
+        seen.append(state)
+        clock.now += 3.0
+        if state == daemon_client.SERVING:
+            return client, {"state": state}
+        return None, {"state": state, "pid": 7, "probes": 3, "budget": 3.0}
+
+    monkeypatch.setattr(daemon_client, "connect_with_diagnosis", connect)
+    monkeypatch.setattr(cli_beads, "time", clock)
+    return seen
+
+
+def test_an_unresponsive_daemon_is_looked_at_again_before_the_call_fails(
+        remote_board, monkeypatch, capsys):
+    """claunch-apdqo: one 3s observation of a busy daemon failed two milestone
+    integrates. Nothing was sent yet, so the connect is tried again."""
+    clock = _Clock()
+    seen = _looks(monkeypatch, [daemon_client.UNRESPONSIVE, daemon_client.UNRESPONSIVE,
+                                daemon_client.SERVING], clock, client=remote_board["client"])
+    assert cli_beads.run(["update", "sz-1", "--status", "open"],
+                         cwd=str(remote_board["root"])) == 0
+    assert len(seen) == 3
+    assert clock.sleeps == list(cli_beads.REMOTE_RECONNECT_BACKOFF[:2])
+    assert len(remote_board["client"].posts) == 1, "the call was sent more than once"
+
+
+def test_an_absent_daemon_fails_at_once(remote_board, monkeypatch):
+    clock = _Clock()
+    seen = _looks(monkeypatch, [daemon_client.NOT_RUNNING], clock,
+                  client=remote_board["client"])
+    with pytest.raises(cli_beads.BeadsError, match="daemon is not running") as err:
+        cli_beads.run(["show", "sz-1"], cwd=str(remote_board["root"]))
+    assert len(seen) == 1 and clock.sleeps == []
+    assert "connect tried" not in str(err.value)
+
+
+def test_a_daemon_that_stays_unresponsive_fails_once_the_budget_is_spent(
+        remote_board, monkeypatch):
+    clock = _Clock()
+    seen = _looks(monkeypatch, [daemon_client.UNRESPONSIVE], clock,
+                  client=remote_board["client"])
+    with pytest.raises(cli_beads.BeadsError, match="daemon did not answer") as err:
+        cli_beads.run(["show", "sz-1"], cwd=str(remote_board["root"]))
+    assert clock.now <= cli_beads.REMOTE_RECONNECT_BUDGET + 3.0
+    assert f"connect tried {len(seen)} times" in str(err.value)
+    assert len(seen) > 1
+    assert remote_board["client"].posts == [] and remote_board["launched"] == []
+
+
+def test_a_call_that_failed_after_it_was_sent_is_not_retried(remote_board, monkeypatch):
+    """The POST may have written on the host; only the connect is retried."""
+    clock = _Clock()
+    remote_board["client"].error = "timed out"
+    _looks(monkeypatch, [daemon_client.SERVING], clock, client=remote_board["client"])
+    with pytest.raises(cli_beads.BeadsError, match="timed out"):
+        cli_beads.run(["update", "sz-1", "--status", "open"], cwd=str(remote_board["root"]))
+    assert len(remote_board["client"].posts) == 1 and clock.sleeps == []
