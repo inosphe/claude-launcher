@@ -22,7 +22,9 @@
      the page says so, reads the block again (the CLI's value shows), keeps
      the unsaved choice, and the next save goes through with both values;
    - a value out of range is refused in the page, nothing sent;
-   - the re-nudge interval saves through /api/reduce-settings;
+   - the re-nudge interval saves through /api/reduce-settings; the cflow v2
+     reply schema is a select row offering v2/v3, showing the default v2, and
+     saving only its own key;
    - the thread tool and limit cards (claunch-2ybw3.16) sit between the
      reduction card and notice delivery, each row shows its current value,
      default, description and when a save applies, and a save sends only
@@ -120,7 +122,7 @@ const doc = () => ({
 
 const REDUCE_DEFAULTS = {
   session_reminder_reduce: false, session_reminder_full_every: 8,
-  flow_reply_reduce: false, flow_reply_full_every: 8,
+  flow_reply_reduce: false, flow_reply_full_every: 8, flow_reply_schema: 'v2',
   'compaction.hook': true, 'compaction.pty': true, 'compaction.ctxsize': true,
   'compaction.ctx_drop': 0.3, 'compaction.ctx_cooltime': 300, 'compaction.measure': false,
   cflow2_renudge_interval: 600,
@@ -373,6 +375,20 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction(() => document.querySelector('input[data-setting="cflow2_renudge_interval"]')?.value === '900', null, POLL);
     const rput = calls.filter((c) => c.path === '/api/reduce-settings').at(-1);
     assert.deepEqual(rput.body, { values: { cflow2_renudge_interval: 900 } });
+
+    // ---- the cflow v2 reply schema select (claunch-kj99i.2) ----
+    const schemaSelect = view.locator('select[data-setting="flow_reply_schema"]');
+    const schemaRow = view.locator('.reduce-settings-row').filter({ has: schemaSelect });
+    assert.equal(await schemaSelect.inputValue(), 'v2', 'the reply schema shows its saved value');
+    assert.deepEqual(await schemaSelect.locator('option').evaluateAll((os) => os.map((o) => o.value)),
+      ['v2', 'v3'], 'the reply schema offers v2 and v3');
+    assert.match(await schemaRow.textContent(), /\(default v2\)/, 'the reply schema names its default');
+    assert.match(await schemaRow.textContent(), /cflow v2 reply schema/, 'the reply schema row has a label');
+    await choose(schemaSelect, 'v3');
+    await page.waitForFunction(
+      () => document.querySelector('select[data-setting="flow_reply_schema"]')?.value === 'v3', null, POLL);
+    const sput = calls.filter((c) => c.path === '/api/reduce-settings').at(-1);
+    assert.deepEqual(sput.body, { values: { flow_reply_schema: 'v3' } }, 'the select saves only its key');
     await shot(page, 'sessionusage-desktop.png');
 
     // ---- phone width ----

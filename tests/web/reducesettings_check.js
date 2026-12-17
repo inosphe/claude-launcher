@@ -51,6 +51,8 @@ function all(n, out = []) {
 }
 const texts = (card) => card.children.filter((c) => c.tag === "p").map((c) => c.text);
 const input = (card, key) => all(card).find((n) => n.tag === "input" && n.dataset.setting === key);
+const select = (card, key) => all(card).find((n) => n.tag === "select" && n.dataset.setting === key);
+const control = (card, key) => input(card, key) || select(card, key);
 const saveBtn = (card, key) => all(card).find((n) => n.tag === "button" && n.dataset.setting === key);
 const rows = (card) => card.children.filter((c) => c.cls === "reduce-settings-row");
 function label(n) {
@@ -62,7 +64,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 
 const DEFAULTS = {
   session_reminder_reduce: false, session_reminder_full_every: 8,
-  flow_reply_reduce: false, flow_reply_full_every: 8,
+  flow_reply_reduce: false, flow_reply_full_every: 8, flow_reply_schema: "v2",
   "compaction.hook": true, "compaction.pty": true, "compaction.ctxsize": true,
   "compaction.ctx_drop": 0.3, "compaction.ctx_cooltime": 300.0, "compaction.measure": false,
   cflow2_renudge_interval: 600.0, cflow2_fork_queue_max: 600.0,
@@ -115,7 +117,7 @@ function build(answers) {
     const card = w.reduceSettingsCard();
     check("one row per key", rows(card).length === REDUCE_KEYS.length, rows(card).length);
     for (const key of REDUCE_KEYS) {
-      check(`an input for ${key}`, !!input(card, key));
+      check(`an input for ${key}`, !!control(card, key));
     }
     for (const key of [...Object.keys(THREAD_DEFAULTS), ...Object.keys(LIMIT_DEFAULTS)]) {
       check(`the reduction card leaves ${key} to its own card`, !input(card, key));
@@ -188,6 +190,49 @@ function build(answers) {
     fire(saveBtn(card, "flow_reply_full_every"), "click");
     await tick();
     check("flow_reply_full_every 0 is allowed", calls[1] && calls[1].body.values.flow_reply_full_every === 0, calls);
+  }
+
+  // --- the reply schema select row (claunch-kj99i.2) ----------------------
+  {
+    const { w } = build([answer({ flow_reply_schema: "v2" })]);
+    await w.refreshReduceSettings();
+    const card = w.reduceSettingsCard();
+    const sel = select(card, "flow_reply_schema");
+    check("a select control for flow_reply_schema", !!sel);
+    check("the select offers v2 and v3",
+          !!sel && JSON.stringify(sel.children.map((o) => o.value)) === JSON.stringify(["v2", "v3"]),
+          sel && sel.children.map((o) => o.value));
+    check("the select follows the saved value", !!sel && sel.value === "v2", sel && sel.value);
+    check("the select options carry their catalog text",
+          !!sel && sel.children[0].textContent === "v2 — current reply format"
+          && sel.children[1].textContent === "v3 — versioned envelope (cflow2.mcp.v3)",
+          sel && sel.children.map((o) => o.textContent));
+    const row = rows(card).find((r) => all(r).some((n) => n.dataset && n.dataset.setting === "flow_reply_schema"));
+    check("the select row names its default", !!row && label(row).includes("(default v2)"), row && label(row));
+    check("the select row carries its label", !!row && label(row).includes("cflow v2 reply schema"), row && label(row));
+    check("the select row has a note", !!row && row.children.some((c) => c.tag === "p" && c.text));
+    check("the select row says when it applies",
+          !!row && all(row).some((n) => n.dataset && n.dataset.applies === "flow_reply_schema"), row && label(row));
+  }
+
+  {
+    const { w, calls } = build([answer({}), answer({ flow_reply_schema: "v3" })]);
+    await w.refreshReduceSettings();
+    const card = w.reduceSettingsCard();
+    const sel = select(card, "flow_reply_schema");
+    sel.value = "v3";
+    fire(sel, "change");
+    await tick();
+    check("a select change sends PUT with that one key",
+          calls[1] && calls[1].method === "PUT" && calls[1].url === "/api/reduce-settings"
+          && JSON.stringify(calls[1].body) === JSON.stringify({ values: { flow_reply_schema: "v3" } }),
+          calls);
+    const after = w.reduceSettingsCard();
+    check("after the PUT the select shows the saved value",
+          select(after, "flow_reply_schema").value === "v3", select(after, "flow_reply_schema").value);
+    check("after the PUT the card says saved", texts(after).some((t) => t.startsWith("Saved.")), texts(after));
+    check("the other rows are still there after the select save",
+          !!input(after, "flow_reply_reduce") && !!input(after, "compaction.ctx_drop"));
   }
 
   {

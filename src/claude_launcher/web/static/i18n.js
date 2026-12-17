@@ -863,6 +863,22 @@
       en: "Applies: from the next claunch sessions run. No restart.",
       ko: "적용 시점: 다음 claunch sessions 실행부터 적용됩니다. 재기동은 필요 없습니다.",
     },
+    "settings.reduceSettings.label.flow_reply_schema": {
+      en: "cflow v2 reply schema",
+      ko: "cflow v2 응답 스키마",
+    },
+    "settings.reduceSettings.option.flow_reply_schema.v2": {
+      en: "v2 — current reply format",
+      ko: "v2 — 현재 응답 형식",
+    },
+    "settings.reduceSettings.option.flow_reply_schema.v3": {
+      en: "v3 — versioned envelope (cflow2.mcp.v3)",
+      ko: "v3 — 버전 봉투(cflow2.mcp.v3)",
+    },
+    "settings.reduceSettings.row.flow_reply_schema": {
+      en: "The reply format the cflow v2 flow_* tools return. v2: the current reply. v3: a versioned envelope with schema, run, scope, status, next, as_of and changed_since_reference, and a receipt with next for writes. Applies from the next flow_* call. No restart.",
+      ko: "cflow v2의 flow_* 도구가 돌려주는 응답 형식입니다. v2는 현재 응답을, v3는 schema·run·scope·status·next와 as_of·changed_since_reference를 싣는 버전 봉투와 쓰기 도구의 receipt·next를 돌려줍니다. 다음 flow_* 호출부터 적용되며 재기동은 필요 없습니다.",
+    },
     "settings.reduceSettings.row.thread_reply_brief": {
       en: "thread_* tools answer with only what the next step uses unless the call passes full. Off: the daemon's whole answer unless the call passes full: false.",
       ko: "thread_* 도구는 호출이 full을 지정하지 않으면 다음 단계에 쓰이는 값만 돌려줍니다. 끄면 호출이 full: false를 지정하지 않는 한 데몬의 전체 응답을 돌려줍니다.",
