@@ -138,13 +138,22 @@ def _cmd_integrate(args) -> int:
         worker_sha=args.worker_sha, base_sha=args.base_sha, test_cmd=test,
         scratch=os.environ.get("CLAUNCH_SCRATCH") or None, partial=args.partial,
         limit=args.limit, timeout=args.timeout, unverified=args.unverified,
-        worker_ref=args.worker_ref, verify=args.verify or (),
+        worker_ref=args.worker_ref, verify=args.verify or (), fixes=args.fixes or (),
         remote=args.remote or milestone._remote(planner))
     _emit(args, {"ok": out["result"] == "merged", **out},
           f"{args.scope}: {out['result']}"
           + (f" {out.get('merge')}" if out.get("merge") else "")
           + (f" ({out.get('why')})" if out.get("why") else ""))
     return 0 if out["result"] == "merged" else 1
+
+
+@_run
+def _cmd_deferred_clear(args) -> int:
+    board = _board(args)
+    out = milestone.deferred_clear(board, args.spec, args.job, by=args.by, why=args.why)
+    _emit(args, {"ok": True, **out},
+          f"{args.job}: cleared ({milestone.DEFERRED_CLEARED} on {out['issue']})")
+    return 0
 
 
 @_run
@@ -1366,8 +1375,19 @@ def register(sub) -> None:
                         "(repeatable): \"<what>::automation:<test>\", "
                         "\"<what>::dump:<command>\" or \"<what>::visual\"; written on "
                         "MILESTONE MERGED (claunch milestone verify list)")
+    s.add_argument("--fixes", action="append", default=[], metavar="JOB",
+                   help="this merge fixes the failed deferred build JOB (repeatable): "
+                        "with hold_merges on it merges while that failure holds the "
+                        "branch; an id that is no deferred build job is refused "
+                        "(claunch-8nhve)")
     s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
     s.add_argument("--timeout", type=int, default=3600)
+    s = verb("deferred-clear", _cmd_deferred_clear,
+             "a person lets go of a failed deferred build: its verdict moves to the job's "
+             "history and DEFERRED CLEARED goes on its issue (claunch-8nhve)")
+    s.add_argument("--job", required=True, help="the failed deferred build job")
+    s.add_argument("--by", required=True, help="who clears it (goes on the board)")
+    s.add_argument("--why", required=True, help="the grounds (goes on the board)")
     verb("awaiting-integrate", _cmd_awaiting_integrate,
          "one-off: put the awaiting-integrate label on every scope whose worker has "
          "reported and waits for integrate (candidate scopes)")

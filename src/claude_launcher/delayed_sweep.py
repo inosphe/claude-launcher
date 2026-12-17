@@ -16,7 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -41,6 +41,31 @@ TOOL_NAMES = ("cmd_run", "receipt_path", "is_green")
 #: with these words, so the two causes are told apart from every other skip.
 SCRIPT_MISSING = "sweep script missing"
 SCRIPT_UNUSABLE = "sweep script unusable"
+#: A job's kind (claunch-8nhve). ``sweep`` runs the repository's
+#: ``tools/sweep.py``; ``command`` runs one shell command in a checkout of the
+#: job's commit and takes its exit code as the verdict: 0 passed, anything
+#: else failed. A ``command`` job never ends ``skipped`` -- nothing is
+#: counted as passed without the command having passed -- and is never
+#: batched: each merge's command answers for that merge.
+KIND_SWEEP = "sweep"
+KIND_COMMAND = "command"
+KINDS = (KIND_SWEEP, KIND_COMMAND)
+#: A command job's timeout when it names none: the engine build's
+#: (``milestone.build``).
+COMMAND_TIMEOUT = 4 * 3600
+#: The board record a failed command job writes on its issue.
+DEFERRED_FAILED = "DEFERRED FAILED"
+#: How many trailing lines of a failed command's output go in ``detail``.
+COMMAND_TAIL = 20
+#: A command job whose long-lived checkout is busy (another job holds its
+#: lock) or dirty (uncommitted changes) goes back to wait this long. These
+#: waits are not attempts: they never count toward RETRY_LIMIT -- an hour's
+#: build in the checkout would otherwise park every job behind it ``stuck``.
+CHECKOUT_WAIT = 60.0
+CHECKOUT_BUSY = "checkout busy"
+CHECKOUT_DIRTY = "checkout dirty"
+#: A checkout dirty this long is told to the job's owner, once per wait.
+DIRTY_NOTICE_AFTER = 1800.0
 
 
 class ToolUnusable(ValueError):
@@ -369,7 +394,7 @@ def default_database():
 #: and the web API builds one per request — a poll that landed behind a slow
 #: writer waited for the lock and failed with ``database is locked``
 #: (claunch-flg0f.1).
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Queue:
@@ -440,7 +465,19 @@ class Queue:
                           ("browser_receipt", "TEXT"),
                           ("browser_detail", "TEXT NOT NULL DEFAULT ''"),
                           ("browser_started", "REAL NOT NULL DEFAULT 0"),
-                          ("browser_notified", "INTEGER NOT NULL DEFAULT 1")):
+                          ("browser_notified", "INTEGER NOT NULL DEFAULT 1"),
+                          # Version 2 (claunch-8nhve): the job's kind, a
+                          # command job's timeout in seconds (0: COMMAND_TIMEOUT)
+                          # and the long-lived checkout it runs in ('' : a
+                          # temporary worktree of its ref).
+                          ("kind", "TEXT NOT NULL DEFAULT 'sweep'"),
+                          ("timeout", "INTEGER NOT NULL DEFAULT 0"),
+                          ("checkout", "TEXT NOT NULL DEFAULT ''"),
+                          # When the job's checkout was first found dirty in
+                          # its current wait (0: not waiting on it), and
+                          # whether the owner was told (DIRTY_NOTICE_AFTER).
+                          ("dirty_since", "REAL NOT NULL DEFAULT 0"),
+                          ("dirty_notified", "INTEGER NOT NULL DEFAULT 0")):
             if name not in columns:
                 db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
         db.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
@@ -491,7 +528,14 @@ class Queue:
                        (ident, repo, common, sha, ref, issue, owner,
                         str(tool), sys.executable, command, origin,
                         max(time.time(), newest)))
-            row = dict(db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone())
+            got = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
+            if got is None:
+                # UNIQUE(common, sha) kept another kind's job of this commit.
+                other = db.execute("SELECT id,kind FROM jobs WHERE common=? AND sha=?",
+                                   (common, sha)).fetchone()
+                raise ValueError(f"{sha[:12]} already has a {other['kind'] if other else 'other'} "
+                                 f"job ({other['id'] if other else '?'}); one job per commit")
+            row = dict(got)
             if row["issue"] != issue:
                 raise ValueError("the merge already belongs to a different verification issue")
         self.prepare(ident)
@@ -502,6 +546,87 @@ class Queue:
             self.skip_for_script(ident, script_skip_detail(row["tool"]), "queued")
         row = self.get(ident)
         return {**row, "tool_warning": warning} if warning else row
+
+    def enqueue_command(self, repo, sha, issue, owner, command, timeout=0, checkout=""):
+        """Queue a ``command`` job for the merge ``sha`` (claunch-8nhve).
+
+        The same checks as :meth:`enqueue` -- a full SHA of a two-parent merge,
+        an owner session -- and the same immutable ref; no sweep script is
+        read. ``command`` runs through the shell in ``checkout`` (a long-lived
+        checkout, detached at ``sha`` for the run) or, when empty, in a
+        temporary worktree of the ref. One job per commit: a commit that
+        already has a job of another kind is refused, never shared. An
+        enqueue of the same commit and command again returns the job."""
+        from . import config
+        from .daemon import paths
+        command = str(command or "").strip()
+        if not command:
+            raise ValueError("a command job needs a command")
+        timeout = int(timeout or 0)
+        if timeout < 0:
+            raise ValueError("timeout must not be negative")
+        repo = str(Path(repo).resolve())
+        common = self.common(repo)
+        commit = git(repo, "rev-parse", f"{sha}^{{commit}}")
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or commit != sha:
+            raise ValueError("enqueue requires a full merge SHA")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner or ""):
+            raise ValueError("invalid owner session")
+        if len(git(repo, "show", "-s", "--format=%P", sha).split()) != 2:
+            raise ValueError("verification checkpoint must be a two-parent merge")
+        checkout = str(Path(checkout).resolve()) if checkout else ""
+        ident = hashlib.sha256((common + ":" + sha + ":command:" + command).encode()).hexdigest()[:24]
+        ref = f"refs/heads/delayed-sweep/{owner}/{sha}"
+        origin = json.dumps({"instance": paths.instance(),
+                             "home": str(config.launcher_home().resolve()),
+                             "base": str(paths.base_home().resolve()),
+                             "scratch": str(paths.session_scratch_dir(owner).resolve())})
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            other = db.execute("SELECT id,kind FROM jobs WHERE common=? AND sha=? AND id<>?",
+                               (common, sha, ident)).fetchone()
+            if other is not None:
+                raise ValueError(f"{sha[:12]} already has a {other['kind']} job ({other['id']}); "
+                                 "one job per commit")
+            newest = db.execute("SELECT MAX(created) FROM jobs").fetchone()[0] or 0
+            db.execute("INSERT OR IGNORE INTO jobs "
+                       "(id,repo,common,sha,ref,issue,owner,tool,python,command,origin,status,created,"
+                       "kind,timeout,checkout) "
+                       "VALUES (?,?,?,?,?,?,?,'',?,?,?,'pending',?,?,?,?)",
+                       (ident, repo, common, sha, ref, issue, owner, sys.executable, command,
+                        origin, max(time.time(), newest), KIND_COMMAND, timeout, checkout))
+            row = dict(db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone())
+            if row["issue"] != issue:
+                raise ValueError("the merge already belongs to a different verification issue")
+        self.prepare(ident)
+        return self.get(ident)
+
+    def command_jobs(self, repo):
+        """The ``command`` jobs of ``repo``'s repository, oldest first."""
+        common = self.common(repo)
+        with self.connect() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT * FROM jobs WHERE common=? AND kind=? ORDER BY created,rowid",
+                (common, KIND_COMMAND))]
+
+    def unresolved_failures(self, repo, head):
+        """Failed ``command`` jobs on ``head``'s history that nothing cleared.
+
+        A failure is cleared by a ``passed`` command job of the same command
+        on a descendant of its commit, or by a person withdrawing it
+        (``cancel --failed``, which leaves it ``cancelled``). ``stuck`` and
+        ``cancelled`` jobs have no failed verdict and hold nothing."""
+        jobs = self.command_jobs(repo)
+        passed = [j for j in jobs if j["status"] == "passed"]
+        out = []
+        for job in jobs:
+            if job["status"] != "failed" or not self.contains(repo, job["sha"], head):
+                continue
+            if any(p["command"] == job["command"] and self.contains(repo, job["sha"], p["sha"])
+                   for p in passed):
+                continue
+            out.append(job)
+        return out
 
     def skip_for_script(self, ident, detail, current):
         """End a ``current``-status job ``skipped`` because of its sweep script.
@@ -514,7 +639,7 @@ class Queue:
             db.execute("BEGIN IMMEDIATE")
             done = db.execute(
                 "UPDATE jobs SET status='skipped',detail=?,receipt=NULL,pid=0,started=0,"
-                "available=0,notified=1 WHERE id=? AND status=?",
+                "available=0,notified=1 WHERE id=? AND status=? AND kind='sweep'",
                 (detail, ident, current)).rowcount
             if done:
                 db.execute("UPDATE jobs SET status='skipped',detail=?,notified=1 "
@@ -528,7 +653,8 @@ class Queue:
         asks it (daemon/sweep_warning.py)."""
         with self.connect() as db:
             row = db.execute(
-                "SELECT * FROM jobs WHERE common=? AND status IN ('passed','failed','skipped','stuck') "
+                "SELECT * FROM jobs WHERE common=? AND kind='sweep' "
+                "AND status IN ('passed','failed','skipped','stuck') "
                 "ORDER BY created DESC, rowid DESC LIMIT 1", (common,)).fetchone()
         return dict(row) if row else None
 
@@ -840,8 +966,10 @@ class Queue:
         tips = []
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            # A command job answers for its own merge only: never batched.
             rows = db.execute("SELECT * FROM jobs WHERE status='queued' AND formed=0 AND priority<0 "
-                              "AND covered_by IS NULL ORDER BY created,rowid").fetchall()
+                              "AND covered_by IS NULL AND kind='sweep' "
+                              "ORDER BY created,rowid").fetchall()
             groups = {}
             for row in rows:
                 groups.setdefault(row["common"], []).append(row)
@@ -937,7 +1065,7 @@ class Queue:
             row = db.execute("""SELECT j.* FROM jobs j
                 WHERE j.status IN ('queued','retry') AND j.available<=?
                 AND (j.priority>=0 OR ?)
-                AND (j.formed=1 OR j.priority>=0 OR ?)
+                AND (j.formed=1 OR j.priority>=0 OR j.kind='command' OR ?)
                 ORDER BY j.priority DESC,j.created,j.rowid LIMIT 1""",
                 (time.time(), background and not background_running, not batch)).fetchone()
             if row is None:
@@ -989,6 +1117,9 @@ class Queue:
                 raise ValueError("unknown verification job")
             if row["status"] == "cancelled":
                 return  # a runner finishing after an operator cancel keeps the cancel
+            if status == "skipped" and row["kind"] == KIND_COMMAND:
+                # Nothing passes a command job but its command (claunch-8nhve).
+                raise ValueError("a command job is never skipped: it passes or fails on its exit code")
             failures = row["failures"] + (status == "retry")
             available = 0
             if status == "retry" and failures >= RETRY_LIMIT:
@@ -997,8 +1128,11 @@ class Queue:
             elif status == "retry":
                 available = time.time() + retry_delay(failures)
             db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,pid=0,started=0,available=?,"
-                       "notified=0,failures=? WHERE id=?",
+                       "notified=0,failures=?,dirty_since=0 WHERE id=?",
                        (status, receipt, detail, available, failures, ident))
+            if status == "passed" and row["kind"] == KIND_COMMAND:
+                # A passing command job is recorded only: nobody is told.
+                db.execute("UPDATE jobs SET notified=1 WHERE id=?", (ident,))
             if status in ("passed", "skipped"):
                 # The tip contains every merge it covers: their verdict is its verdict.
                 db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,notified=1 "
@@ -1023,6 +1157,41 @@ class Queue:
                 # The failure did not repeat on the same SHA.
                 db.execute("UPDATE jobs SET detail=? WHERE id=?",
                            ("remeasure passed; intermittent \u2014 the first failure is in history", ident))
+
+    def wait_checkout(self, ident, reason, detail, now=None):
+        """Send a running command job back to wait for its checkout.
+
+        ``reason`` is :data:`CHECKOUT_BUSY` or :data:`CHECKOUT_DIRTY`. Not an
+        attempt: ``failures`` stays and the job never reaches ``stuck`` this
+        way. A dirty wait keeps when it started (``dirty_since``), so the
+        daemon can tell the owner once it has lasted DIRTY_NOTICE_AFTER."""
+        if reason not in (CHECKOUT_BUSY, CHECKOUT_DIRTY):
+            raise ValueError("invalid checkout wait")
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status,dirty_since FROM jobs WHERE id=?", (ident,)).fetchone()
+            if row is None or row["status"] != "running":
+                return False
+            dirty = (row["dirty_since"] or now) if reason == CHECKOUT_DIRTY else 0
+            db.execute("UPDATE jobs SET status='retry',pid=0,started=0,available=?,detail=?,"
+                       "attempts=MAX(attempts-1,0),dirty_since=?,"
+                       "dirty_notified=CASE WHEN ?>0 THEN dirty_notified ELSE 0 END WHERE id=?",
+                       (now + CHECKOUT_WAIT, f"{reason}: {detail}", dirty, dirty, ident))
+        return True
+
+    def dirty_overdue(self, now=None):
+        """Command jobs waiting on a dirty checkout past DIRTY_NOTICE_AFTER
+        whose owner has not been told."""
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT * FROM jobs WHERE kind='command' AND status='retry' AND dirty_since>0 "
+                "AND dirty_notified=0 AND dirty_since<=?", (now - DIRTY_NOTICE_AFTER,))]
+
+    def dirty_notified_mark(self, ident):
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET dirty_notified=1 WHERE id=?", (ident,))
 
     def browser_begin(self, ident, now=None):
         """Mark ``ident``'s browser run started; False when another runs.
@@ -1502,6 +1671,171 @@ def run_browser(queue, ident, checkout, root, python, priority, runner=None):
                              f"exit {done.returncode}: " + " | ".join(lines[-5:]))
 
 
+def board_for(repo):
+    """The board a command job's failure is recorded on: ``repo``'s."""
+    from .milestone import CliBoard
+    return CliBoard(str(repo))
+
+
+def _kill_tree(proc):
+    """End ``proc`` and what it started (a shell's build, its compilers)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, check=False)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def run_command_in(command, cwd, log_path, timeout):
+    """Run ``command`` through the shell in ``cwd``, output to ``log_path``.
+
+    Answers ``(exit code, timed_out)``. On a timeout the command's whole
+    process tree is ended and the exit is 124."""
+    kw = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+          else {"start_new_session": True})
+    with open(log_path, "ab") as out:
+        out.write(f"$ {command}\n(cwd {cwd})\n".encode("utf-8"))
+        out.flush()
+        proc = subprocess.Popen(command, shell=True, cwd=str(cwd), stdout=out,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kw)
+        try:
+            return proc.wait(timeout=timeout), False
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            proc.wait()
+            out.write(f"\ntimed out after {timeout}s\n".encode("utf-8"))
+            return 124, True
+
+
+def _log_tail(path, lines=COMMAND_TAIL):
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-lines:])
+
+
+class CheckoutBusy(RuntimeError):
+    """Another command job holds the long-lived checkout."""
+
+
+@contextmanager
+def checkout_lock(path):
+    """Hold ``path``'s lock (one command job per checkout), or raise
+    :class:`CheckoutBusy` at once: the job is retried later."""
+    target = Path(path)
+    lock = target.parent / (".claunch-deferred-" + hashlib.sha256(
+        os.path.normcase(str(target)).encode()).hexdigest()[:16] + ".lock")
+    handle = open(lock, "a+b")
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise CheckoutBusy(f"another command job runs in {target}") from exc
+        try:
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        handle.close()
+
+
+def _record_failure(row, detail_line):
+    """``DEFERRED FAILED`` on the job's issue. A board that cannot be written
+    changes no verdict: the failure is in the queue and the owner is told."""
+    try:
+        board_for(row["repo"]).comment(row["issue"], detail_line)
+    except Exception as exc:  # noqa: BLE001 -- any board failure, logged
+        log.warning("delayed sweep %s: %s not recorded on %s: %s",
+                    row["id"], DEFERRED_FAILED, row["issue"], exc)
+
+
+def _run_command_job(queue, ident, row, root):
+    """A ``command`` job (claunch-8nhve): the command's exit code is the verdict.
+
+    With a ``checkout`` the command runs there, detached at the job's commit:
+    one job per checkout at a time, and a checkout with uncommitted changes
+    is not touched. Either way the job waits (:meth:`Queue.wait_checkout`),
+    which is no attempt and never makes it ``stuck``. Without one it runs in
+    a temporary worktree of the job's ref, removed afterwards. Anything that
+    keeps the command from starting is a retry; once it ran, it passed or
+    failed."""
+    from . import worktree as worktree_mod
+    log_path = root / "command.log"
+    timeout = int(row.get("timeout") or 0) or COMMAND_TIMEOUT
+    temporary: Optional[Path] = None
+    try:
+        if row.get("checkout"):
+            where = Path(row["checkout"])
+            if not where.is_dir():
+                raise ValueError(f"command checkout {where} does not exist")
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(checkout_lock(where))
+                except CheckoutBusy as exc:
+                    queue.wait_checkout(ident, CHECKOUT_BUSY, str(exc))
+                    return
+                if git(where, "status", "--porcelain", "--untracked-files=no"):
+                    queue.wait_checkout(ident, CHECKOUT_DIRTY,
+                                        f"{where} has uncommitted changes; left as it is")
+                    return
+                if git(where, "rev-parse", row["ref"]) != row["sha"]:
+                    raise ValueError("immutable checkpoint ref changed")
+                git(where, "checkout", "--quiet", "--detach", row["sha"])
+                code, timed_out = run_command_in(row["command"], where, log_path, timeout)
+        else:
+            repo_root = Path(worktree_mod.repo_root(row["repo"]) or row["repo"])
+            temporary = Path(worktree_mod.temp_path(repo_root, "ds")[0])
+            worktree_mod.create(repo_root, temporary.name, path=temporary, start=row["sha"],
+                                detach=True, plain=True, purpose=worktree_mod.PURPOSE_TEMP)
+            if git(temporary, "rev-parse", row["ref"]) != row["sha"]:
+                raise ValueError("immutable checkpoint ref changed")
+            where = temporary
+            code, timed_out = run_command_in(row["command"], where, log_path, timeout)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        queue.finish(ident, "retry", str(log_path) if log_path.exists() else None, str(exc))
+        return
+    finally:
+        if temporary is not None and os.path.lexists(temporary):
+            from . import worktree_remove
+            gone = worktree_remove.remove(row["repo"], temporary, explicit=True, force=True)
+            if gone["state"] != worktree_remove.REMOVED:
+                log.warning("delayed sweep %s: checkout %s %s (%s): %s", ident, temporary,
+                            gone["state"], gone["code"], gone["reason"])
+    if code == 0:
+        queue.finish(ident, "passed", str(log_path))
+        return
+    why = f"timed out after {timeout}s" if timed_out else f"exit {code}"
+    tail = _log_tail(log_path)
+    queue.finish(ident, "failed", str(log_path), f"{why}\n{tail}" if tail else why)
+    if queue.get(ident)["status"] == "failed":
+        _record_failure(row, f"{DEFERRED_FAILED} @ {row['sha']} \u2014 job {ident}: "
+                             f"`{row['command']}` {why}; log {log_path}"
+                        + (f"\n{tail}" if tail else ""))
+
+
 def run_one(queue, ident, scratch):
     """Run against a detached, clean checkout; infrastructural failures retry."""
     import shlex
@@ -1509,6 +1843,14 @@ def run_one(queue, ident, scratch):
     row = queue.get(ident)
     if row["status"] != "running":
         raise ValueError("job has not been claimed")
+    if row.get("kind") == KIND_COMMAND:
+        root = Path(scratch) / ("delayed-sweep-" + ident) / str(row["attempts"])
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            _run_command_job(queue, ident, row, root)
+        except Exception as exc:  # noqa: BLE001 -- any runner failure is a retry
+            queue.finish(ident, "retry", detail=str(exc))
+        return
     # The script itself decides whether this repository is swept at all
     # (claunch-jkrxm): missing or unusable, the job ends ``skipped`` on this
     # first attempt -- the same file fails the same way on every attempt, so

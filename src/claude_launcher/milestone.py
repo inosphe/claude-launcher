@@ -696,10 +696,25 @@ def planner_of(board, epic: str) -> dict:
 #: is the import's and is not edited here.
 PLANNER_EDITABLE = ("candidate_test", "command", "server",
                     "base_branch", "integration_branch", "landing", "build_command",
-                    "remote", "excluded_globs", "shared_globs", "play_check_command")
+                    "remote", "excluded_globs", "shared_globs", "play_check_command",
+                    "deferred_build", "hold_merges", "deferred_build_checkout")
 PLANNER_CHANGED = "PLANNER CHANGED"
 #: The planner keys that hold a glob list: ``--add`` appends to them.
 PLANNER_LISTS = ("excluded_globs", "shared_globs")
+#: The planner keys that are true or false.
+PLANNER_FLAGS = ("deferred_build", "hold_merges")
+
+
+def _flag_value(value) -> Optional[bool]:
+    """A planner flag as a bool; None when it is neither true nor false."""
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    if text in ("true", "yes", "on", "1"):
+        return True
+    if text in ("false", "no", "off", "0"):
+        return False
+    return None
 
 
 def _replace_section(body: str, heading: str, text: str) -> str:
@@ -753,6 +768,10 @@ def set_planner(board, name: str, changes: Dict[str, str], *, by: str,
     empty = sorted(k for k, v in {**changes, **add}.items() if not str(v or "").strip())
     if empty:
         raise MilestoneError(f"planner: an empty value for {', '.join(empty)}")
+    flags = sorted(k for k in PLANNER_FLAGS if k in changes
+                   and _flag_value(changes[k]) is None)
+    if flags:
+        raise MilestoneError(f"planner: {', '.join(flags)} is true or false")
     if "landing" in changes and str(changes["landing"]).strip() not in LANDING_MODES:
         raise MilestoneError(f"planner: landing is one of {', '.join(LANDING_MODES)}")
     if not str(by or "").strip():
@@ -4452,15 +4471,133 @@ def _restore_assignee(board, issue: str, assignee: str) -> bool:
         return False
 
 
+#: Whether a failed deferred build holds the integration branch's merges when
+#: the epic's planner says nothing (``hold_merges``). The user has not decided
+#: the default yet (th-16de28 m-4f51866c): this line is the one to flip.
+HOLD_MERGES_DEFAULT = True
+#: A deferred build's timeout: the engine build's (:func:`build`).
+DEFERRED_BUILD_TIMEOUT = 4 * 3600
+DEFERRED_CLEARED = "DEFERRED CLEARED"
+
+
+def deferred_config(board, name: str) -> dict:
+    """The epic's deferred build (claunch-8nhve): ``{on, command, hold,
+    checkout}``. ``on`` needs the planner's ``deferred_build`` true; the
+    command is the epic's ``build_command`` -- the one the milestone-end
+    :func:`build` runs, so the two never differ. ``hold`` is ``hold_merges``,
+    :data:`HOLD_MERGES_DEFAULT` when unset. An epic with no planner block has
+    no deferred build."""
+    try:
+        planner = planner_of(board, find_epic(board, name)["id"])
+    except MilestoneError:
+        return {"on": False, "command": "", "hold": False, "checkout": ""}
+    hold = _flag_value(planner.get("hold_merges"))
+    return {"on": _flag_value(planner.get("deferred_build")) is True,
+            "command": str(planner.get("build_command") or "").strip(),
+            "hold": HOLD_MERGES_DEFAULT if hold is None else hold,
+            "checkout": str(planner.get("deferred_build_checkout") or "").strip()}
+
+
+def _deferred_queue(queue=None):
+    if queue is not None:
+        return queue
+    from .delayed_sweep import Queue
+    return Queue()
+
+
+def deferred_hold(cfg: dict, worktree: str, head: str, fixes=(), queue=None) -> Optional[dict]:
+    """The ``held`` answer of an integrate that a failed deferred build stops,
+    or None. Only an epic with the deferred build on and ``hold`` true holds.
+    A ``--fixes`` id must be one of this repository's deferred build jobs
+    (a typo is refused); one naming an unresolved failure lets the merge
+    through."""
+    fixes = [f for f in (fixes or ()) if str(f).strip()]
+    if not (cfg.get("on") and cfg.get("hold")) and not fixes:
+        return None
+    q = _deferred_queue(queue)
+    if fixes:
+        known = {j["id"] for j in q.command_jobs(worktree)}
+        unknown = [f for f in fixes if f not in known]
+        if unknown:
+            raise MilestoneError(f"--fixes {', '.join(unknown)}: no deferred build job of "
+                                 "this repository has that id (claunch delayed-sweep status "
+                                 "--repo <worktree> lists them)")
+    if not (cfg.get("on") and cfg.get("hold")):
+        return None
+    unresolved = q.unresolved_failures(worktree, head)
+    if not unresolved or set(fixes) & {j["id"] for j in unresolved}:
+        return None
+    first = unresolved[0]
+    jobs = [{"job": j["id"], "sha": j["sha"], "command": j["command"],
+             "log": j["receipt"] or "", "issue": j["issue"]} for j in unresolved]
+    return {"result": "held", "stage": "deferred-failed", "uncounted": True,
+            "deferred_failed": jobs,
+            "why": (f"deferred build {first['id']} failed @ {first['sha'][:12]} "
+                    f"(`{first['command']}`, log {first['receipt'] or '-'})"
+                    + (f" and {len(unresolved) - 1} more" if len(unresolved) > 1 else "")
+                    + ": hold_merges holds new merges on this branch -- merge a fix with "
+                    f"--fixes {first['id']}, or a person clears it: claunch milestone "
+                    f"deferred-clear --job {first['id']} --by <user> --why ...")}
+
+
+def enqueue_deferred(cfg: dict, worktree: str, merge: str, scope: str,
+                     owner: Optional[str] = None, queue=None) -> Tuple[str, str]:
+    """Queue the deferred build of ``merge``: ``(job id, "")``, or ``("",
+    why not)``. A refusal leaves the merge as it is -- it is written on
+    MILESTONE MERGED instead."""
+    if not cfg.get("on"):
+        return "", ""
+    if not cfg.get("command"):
+        return "", "not queued: the epic records no build_command"
+    owner = os.environ.get("CLAUNCH_SESSION", "") if owner is None else owner
+    if not owner:
+        return "", "not queued: no CLAUNCH_SESSION to own it"
+    try:
+        job = _deferred_queue(queue).enqueue_command(
+            worktree, merge, scope, owner, cfg["command"], timeout=DEFERRED_BUILD_TIMEOUT,
+            checkout=cfg.get("checkout") or "")
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        return "", f"not queued: {exc}"
+    return job["id"], ""
+
+
+def deferred_clear(board, name: str, job: str, *, by: str, why: str, queue=None) -> dict:
+    """A person lets go of a failed deferred build (claunch-8nhve): the job's
+    verdict moves to its history (``cancel --failed``) and
+    ``DEFERRED CLEARED`` goes on its issue with who and why."""
+    if not str(by or "").strip():
+        raise MilestoneError("deferred-clear: --by names who cleared it (it goes on the board)")
+    if not str(why or "").strip():
+        raise MilestoneError("deferred-clear: --why gives the grounds")
+    find_epic(board, name)
+    q = _deferred_queue(queue)
+    try:
+        row = q.get(job)
+    except ValueError as exc:
+        raise MilestoneError(f"deferred-clear: {job}: {exc}")
+    if row.get("kind") != "command":
+        raise MilestoneError(f"deferred-clear: {job} is a sweep job, not a deferred build")
+    try:
+        q.cancel(job, f"cleared by {by.strip()}: {why.strip()}", failed=True)
+    except ValueError as exc:
+        raise MilestoneError(f"deferred-clear: {job}: {exc}")
+    board.comment(row["issue"], f"{DEFERRED_CLEARED} @ {row['sha']} \u2014 job {job} by "
+                                f"{by.strip()}: {why.strip()}")
+    return {"job": job, "sha": row["sha"], "issue": row["issue"], "cleared": True}
+
+
 def _merged_text(*, base: str, worker: str, merge: str, branch: str, was: str,
                  assignee: str, fetched: str = "", unverified: str = "",
-                 verify=(), recovered: bool = False) -> str:
+                 verify=(), recovered: bool = False, deferred: str = "",
+                 fixes=()) -> str:
     return (f"{MERGED}\n- design base: {base}\n- worker result: {worker}\n"
             f"- merge: {merge}\n- integration branch: {branch} (was {was})\n"
             f"- worker: {assignee or '-'}"
             + (f"\n- fetched: {fetched}" if fetched else "")
             + (f"\n- unverified: {unverified.strip()}" if unverified.strip() else "")
             + "".join(f"\n- verify: {verify_line(v)}" for v in verify or ())
+            + (f"\n- deferred build: {deferred}" if deferred else "")
+            + "".join(f"\n- fixes: {f}" for f in fixes or ())
             + ("\n- recovered: the board writes were finished by a re-call; the "
                "merge was tested when it was made" if recovered else ""))
 
@@ -4486,7 +4623,8 @@ def _last_assigned(board, scope: str) -> str:
 
 def _recover(board, scope: str, row: dict, *, worktree: str, branch: str, head: str,
              base: str, worker: str, fetched: str, unverified: str,
-             verify=()) -> dict:
+             verify=(), deferred: Optional[dict] = None, fixes=(),
+             owner: Optional[str] = None, queue=None) -> dict:
     """Finish the board writes of a merge already on the branch. A scope
     still claimed is not touched (:func:`integrate` answers ``claimed``
     before reaching here, claunch-5vnz8)."""
@@ -4498,13 +4636,19 @@ def _recover(board, scope: str, row: dict, *, worktree: str, branch: str, head: 
     if row.get("status") != "closed":
         _close_unassigned(board, scope, f"merged into {branch} at {head}",
                           assignee=assignee)
+    # The same job as the first call's when it queued one: one per commit.
+    job, not_queued = enqueue_deferred(deferred or {}, worktree, head, scope,
+                                       owner=owner, queue=queue)
     board.comment(scope, _merged_text(base=base, worker=worker, merge=head,
                                       branch=branch, was=was,
                                       assignee=assignee or _last_assigned(board, scope),
                                       fetched=fetched, unverified=unverified,
-                                      verify=verify, recovered=True))
+                                      verify=verify, recovered=True,
+                                      deferred=job or not_queued, fixes=fixes))
     return {"scope": scope, "result": "merged", "recovered": True, "head": was,
             "base": base, "worker": worker, "merge": head,
+            **({"deferred_build": {"job": job} if job else {"error": not_queued}}
+               if job or not_queued else {}),
             **({"fetched": fetched} if fetched else {})}
 
 
@@ -4529,7 +4673,8 @@ def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
                     scratch: Optional[str] = None, partial: bool = False,
                     limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
                     unverified: str = "", worker_ref: str = "", remote: str = "origin",
-                    verify=(), _awaiting: Optional[dict] = None) -> dict:
+                    verify=(), fixes=(), owner: Optional[str] = None, _queue=None,
+                    _awaiting: Optional[dict] = None) -> dict:
     """Merge one worker result into the integration branch, or leave it.
 
     ``worktree`` is the scheduler's worktree of ``branch``. The candidate is
@@ -4566,8 +4711,17 @@ def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
     ``worker_sha`` exactly (:func:`commit_ref.check_received`); a miss raises
     with the protocol's ``NOT FOUND`` line and writes nothing. Without it the
     worker's commit must already be in this clone -- the same-clone shortcut
-    of a worker on the scheduler's own machine."""
+    of a worker on the scheduler's own machine.
+
+    The deferred build (claunch-8nhve, :func:`deferred_config`): with the
+    planner's ``deferred_build`` on, a merge queues the epic's
+    ``build_command`` for the merge commit on the delayed sweep queue, owned
+    by ``owner`` (default ``$CLAUNCH_SESSION``), and MILESTONE MERGED names
+    the job (``- deferred build:``). With ``hold_merges`` on, a failed one on
+    the branch that nothing cleared holds every new merge (``held``, stage
+    ``deferred-failed``) except one whose ``fixes`` names it."""
     verify = [v if isinstance(v, dict) else parse_verify(v) for v in verify or ()]
+    fixes = [str(f).strip() for f in fixes or () if str(f).strip()]
     row = _scope(board, name, scope)
     labels = _labels(row)
     if _awaiting is not None:
@@ -4635,10 +4789,15 @@ def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
         return _recover(board, scope, row, worktree=worktree, branch=branch,
                         head=head, base=base_full,
                         worker=worker_full, fetched=fetched, unverified=unverified,
-                        verify=verify)
+                        verify=verify, deferred=deferred_config(board, name),
+                        fixes=fixes, owner=owner, queue=_queue)
     if row.get("status") == "closed":
         raise MilestoneError(f"{scope}: already closed (no {MERGED} comment, and "
                              f"{branch} is not its merge of {worker_full[:12]})")
+    deferred = deferred_config(board, name)
+    hold = deferred_hold(deferred, worktree, head, fixes, queue=_queue)
+    if hold is not None:
+        return {"scope": scope, "head": head, **hold}
     old = _older_than_assignment(board, scope, worktree, head, worker_full)
     if old:
         return {"scope": scope, "result": "held", "older": old,
@@ -4743,13 +4902,16 @@ def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
                     "head": head, "merge": candidate, "error": str(exc),
                     "reverted": reverted, "assignee_restored": restored,
                     "uncounted": True}
+        job, not_queued = enqueue_deferred(deferred, worktree, candidate, scope,
+                                           owner=owner, queue=_queue)
         try:
             if outside_warning:
                 board.comment(scope, outside_warning)
             board.comment(scope, _merged_text(base=base_full, worker=worker_full,
                                               merge=candidate, branch=branch, was=head,
                                               assignee=worker, fetched=fetched,
-                                              unverified=unverified, verify=verify))
+                                              unverified=unverified, verify=verify,
+                                              deferred=job or not_queued, fixes=fixes))
         except Exception as exc:  # noqa: BLE001
             return {"scope": scope, "result": "failed", "stage": "board-comment",
                     "head": head, "merge": candidate, "error": str(exc),
@@ -4760,6 +4922,9 @@ def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
                 **({"fetched": fetched} if fetched else {}),
                 **({"unverified": unverified.strip()} if unverified.strip() else {}),
                 **({"verify": [verify_line(v) for v in verify]} if verify else {}),
+                **({"deferred_build": {"job": job} if job else {"error": not_queued}}
+                   if job or not_queued else {}),
+                **({"fixes": fixes} if fixes else {}),
                 **({"outside_warning": out_files} if outside_warning else {})}
 
     try:
