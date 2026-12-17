@@ -29323,11 +29323,6 @@ let termRemoteView = null;    // the last GET /api/sessions/<name>/terminal
 let termRemoteBusy = new Set();
 let termRemoteError = "";
 
-const TERMINAL_EXPIRIES = [
-  ["1h", "1 hour", "grant this terminal to the session for one hour"],
-  ["session", "until session ends", "grant it until the session ends"],
-  ["forever", "no limit", "grant it with no time limit (revoke it here at any time)"],
-];
 
 function termRemoteClock(iso) {
   if (!iso) return "";
@@ -29336,33 +29331,12 @@ function termRemoteClock(iso) {
   return t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-/* One decision post, shared by the line and the card: false when refused
-   (the reason is noted on the line and as a page notice). */
-async function terminalPost(path, body) {
-  let resp;
-  let doc = {};
-  try {
-    resp = await api(path, { method: "POST", body: JSON.stringify(body || {}) });
-    doc = await resp.json().catch(() => ({}));
-  } catch {
-    termRemoteError = "terminal: could not reach the daemon";
-    return false;
-  }
-  if (!resp.ok) {
-    termRemoteError = `terminal: ${doc.error || `HTTP ${resp.status}`}`;
-    notify("terminal: refused", doc.error || `HTTP ${resp.status}`, { source: "page", kind: "warn" });
-    return false;
-  }
-  termRemoteError = "";
-  return true;
-}
-
 async function termRemoteAct(key, path, body) {
   if (termRemoteBusy.has(key)) return;
   termRemoteBusy.add(key);
   renderTermRemote(termRemoteView);
   try {
-    await terminalPost(path, body);
+    termRemoteError = await terminalPost(path, body);
   } finally {
     termRemoteBusy.delete(key);
   }
@@ -81427,8 +81401,8 @@ let noticeSeq = 0;
 const NOTICE_BARS = [
   "#mobile-top", "#mobile-pane-row", "#mobile-notice-row", "#session-tabs", "#term-header",
   "#term-fatal-row", "#term-landing-row", "#term-subproc-row", "#mobile-landing-row",
-  "#term-queued", "#term-window", "#term-remote", "#term-timers", "#term-procs",
-  "#term-cflow",
+  "#term-queued", "#term-window", "#term-timers", "#term-procs",
+  "#term-cflow", "#term-remote",
   ".wf-head", ".page-head",
 ].join(", ");
 const NOTICE_TOP = 12;         // no bar at all: the corner it always had
@@ -88635,6 +88609,30 @@ async function refreshAdoptGate() {
    an unanswered request waits. The answer is typed into the asking
    session's terminal by the daemon. The session's own panel shows the same
    request on its #term-remote line. */
+const TERMINAL_EXPIRIES = [
+  ["1h", "1 hour", "grant this terminal to the session for one hour"],
+  ["session", "until session ends", "grant it until the session ends"],
+  ["forever", "no limit", "grant it with no time limit (revoke it here at any time)"],
+];
+
+/* One decision post, shared by the #term-remote line and the card: the
+   refusal's reason, or "" when the daemon took it. A refusal is also a page
+   notice. */
+async function terminalPost(path, body) {
+  let resp;
+  let doc = {};
+  try {
+    resp = await api(path, { method: "POST", body: JSON.stringify(body || {}) });
+    doc = await resp.json().catch(() => ({}));
+  } catch {
+    return "terminal: could not reach the daemon";
+  }
+  if (resp.ok) return "";
+  const why = doc.error || `HTTP ${resp.status}`;
+  notify("terminal: refused", why, { source: "page", kind: "warn" });
+  return `terminal: ${why}`;
+}
+
 const TERMINAL_GATE_PREFIX = "terminal-gate-";
 const TERMINAL_GATE_WAIT = "no deadline: waits until you answer — time never grants it";
 
@@ -88730,9 +88728,9 @@ async function refreshTerminalGate() {
       b.addEventListener("click", async (ev) => {
         ev.stopPropagation();
         b.disabled = true;
-        if (await terminalPost(path, verbBody)) {
+        if (!(await terminalPost(path, verbBody))) {
           dismissNotice(key);
-          refreshTermRemote();
+          if (typeof refreshTermRemote === "function") refreshTermRemote();
         } else {
           b.disabled = false;
         }
@@ -88761,7 +88759,7 @@ function noticeRowTerminal(row, head, actions, rec) {
     actions.appendChild(noticePanelButton(text, cls, title, async () => {
       await terminalPost(path, verbBody);
       refreshTerminalGate();
-      refreshTermRemote();
+      if (typeof refreshTermRemote === "function") refreshTermRemote();
     }));
   }
 }
