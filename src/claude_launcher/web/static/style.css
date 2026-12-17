@@ -3893,6 +3893,23 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 #term-window .tw-line .tw-row { flex: 1; min-width: 0; }
 #term-window .tw-acts { display: flex; gap: 4px; flex: none; }
 #term-window .tw-acts .wf-btn { padding: 2px 8px; font-size: 11px; }
+/* Remote terminals (claunch-supqt): a request waiting for the person is
+   amber (it needs an answer); a grant in use is the window strip's blue. */
+#term-remote {
+  background: #0c1a2b; border-bottom: 1px solid #1f3a5c;
+  color: #79c0ff; font-size: 12px; flex: none;
+}
+#term-remote .tr-line {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;
+  padding: 4px 10px 4px 14px;
+}
+#term-remote .tr-request { color: #d29922; }
+#term-remote .tr-head { font-weight: 600; white-space: nowrap; }
+#term-remote .tr-facts { min-width: 0; flex: 1; }
+#term-remote .tr-lease { color: #d29922; white-space: nowrap; }
+#term-remote .tr-acts { display: flex; gap: 4px; flex: none; }
+#term-remote .tr-acts .wf-btn { padding: 2px 8px; font-size: 11px; }
+#term-remote .tr-error { color: #f85149; padding: 0 14px 5px; font-size: 11px; }
 #term-window .tw-skip { color: #3fb950; }
 #term-window .tw-reject { color: #f85149; }
 #term-window .tw-error { color: #f85149; padding: 0 14px 3px; font-size: 11px; }

@@ -27,7 +27,7 @@ from . import (
     category_mcp, glossary_mcp, knowledge_mcp, observer_mcp, plan_mcp, qa_mcp, sim_mcp, operator_v2_mcp, mcp_rpc, mesh_mcp, reposync_mcp, search_mcp, status_checks_mcp, wait_mcp,
     window_mcp, session_state_mcp, artifact_cleanup_mcp, threads_mcp, prompt_packs_mcp, webdebug_mcp, vm_mcp, session_env,
     cflow_watch_mcp, shell_mcp, timer_mcp, restart_wait_mcp, session_fault_mcp, contexts_mcp, emergency_nudge_mcp, wrapup_mcp,
-    execute_mcp, mcp_surface, work_mcp,
+    execute_mcp, mcp_surface, work_mcp, terminal_mcp,
 )
 from .cflow import mcp as cflow_mcp
 from .cflow2 import mcp as cflow2_mcp
@@ -118,6 +118,7 @@ SERVERS = (
     contexts_mcp.SERVER,
     emergency_nudge_mcp.SERVER,
     execute_mcp.SERVER,
+    terminal_mcp.SERVER,
 )
 
 

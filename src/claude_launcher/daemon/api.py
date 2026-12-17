@@ -1759,6 +1759,13 @@ def build_app(
     # person's (list, approve, reject, revoke, remote config).
     from . import worker_pool
     worker_pool.install(app, r)
+    # Remote terminals (daemon/terminal_hub.py, docs/remote-terminal.md,
+    # claunch-supqt): /terminal/* is the remote PC's side (its own token, as
+    # /pool/*); a session asks a person for a terminal and runs commands there.
+    from . import terminal_api
+    terminal_api.install(app, r, notify=functools.partial(_deliver_to_session, manager),
+                         alive=terminal_api.session_alive(manager))
+    manager.exit_hooks.append(terminal_api.exit_hook(app))
     # Its scheduler (daemon/pool_scheduler.py, claunch-i5bqz.4): window queue
     # requests lent to the pool's workers, their results carried back.
     from . import pool_scheduler
