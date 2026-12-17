@@ -837,7 +837,7 @@ async def _serve(
     keepwarm_clock = keepwarm_mod.KeepWarmClock(manager, app["window"])
     app["keepwarm"] = keepwarm_clock
     keepwarm_clock.start()
-    # Each running session's state summary (working/job/person/waiting/
+    # Each running session's state summary (working/job/person/asleep/waiting/
     # holding-result/stalled/error) and the parent alert on a turn to
     # stalled, error or a gone target (claunch-hco3e).
     from . import session_state

@@ -516,8 +516,9 @@ def test_the_children_row_says_whether_a_child_is_held(home, tmp_path):
         cwd = str(tmp_path)
         add_dead(mgr, "boss", cwd)
         add_dead(mgr, "kid", cwd, held_at=HELD_AT)
+        add_dead(mgr, "pinned", cwd, held_at=HELD_AT).hold_pinned_at = HELD_AT
         add_dead(mgr, "gone", cwd)
-        for name in ("kid", "gone"):
+        for name in ("kid", "pinned", "gone"):
             mgr.get(name).sdef = SessionDef(
                 name=name, harness="claude", cwd=cwd, parent="boss")
 
@@ -537,6 +538,15 @@ def test_the_children_row_says_whether_a_child_is_held(home, tmp_path):
     by_name = {row["name"]: row for row in rows}
     assert by_name["kid"]["held"] is True
     assert by_name["gone"]["held"] is False
+    # Which hold and what wakes it (claunch-8f6s2); status stays the
+    # process's word, which the web roster and milestone.workers compare.
+    assert by_name["kid"]["status"] == "exited"
+    assert by_name["kid"]["hold"]["kind"] == "idle"
+    assert by_name["kid"]["hold"]["wakes_on_message"] is True
+    assert "a mesh message (send) wakes it" in by_name["kid"]["hold"]["wakes_on"]
+    assert by_name["pinned"]["hold"]["kind"] == "pinned"
+    assert by_name["pinned"]["hold"]["wakes_on_message"] is False
+    assert "hold" not in by_name["gone"]
 
 
 def test_flow_gates_lists_a_held_childs_gate(tmp_path, monkeypatch):

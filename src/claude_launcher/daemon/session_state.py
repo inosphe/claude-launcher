@@ -13,8 +13,14 @@ holds wins):
 ``error``
     the process failed, or the harness shows an active fault.
 ``person``
-    a person owes the next move: a pending shell suggestion, or a cflow
-    choice whose chooser is the user.
+    a person owes the next move: a pending shell suggestion, a cflow
+    choice whose chooser is the user, or a pinned hold (only a person's
+    wake ends it; ``on`` is ``{"kind": "hold", "id": "pinned"}``).
+``asleep``
+    the session is held (its program was stopped, its conversation, run
+    and worktree are kept) and a mesh message wakes it: an idle hold, a
+    hand-made unpinned hold, or a record in the restart's restore queue
+    (claunch-8f6s2). Nothing has ended.
 ``waiting``
     the session declared what it waits on (``on``) and that target still
     stands, or its run waits on a timer/window, or it queues for the window.
@@ -58,13 +64,14 @@ log = logging.getLogger(__name__)
 
 ERROR = "error"
 PERSON = "person"
+ASLEEP = "asleep"
 WAITING = "waiting"
 JOB = "job"
 WORKING = "working"
 HOLDING_RESULT = "holding-result"
 STALLED = "stalled"
 #: Every value ``state`` takes, in judging order.
-STATES = (ERROR, PERSON, WAITING, JOB, WORKING, HOLDING_RESULT, STALLED)
+STATES = (ERROR, PERSON, ASLEEP, WAITING, JOB, WORKING, HOLDING_RESULT, STALLED)
 
 #: The kinds an ``on`` declaration may name.
 ON_KINDS = ("shell", "thread", "session", "issue", "gds6", "window")
@@ -73,6 +80,52 @@ LIVE = "live"
 GONE = "gone"
 UNKNOWN = "unknown"
 TARGETS = (LIVE, GONE, UNKNOWN)
+
+#: The kinds of hold :func:`hold_of` tells apart (claunch-8f6s2).
+HOLD_IDLE = "idle"
+HOLD_PINNED = "pinned"
+HOLD_DELAYED = "delayed"
+#: How each kind comes back, in the words a parent reads in ``children``.
+HOLD_WAKES_ON = {
+    HOLD_IDLE: "a mesh message (send) wakes it; it is delivered once the "
+               "session is up",
+    HOLD_DELAYED: "a mesh message (send) wakes it; it is delivered once the "
+                  "session is up (the daemon's restore queue also relaunches it)",
+    HOLD_PINNED: "messages queue but do not wake it; a person wakes it with "
+                 "'claunch hold <name> --wake' or 'claunch respawn <name>' "
+                 "(web: the respawn button on the session row)",
+}
+
+
+def hold_of(sess) -> Optional[dict]:
+    """What kind of hold ``sess`` is in, or None when it is not held.
+
+    ``{"kind", "since", "wakes_on", "wakes_on_message", "reason"?}``. The
+    kind is read from the state fields: ``hold_pinned_at`` makes a pinned
+    hold (``SessionManager.wake_async`` refuses every wake but a manual one,
+    claunch-oq0a8), ``delayed_at`` a record the restart's restore queue owns,
+    and anything else held is an idle hold. ``reason`` is the one the ender
+    gave (``ended_by``: ``idle`` from the idle clock) -- shown, never judged
+    on: whether a message wakes it is the pin's question alone.
+    """
+    if not getattr(sess, "exited", False):
+        return None
+    held_at = getattr(sess, "held_at", None)
+    if not held_at:
+        return None
+    if getattr(sess, "hold_pinned_at", None):
+        kind = HOLD_PINNED
+    elif getattr(sess, "delayed_at", None):
+        kind = HOLD_DELAYED
+    else:
+        kind = HOLD_IDLE
+    out = {"kind": kind, "since": held_at, "wakes_on": HOLD_WAKES_ON[kind],
+           "wakes_on_message": kind != HOLD_PINNED}
+    ended_by = getattr(sess, "ended_by", None)
+    reason = ended_by.get("reason") if isinstance(ended_by, dict) else None
+    if reason:
+        out["reason"] = str(reason)
+    return out
 
 #: Seconds with no progress signal before a session reads ``stalled``
 #: (user decision d-threshold: 15 minutes, warn only). Config key
@@ -91,7 +144,7 @@ def judge(signals: Dict[str, Any]) -> Optional[str]:
     """The state for ``signals``, or None for a session that is not running.
 
     ``signals`` keys (all optional): ``exited``, ``failed``, ``fault``,
-    ``held``, ``person``, ``on_target`` (the declared target's status),
+    ``held``, ``held_pinned``, ``person``, ``on_target`` (the declared target's status),
     ``run_waiting``, ``window_queued``, ``window_holding``, ``quiet_for``
     (seconds since the last output), ``busy``, ``run_finished``,
     ``stall_after``.
@@ -102,6 +155,11 @@ def judge(signals: Dict[str, Any]) -> Optional[str]:
         return None
     if signals.get("person"):
         return PERSON
+    if signals.get("held"):
+        # A held session's process is gone on purpose (claunch-8f6s2). A
+        # pinned hold waits on a person's wake; any other hold wakes on a
+        # mesh message, so it is asleep -- not waiting on anyone, not ended.
+        return PERSON if signals.get("held_pinned") else ASLEEP
     if signals.get("on_target") == LIVE or signals.get("on_target") == UNKNOWN \
             or signals.get("run_waiting") or signals.get("window_queued"):
         return WAITING
@@ -118,10 +176,6 @@ def judge(signals: Dict[str, Any]) -> Optional[str]:
             return WORKING
     if signals.get("run_finished"):
         return HOLDING_RESULT
-    if signals.get("held"):
-        # A held session's process is gone on purpose; its run waits on a
-        # person's release, which is not a stall.
-        return PERSON
     return STALLED
 
 
@@ -640,6 +694,8 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
         "held": bool(getattr(sess, "exited", False) and getattr(sess, "held_at", None)),
         "stall_after": _stall_after(),
     }
+    hold = hold_of(sess)
+    signals["held_pinned"] = bool(hold and hold["kind"] == HOLD_PINNED)
     rw = run_wait(name, now=now)
     if rw is not None and rw.get("wait"):
         scope = str(rw.get("scope") or name)
@@ -729,6 +785,16 @@ def summarize(app, name: str, *, run: Optional[Callable[[str, str], dict]] = Non
             on["target"] = resolve(app, on, cwd=cwd)
         if on.get("declared"):
             signals["on_target"] = on["target"]
+    if hold is not None and not signals.get("person"):
+        # What a held session waits on is its wake (claunch-8f6s2): the
+        # parent read ``person`` with ``on: null`` and took an idle-held
+        # child for an ended one.
+        if hold["kind"] == HOLD_PINNED:
+            if on is None:
+                on = {"kind": "hold", "id": HOLD_PINNED, "target": LIVE}
+            why.append("pinned hold: only a person's wake ends it -- " + hold["wakes_on"])
+        else:
+            why.append(f"held ({hold['kind']}): asleep, not ended -- " + hold["wakes_on"])
     state = judge(signals)
     if state is None:
         return None

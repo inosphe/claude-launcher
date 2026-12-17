@@ -901,7 +901,12 @@ TOOLS = [
             "'live_descendants' names the running ones below your direct "
             "children. A name missing from the list may be an exited child "
             "left out: pass child=<name> for that one row's state, or "
-            "full=true for every row and the 'descendants' list."
+            "full=true for every row and the 'descendants' list. A held "
+            "child reads status 'held' with asleep=true: it is asleep, not "
+            "ended -- its program was stopped, its conversation, run and "
+            "worktree are kept, and 'wakes_on' says what brings it back (a "
+            "mesh message, unless the hold is pinned). Do not re-assign its "
+            "work or spawn a replacement for it."
         ),
         "inputSchema": {"type": "object", "properties": {
             "child": {"type": "string",
@@ -1723,13 +1728,59 @@ CHILDREN_EXITED_KEEP = 5
 CHILDREN_LIVE_NAMES_MAX = 20
 
 
+#: The note a children answer carries when one of its rows is held
+#: (claunch-8f6s2).
+CHILDREN_HELD_NOTE = (
+    "a child with status 'held' is asleep, not ended: its program was "
+    "stopped and its conversation, run and worktree are kept. 'wakes_on' "
+    "says what brings it back -- for an idle or delayed hold a mesh message "
+    "(send) wakes it and is delivered once it is up. Keep its work with it."
+)
+
+
+def _held_row(row):
+    """A held child's row as the MCP answer shows it (claunch-8f6s2).
+
+    The daemon's ``status`` is the process's word, ``exited``, which a parent
+    read as "ended" (th-16de28: a scheduler offered to replace an idle-held
+    worker). Here the row says ``held`` and ``asleep``, keeps the process's
+    word as ``process`` and lifts ``wakes_on`` from the daemon's ``hold``
+    object. Any other row is returned as it is."""
+    if not isinstance(row, dict) or not row.get("held"):
+        return row
+    hold = row.get("hold") if isinstance(row.get("hold"), dict) else {}
+    out = dict(row)
+    out["process"] = row.get("status")
+    out["status"] = "held"
+    out["asleep"] = True
+    out["wakes_on"] = hold.get("wakes_on") or (
+        "a mesh message (send) wakes it; it is delivered once the session is up")
+    return out
+
+
+def _mark_held(res):
+    """``res`` with every held child row shown by :func:`_held_row`, and the
+    note that says what ``held`` means when one is there."""
+    if not isinstance(res, dict) or not isinstance(res.get("children"), list):
+        return res
+    rows = [_held_row(r) for r in res["children"]]
+    out = dict(res, children=rows)
+    if any(isinstance(r, dict) and r.get("asleep") for r in rows):
+        out["held_note"] = CHILDREN_HELD_NOTE
+    return out
+
+
 def _one_child(res, child):
     """One named child's row, whether or not the brief answer lists it."""
     if not isinstance(res, dict):
         return res
     for row in res.get("children") or []:
         if isinstance(row, dict) and row.get("name") == child:
-            return {"session": res.get("session"), "child": row}
+            row = _held_row(row)
+            out = {"session": res.get("session"), "child": row}
+            if row.get("asleep"):
+                out["held_note"] = CHILDREN_HELD_NOTE
+            return out
     below = child in (res.get("descendants") or [])
     return {"session": res.get("session"), "child": None, "name": child,
             "found": False,
@@ -1813,7 +1864,9 @@ def call_tool(name: str, args: dict) -> dict:
         child = str(args.get("child") or "").strip()
         if child:
             return _one_child(res, child)
-        return res if args.get("full") else _brief_children(res)
+        # The held rows are judged on the daemon's own words (``exited`` +
+        # ``held``) first, then shown as ``held`` (claunch-8f6s2).
+        return _mark_held(res if args.get("full") else _brief_children(res))
     if name == "daemon_prompt":
         op = str(args.get("op") or "get").strip()
         if op == "get":
