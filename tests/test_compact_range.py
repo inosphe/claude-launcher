@@ -484,6 +484,14 @@ def test_fallback_is_none_for_claude_without_a_range_or_with_auto_compact_off(mo
                      env={**rng, "DISABLE_AUTO_COMPACT": "1"}) is None
 
 
+def test_fallback_is_none_for_a_harness_whose_translator_has_no_threshold(monkeypatch):
+    # A dsh harness (or any declared one) is translated without
+    # auto_compact_at, so a min drawn for it would not be where it compacts.
+    rng = {compact_range.RANGE_ENV: "400000,600000"}
+    assert _fallback(monkeypatch, harness="dsh-tui", env=rng) is None
+    assert _fallback(monkeypatch, harness="my-harness", env=rng) is None
+
+
 def test_the_sessions_own_window_comes_before_the_range_min(monkeypatch):
     # claunch-iod34's order: session window > auto_compact_at > min(range).
     env = {compact_range.RANGE_ENV: "400000,600000", COMPACT_WINDOW_ENV: "500000"}
