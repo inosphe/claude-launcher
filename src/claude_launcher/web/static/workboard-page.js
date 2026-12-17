@@ -85,6 +85,15 @@ globalThis.WorkboardPage = (() => {
   const LONGTAIL_MIN_SPAN_DAYS = 7;
   const LONGTAIL_MIN_ACTIVE_DAYS = 2;
 
+  /* Virtual group key sources: an unordered session tuple per row. */
+  const GROUP_MODES = {
+    auto: "그룹 자동", creator: "그룹: 생성 세션", thread: "그룹: 쓰레드 구성원",
+    working: "그룹: 작업 세션", union: "그룹: 합집합",
+  };
+  const GROUP_SOURCE_LABEL = {
+    creator: "생성", thread: "쓰레드", working: "작업", union: "합집합",
+  };
+
   let data = null;
   let error = "";
   let loading = false;
@@ -93,6 +102,8 @@ globalThis.WorkboardPage = (() => {
   let project = "";
   let filterMode = "focus";
   let recentDays = 7;
+  let groupMode = "auto";
+  const collapsedGroups = new Set();
   const drafts = new Map();      // session -> unsent text of its input box
   const flowScroll = new Map();  // row id -> horizontal scroll of its flow canvas
   let selected = null;           // {rowId, key} of the node open in the detail panel
@@ -181,6 +192,43 @@ globalThis.WorkboardPage = (() => {
     const longTail = isLongTailRow(row);
     if (mode === "longtail") return longTail;
     return recent || longTail;
+  }
+
+  /* Arrange visible rows into virtual group sections. A group header is
+     shown only when at least two visible rows share its key; a row whose
+     group has fewer visible members stays standalone. A group section sits
+     where its first visible member appears, so pinned rows stay near the
+     top of the board. */
+  function arrangeGroups(rows, groups) {
+    const groupById = new Map();
+    for (const g of groups || []) {
+      if (g && g.id) groupById.set(g.id, g);
+    }
+    const visibleByGroup = new Map();
+    for (const row of rows || []) {
+      const gid = row && row.group && row.group.id;
+      if (!gid) continue;
+      if (!visibleByGroup.has(gid)) visibleByGroup.set(gid, []);
+      visibleByGroup.get(gid).push(row);
+    }
+    const active = new Map();
+    for (const [gid, members] of visibleByGroup) {
+      if (members.length >= 2) active.set(gid, members);
+    }
+    const emitted = new Set();
+    const out = [];
+    for (const row of rows || []) {
+      const gid = row && row.group && row.group.id;
+      if (gid && active.has(gid)) {
+        if (emitted.has(gid)) continue;
+        emitted.add(gid);
+        const info = groupById.get(gid) || row.group;
+        out.push({ kind: "group", group: info, rows: active.get(gid) });
+      } else {
+        out.push({ kind: "row", row });
+      }
+    }
+    return out;
   }
 
   /* Whether an event is "interested": it is pinned itself, or it sits on a
@@ -1653,6 +1701,74 @@ globalThis.WorkboardPage = (() => {
     return el;
   }
 
+  function groupHead(group, rows, nowS) {
+    const gid = group && group.id || "";
+    const collapsed = collapsedGroups.has(gid);
+    const head = node("div", "wb-group-head" + (collapsed ? " collapsed" : ""));
+    head.dataset.group = gid;
+    const toggle = node("button", "wb-group-toggle", collapsed ? "▸" : "▾");
+    toggle.type = "button";
+    toggle.title = collapsed ? "그룹 펴기" : "그룹 접기";
+    toggle.addEventListener("click", () => {
+      if (collapsedGroups.has(gid)) collapsedGroups.delete(gid);
+      else collapsedGroups.add(gid);
+      render();
+    });
+    head.appendChild(toggle);
+
+    const sessions = Array.isArray(group && group.sessions)
+      ? group.sessions
+      : (Array.isArray(group && group.key) ? group.key : []);
+    const chips = node("div", "wb-group-sessions");
+    for (const name of sessions.slice(0, 4)) {
+      const a = node("a", "wb-group-session", name);
+      a.href = `#/s/${encodeURIComponent(name)}`;
+      a.title = `세션 ${name}`;
+      chips.appendChild(a);
+    }
+    if (sessions.length > 4) chips.appendChild(node("span", "wb-waits-more", `+${sessions.length - 4}`));
+    head.appendChild(chips);
+
+    const source = (group && group.source)
+      || (rows[0] && rows[0].group && rows[0].group.source) || "";
+    head.appendChild(node("span", `wb-group-source src-${source}`,
+      GROUP_SOURCE_LABEL[source] || source));
+
+    const needs = rows.reduce((n, r) => n + (r.needs_user || 0), 0);
+    const parked = rows.reduce((n, r) => n + (r.parked || 0), 0);
+    const live = rows.reduce((n, r) => n + (r.live || 0), 0);
+    const busy = rows.reduce((n, r) => n + (r.busy || 0), 0);
+    const pinned = rows.filter((r) => r.pinned).length;
+    const waiting = rows.reduce((n, r) => n + ((r.counts && r.counts.waiting) || 0), 0);
+    const bottlenecks = rows.reduce(
+      (n, r) => n + ((r.counts && r.counts.bottlenecks) || 0), 0);
+    const parts = [`일감 ${rows.length}`];
+    if (pinned) parts.push(`고정 ${pinned}`);
+    if (needs) parts.push(`결정 ${needs}`);
+    if (parked) parts.push(`정리 ${parked}`);
+    if (live) parts.push(`실행 ${live}`);
+    if (busy) parts.push(`작업 중 ${busy}`);
+    if (waiting) parts.push(`대기 ${waiting}`);
+    if (bottlenecks) parts.push(`병목 ${bottlenecks}`);
+    head.appendChild(node("span", "wb-group-counts", parts.join(" · ")));
+
+    if (group && Number.isFinite(group.purity)) {
+      const pct = Math.round(group.purity * 100);
+      const p = node("span", "wb-group-purity", `대표성 ${pct}%`);
+      p.title = "그룹 키가 구성원 세션 집합을 덮는 평균 비율";
+      head.appendChild(p);
+    }
+    const latest = rows.reduce((m, r) => (
+      r.last_activity_at != null && (m == null || r.last_activity_at > m)
+        ? r.last_activity_at : m), null);
+    if (latest != null) {
+      const when = node("span", "wb-when", `최근 활동 ${ago(latest, nowS)}`);
+      when.title = new Date(latest * 1000).toLocaleString();
+      head.appendChild(when);
+    }
+    return head;
+  }
+
   function attentionBox(items, nowS) {
     const box = node("div", "wb-attention");
     const head = node("div", "wb-attention-head");
@@ -1717,6 +1833,7 @@ globalThis.WorkboardPage = (() => {
       if (c.interested_waiting) summary += ` · 관심 대기 ${c.interested_waiting}`;
       if (c.waiting_issues) summary += ` · 대기 ${c.waiting_issues}`;
       if (c.bottlenecks) summary += ` · 병목 ${c.bottlenecks}`;
+      if (c.groups) summary += ` · 그룹 ${c.groups}`;
       top.appendChild(node("span", "wb-summary", summary));
     }
     const pick = node("select", "wb-project-pick");
@@ -1734,6 +1851,20 @@ globalThis.WorkboardPage = (() => {
     filterPick.value = filterMode;
     filterPick.addEventListener("change", () => { filterMode = filterPick.value; render(); });
     top.appendChild(filterPick);
+    const groupPick = node("select", "wb-project-pick wb-group-pick");
+    const selectedMode = data && data.grouping && data.grouping.selected;
+    groupPick.title = "세션 집합 키로 에픽 행을 묶는 방식"
+      + (selectedMode ? ` (자동 선택: ${GROUP_SOURCE_LABEL[selectedMode] || selectedMode})` : "");
+    for (const [value, label] of Object.entries(GROUP_MODES)) {
+      groupPick.appendChild(new Option(label, value));
+    }
+    groupPick.value = groupMode;
+    groupPick.addEventListener("change", () => {
+      groupMode = groupPick.value;
+      collapsedGroups.clear();
+      load();
+    });
+    top.appendChild(groupPick);
     if (filterMode === "focus" || filterMode === "recent") {
       const daysPick = node("select", "wb-project-pick wb-days-pick");
       daysPick.title = "최신으로 볼 최근 활동 기간";
@@ -1790,7 +1921,15 @@ globalThis.WorkboardPage = (() => {
         `현재 표시 기준에 맞는 행이 없습니다. 「전체」를 고르면 ${allRows.length}개 행을 모두 봅니다.`));
     }
     const list = node("div", "wb-rows");
-    for (const row of visibleRows) list.appendChild(rowView(row, nowS));
+    for (const section of arrangeGroups(visibleRows, (data && data.groups) || [])) {
+      if (section.kind === "group") {
+        list.appendChild(groupHead(section.group, section.rows, nowS));
+        if (collapsedGroups.has(section.group.id)) continue;
+        for (const row of section.rows) list.appendChild(rowView(row, nowS));
+      } else {
+        list.appendChild(rowView(section.row, nowS));
+      }
+    }
     if (list.childNodes.length) host.appendChild(list);
     /* Restore a canvas the user already scrolled; a canvas seen for the
        first time opens at its right edge, the newest end of the time axis. */
@@ -1831,7 +1970,10 @@ globalThis.WorkboardPage = (() => {
     loading = true; render();
     let retry = false;
     try {
-      const q = project ? `?project=${encodeURIComponent(project)}` : "";
+      const qp = [];
+      if (project) qp.push(`project=${encodeURIComponent(project)}`);
+      qp.push(`group=${encodeURIComponent(groupMode)}`);
+      const q = `?${qp.join("&")}`;
       const response = await fetchBoard(`/api/workboard${q}`);
       const body = await response.json();
       if (seq !== sequence) return;
@@ -1864,6 +2006,7 @@ globalThis.WorkboardPage = (() => {
   return {
     open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges, flowGraph,
     nodeClass, isDecision, isRecentRow, isLongTailRow, rowMatchesFilter,
+    arrangeGroups,
     COL_W, NODE_W, LANE_H, GUTTER,
   };
 })();

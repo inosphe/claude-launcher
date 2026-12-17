@@ -503,4 +503,26 @@ const withExisting = {
 const crLayout2 = page.layoutRow(withExisting);
 assert.strictEqual(crLayout2.nodes.filter(n => n.key === 'issue:u-old').length, 1);
 
+// ---- virtual session-set groups --------------------------------------------
+const grp = { id: 'grp:abc', key: ['s1', 's2'], sessions: ['s1', 's2'],
+  source: 'creator', purity: 0.75, row_ids: ['r1', 'r3'] };
+const groupedRows = [
+  { id: 'r1', group: grp },
+  { id: 'r2', group: null },
+  { id: 'r3', group: grp },
+];
+const arranged = page.arrangeGroups(groupedRows, [grp]);
+assert.deepStrictEqual(Array.from(arranged, s => s.kind), ['group', 'row']);
+assert.deepStrictEqual(Array.from(arranged[0].rows, r => r.id), ['r1', 'r3']);
+assert.strictEqual(arranged[0].group.id, 'grp:abc');
+assert.strictEqual(arranged[1].row.id, 'r2');
+// a group with fewer than two visible rows stays standalone
+const oneVisible = page.arrangeGroups([{ id: 'r1', group: grp }], [grp]);
+assert.deepStrictEqual(Array.from(oneVisible, s => s.kind), ['row']);
+assert.strictEqual(oneVisible[0].row.id, 'r1');
+// a row's group object works even when the board's group list is absent
+const fallback = page.arrangeGroups(groupedRows, []);
+assert.deepStrictEqual(Array.from(fallback, s => s.kind), ['group', 'row']);
+assert.strictEqual(fallback[0].group.id, 'grp:abc');
+
 console.log('workboard_check: ok');

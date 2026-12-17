@@ -199,6 +199,109 @@ def test_waits_sync_and_bottlenecks_from_blocks_edges():
     assert board["counts"]["bottlenecks"] == 2
 
 
+def test_compute_groups_picks_best_session_subset_by_explained_priority():
+    sources = {
+        "e1": {"creator": ["A", "B", "C"], "thread": [], "working": []},
+        "e2": {"creator": ["A", "B", "D"], "thread": [], "working": []},
+        "e3": {"creator": ["A", "E"], "thread": [], "working": []},
+    }
+    result = workboard.compute_groups(sources, mode="creator")
+    assert result["selected"] == "creator"
+    assert len(result["groups"]) == 1
+    group = result["groups"][0]
+    # {A,B} explains 2/3 + 2/3 = 1.333, ahead of {A}'s 1/3 + 1/3 + 1/2.
+    assert group["key"] == ["A", "B"] and group["sessions"] == ["A", "B"]
+    assert group["row_ids"] == ["e1", "e2"]
+    assert group["source"] == "creator"
+    assert group["purity"] == round(4 / 6, 4)
+    assert set(result["assignment"]) == {"e1", "e2"}
+    # The key stays stable when the source sets list their sessions in a
+    # different order: the session tuple is unordered.
+    swapped = {
+        key: {"creator": list(reversed(value["creator"])), "thread": [], "working": []}
+        for key, value in sources.items()
+    }
+    again = workboard.compute_groups(swapped, mode="creator")
+    assert [g["key"] for g in again["groups"]] == [["A", "B"]]
+
+
+def test_compute_groups_min_purity_full_tuple_and_auto_mode():
+    # Subset {A} is the only shared key, but each row's overlap is 1/3.
+    loose = {
+        "e1": {"creator": ["A", "B", "C"], "thread": [], "working": []},
+        "e2": {"creator": ["A", "D", "E"], "thread": [], "working": []},
+    }
+    got = workboard.compute_groups(loose, mode="creator")
+    assert [(g["key"], g["row_ids"]) for g in got["groups"]] == [(["A"], ["e1", "e2"])]
+    strict = workboard.compute_groups(loose, mode="creator", min_purity=0.5)
+    assert strict["groups"] == [] and strict["assignment"] == {}
+    # A tuple longer than the subset cap is also a candidate as a whole.
+    full = {
+        "e1": {"creator": [f"s{i}" for i in range(5)], "thread": [], "working": []},
+        "e2": {"creator": [f"s{i}" for i in range(5)], "thread": [], "working": []},
+    }
+    got_full = workboard.compute_groups(full, mode="creator")
+    assert got_full["groups"][0]["key"] == [f"s{i}" for i in range(5)]
+    assert got_full["groups"][0]["purity"] == 1.0
+    # Auto evaluates every source and picks the one that groups the most rows.
+    mixed = {
+        "e1": {"creator": [], "thread": ["s1", "s2"], "working": ["s1", "s2"]},
+        "e2": {"creator": [], "thread": ["s1", "s2"], "working": ["s1", "s2"]},
+    }
+    auto = workboard.compute_groups(mixed, mode="auto")
+    assert auto["requested"] == "auto"
+    assert auto["selected"] == "thread"
+    assert auto["metrics"]["creator"]["assigned"] == 0
+    assert auto["metrics"]["thread"]["assigned"] == 2
+    assert auto["metrics"]["thread"]["avg_purity"] == 1.0
+    assert auto["groups"][0]["source"] == "thread"
+    assert auto["groups"][0]["row_ids"] == ["e1", "e2"]
+
+
+def test_rows_carry_virtual_groups_from_creators_and_threads():
+    board = workboard.build(
+        [S("s1", issue="e-1", status="busy"), S("s2", issue="e-2", status="busy")],
+        [],
+        issues=[
+            ISSUE("e-1", title="first", created_by="s7", status="in_progress",
+                  assignee="s1"),
+            ISSUE("e-2", title="second", created_by="s7", status="in_progress",
+                  assignee="s2"),
+        ],
+        now=NOW)
+    assert board["grouping"]["requested"] == "auto"
+    assert board["grouping"]["selected"] == "creator"
+    assert board["counts"]["groups"] == 1
+    assert len(board["groups"]) == 1
+    group = board["groups"][0]
+    assert group["key"] == ["s7"] and group["source"] == "creator"
+    assert group["row_ids"] == ["e-1", "e-2"]
+    assert group["counts"]["rows"] == 2 and group["counts"]["live"] == 2
+    assert group["pinned"] is False
+    for row in board["rows"]:
+        assert row["group"]["id"] == group["id"]
+        assert row["group"]["sessions"] == ["s7"]
+    # An explicit mode that finds no key leaves rows standalone.
+    other = workboard.build(
+        [S("s1", issue="e-1"), S("s2", issue="e-2")], [],
+        issues=[ISSUE("e-1", created_by="s7"), ISSUE("e-2", created_by="s7")],
+        now=NOW, group_mode="working")
+    assert other["grouping"]["selected"] == "working"
+    assert other["groups"] == []
+    assert all(r["group"] is None for r in other["rows"])
+    # Thread participants supply a key when creator sets do not.
+    threaded = workboard.build(
+        [S("s1", issue="e-1"), S("s2", issue="e-2")], [],
+        issues=[ISSUE("e-1"), ISSUE("e-2")],
+        threads=[{"id": "t1", "session": "s1", "issues": ["e-1"],
+                  "participants": ["s1", "s3"]},
+                 {"id": "t2", "session": "s2", "issues": ["e-2"],
+                  "participants": ["s2", "s3"]}],
+        now=NOW, group_mode="thread")
+    assert [(g["key"], g["row_ids"]) for g in threaded["groups"]] == [
+        (["s3"], ["e-1", "e-2"])]
+
+
 def test_agent_created_issues_belong_to_no_row_ride_creator_session_event():
     board = workboard.build(
         [S("s9", issue="row-1", status="busy"), S("s1", status="busy")], [],
@@ -512,8 +615,10 @@ def test_work_threads_reads_owners_and_work_report_issue_refs(tmp_path):
 
     st = threads_store.ThreadStore(tmp_path / "threads.sqlite3")
     t1 = st.open("s1", "s1", "mine", "context")["thread"]["id"]
+    st.invite("s1", t1, "s3")
     st.post("s1", t1, "update", kind="message",
-            data={"work_report": {"items": [{"title": "x", "state": "doing", "issue": "c-7"}]}})
+            data={"work_report": {"items": [
+                {"title": "x", "state": "doing", "issue": "c-7", "sessions": ["s4"]}]}})
     t2 = st.open("s2", "s2", "other", "ctx")["thread"]["id"]
     st.post("s2", t2, "update", kind="message",
             data={"work_report": {"items": [{"title": "y", "state": "doing", "issue": "c-7"}]}})
@@ -522,6 +627,8 @@ def test_work_threads_reads_owners_and_work_report_issue_refs(tmp_path):
     by_id = {r["id"]: r for r in rows}
     assert set(by_id) == {t1, t2}
     assert by_id[t2]["issues"] == ["c-7"]
+    assert by_id[t1]["participants"] == ["s1", "s3", "s4"]
+    assert by_id[t2]["participants"] == ["s2"]
 
 
 def test_pin_store_roundtrip_updates_and_limits(tmp_path):

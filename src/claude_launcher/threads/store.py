@@ -2174,7 +2174,9 @@ class ThreadStore:
         event needs -- title, open/closed, topic, last activity, the last
         message's excerpt, the unanswered ask count and id -- and ``issues``,
         the issue ids its work reports name, so the board can file a thread
-        under the right row. Newest activity first, at most ``limit``.
+        under the right row. ``participants`` names the sessions the thread
+        involves: its owner, the guests seated in it, and every session a work
+        report item names. Newest activity first, at most ``limit``.
         """
         names = [str(o) for o in owners or () if o]
         wanted = {str(i) for i in issues or () if i}
@@ -2225,6 +2227,27 @@ class ThreadStore:
                     " AND author = 'agent' AND json_extract(data, '$.answer') IS NULL"
                     " AND json_extract(data, '$.withdrawal') IS NULL ORDER BY seq",
                     (tid,)).fetchall()
+                participants = set()
+                if row["session"]:
+                    participants.add(str(row["session"]))
+                for gr in db.execute("SELECT session FROM guests WHERE thread = ?", (tid,)):
+                    if gr["session"]:
+                        participants.add(str(gr["session"]))
+                for mr in db.execute(
+                        "SELECT data FROM messages WHERE thread = ? AND data IS NOT NULL"
+                        " AND json_extract(data, '$.work_report') IS NOT NULL", (tid,)):
+                    try:
+                        mdata = json.loads(mr["data"] or "{}")
+                    except ValueError:
+                        continue
+                    work = mdata.get("work_report") if isinstance(mdata, dict) else None
+                    for item in (work or {}).get("items") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        for name in item.get("sessions") or []:
+                            name = str(name).strip().lstrip("@") if isinstance(name, str) else ""
+                            if name:
+                                participants.add(name)
                 out.append({
                     "id": tid, "thread": tid, "session": row["session"],
                     "title": row["title"] or "", "status": row["status"],
@@ -2234,6 +2257,7 @@ class ThreadStore:
                     "last_author": last["author"] if last is not None else "",
                     "open_asks": len(asks), "open_ask_id": asks[0]["mid"] if asks else None,
                     "issues": sorted(issue_of.get(tid) or ()),
+                    "participants": sorted(participants),
                 })
             out.sort(key=lambda t: (t["updated_at"] or "", t["id"]), reverse=True)
             return out[:limit]

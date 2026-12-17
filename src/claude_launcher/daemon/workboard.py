@@ -55,10 +55,12 @@ Each decision is an event on the row of the session that waits on it:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
 from datetime import datetime, timezone
+from itertools import combinations
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from aiohttp import web
@@ -98,6 +100,12 @@ MESSAGE_EVENT_LIMIT = 25
 
 #: Waiters listed on an issue that others wait on (the count stays whole).
 WAITERS_LIMIT = 20
+
+#: Virtual grouping (claunch-7oy1d): session-set subsets considered per row.
+GROUP_SUBSET_LIMIT = 4
+#: Session sources a row's virtual group key can come from.
+GROUP_SOURCES = ("creator", "thread", "working")
+GROUP_MODES = ("creator", "thread", "working", "union")
 
 #: Mesh log window: this many newest messages per mesh and nothing older
 #: than this age.
@@ -382,6 +390,151 @@ def issue_summary(it: Optional[Mapping[str, Any]], fallback_id: str) -> dict:
                                    "assignee", "created_at", "updated_at", "board")}
 
 
+def _group_name_ok(name: str) -> bool:
+    return bool(name) and name not in ("user", "system") and not name.startswith("operator:")
+
+
+def _source_rank_for(sources: Mapping[str, Any], name: str) -> float:
+    creator = name in (sources.get("creator") or ())
+    thread = name in (sources.get("thread") or ())
+    if creator and thread:
+        return 3.0
+    if creator:
+        return 2.0
+    if thread:
+        return 1.0
+    return 0.0
+
+
+def _group_one_mode(sets_by_row: Mapping[str, set], base: Mapping[str, Mapping[str, set]],
+                    mode: str, min_purity: float) -> dict:
+    sets = {rid: S for rid, S in sets_by_row.items() if S}
+    empty = {"groups": [], "assignment": {},
+             "metrics": {"assigned": 0, "explained": 0.0, "avg_purity": 0.0,
+                         "group_count": 0}}
+    if not sets:
+        return empty
+    candidate_keys = set()
+    for names in sets.values():
+        ordered = sorted(names)
+        upto = min(len(ordered), GROUP_SUBSET_LIMIT)
+        for size in range(1, upto + 1):
+            candidate_keys.update(combinations(ordered, size))
+        if len(ordered) > GROUP_SUBSET_LIMIT:
+            candidate_keys.add(tuple(ordered))
+    session_rows: Dict[str, set] = {}
+    for rid, names in sets.items():
+        for name in names:
+            session_rows.setdefault(name, set()).add(rid)
+    candidates: List[dict] = []
+    for key in candidate_keys:
+        members: Optional[set] = None
+        for name in key:
+            rows_with = session_rows.get(name) or set()
+            members = set(rows_with) if members is None else (members & rows_with)
+            if not members:
+                break
+        if not members or len(members) < 2:
+            continue
+        if min_purity > 0:
+            members = {rid for rid in members
+                       if (len(key) / len(sets[rid])) + 1e-12 >= min_purity}
+            if len(members) < 2:
+                continue
+        explained = sum(len(key) / len(sets[rid]) for rid in members)
+        source_rank = sum(
+            max(_source_rank_for(base[rid], name) for rid in members)
+            for name in key) / len(key)
+        candidates.append({
+            "key": key, "members": members, "explained": explained,
+            "support": len(members), "size": len(key),
+            "source_rank": source_rank,
+        })
+    candidates.sort(key=lambda c: (
+        -c["explained"], -c["support"], -c["size"], -c["source_rank"], c["key"]))
+    assigned: Dict[str, dict] = {}
+    groups: List[dict] = []
+    for cand in candidates:
+        remaining = {rid for rid in cand["members"] if rid not in assigned}
+        if len(remaining) < 2:
+            continue
+        key = cand["key"]
+        explained = sum(len(key) / len(sets[rid]) for rid in remaining)
+        purity = explained / len(remaining)
+        digest = hashlib.sha1("\x00".join(key).encode("utf-8")).hexdigest()[:12]
+        group = {
+            "id": f"grp:{digest}", "key": list(key), "sessions": list(key),
+            "source": mode, "row_ids": sorted(remaining),
+            "explained": round(explained, 4), "purity": round(purity, 4),
+            "source_rank": round(cand["source_rank"], 4),
+        }
+        groups.append(group)
+        for rid in remaining:
+            assigned[rid] = group
+    explained_total = sum(
+        len(g["key"]) / len(sets[rid]) for g in groups for rid in g["row_ids"])
+    assigned_count = len(assigned)
+    return {
+        "groups": groups,
+        "assignment": assigned,
+        "metrics": {
+            "assigned": assigned_count,
+            "explained": round(explained_total, 4),
+            "avg_purity": round(explained_total / assigned_count, 4) if assigned_count else 0.0,
+            "group_count": len(groups),
+        },
+    }
+
+
+def compute_groups(row_sources: Mapping[str, Mapping[str, Iterable[str]]], *,
+                   mode: str = "auto", min_purity: float = 0.0) -> dict:
+    """Virtual groups of rows keyed by an unordered session-set tuple.
+
+    Each row carries its session sets by source (``creator``, ``thread``,
+    ``working``). Every non-empty subset of a row's tuple up to
+    ``GROUP_SUBSET_LIMIT`` (plus the whole tuple when it is longer) is a
+    candidate key. A candidate needs at least two rows containing it; a
+    ``min_purity`` above zero also drops rows whose overlap ratio
+    ``|key| / |row set|`` falls below it. Candidates are ranked by
+    ``explained`` (sum of that ratio over members), support, key length,
+    source rank, then the key tuple, and assigned greedily so a row belongs to
+    one group. Unassigned rows stay standalone.
+
+    ``mode`` chooses the source: ``creator``, ``thread``, ``working``, or
+    ``union``. ``auto`` runs all four and picks the one with the highest
+    ``(assigned, explained, avg_purity, -group_count)``.
+    """
+    requested = mode if mode in GROUP_MODES or mode == "auto" else "auto"
+    base: Dict[str, Dict[str, set]] = {}
+    for rid, srcs in row_sources.items():
+        entry = {
+            src: {str(n) for n in (srcs.get(src) or ()) if _group_name_ok(str(n))}
+            for src in GROUP_SOURCES
+        }
+        entry["union"] = set().union(*(entry[src] for src in GROUP_SOURCES))
+        base[rid] = entry
+    modes = GROUP_MODES if requested == "auto" else (requested,)
+    results: Dict[str, dict] = {}
+    for name in modes:
+        sets_by_row = {rid: base[rid][name] for rid in row_sources}
+        results[name] = _group_one_mode(sets_by_row, base, name, min_purity)
+    selected = requested
+    if requested == "auto":
+        def score(name: str):
+            m = results[name]["metrics"]
+            return (m["assigned"], m["explained"], m["avg_purity"], -m["group_count"])
+        selected = max(modes, key=score)
+    chosen = results[selected]
+    return {
+        "requested": requested,
+        "selected": selected,
+        "min_purity": min_purity,
+        "metrics": {name: results[name]["metrics"] for name in modes},
+        "groups": chosen["groups"],
+        "assignment": chosen["assignment"],
+    }
+
+
 def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str, Any]],
           *, issues: Iterable[Mapping[str, Any]] = (),
           edges: Iterable[Mapping[str, Any]] = (), pins: Iterable[Mapping[str, Any]] = (),
@@ -389,7 +542,8 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
           threads: Iterable[Mapping[str, Any]] = (),
           messages: Iterable[Mapping[str, Any]] = (),
           nudges: Iterable[Mapping[str, Any]] = (),
-          now: Optional[float] = None, project: str = "") -> dict:
+          now: Optional[float] = None, project: str = "",
+          group_mode: str = "auto", min_purity: float = 0.0) -> dict:
     """The board from session rows, decisions and the issue graph.
 
     ``sessions``: dicts with ``name``, ``parent``, ``category``, ``status``
@@ -406,6 +560,9 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     ``nudges``: ``NudgeBoard.list`` rows (pending ones become events).
     ``project``: keep only rows filed under it (``"default"`` matches no
     project).
+    ``group_mode``: virtual group key source (``auto``, ``creator``,
+    ``thread``, ``working``, ``union``). ``min_purity``: optional minimum
+    overlap ratio for a row joining a group key.
     """
     now = time.time() if now is None else float(now)
     plans = plans or {}
@@ -665,6 +822,9 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             if key in row_map:
                 row_sessions[key].add(name)
 
+    def agent_created(by: str) -> bool:
+        return bool(by) and (by in sess or SESSION_NAME_RE.match(by) is not None)
+
     def row_keys_for_session(name: Optional[str]) -> List[str]:
         if not name or name not in sess:
             return []
@@ -774,9 +934,6 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     # open but whose root has no row: nobody holds it, no session works it and
     # it is not in progress, so the flow above never shows it. Put these in
     # the creator session's own event rather than a board-level backlog.
-    def agent_created(by: str) -> bool:
-        return bool(by) and (by in sess or SESSION_NAME_RE.match(by) is not None)
-
     created_by_creator: Dict[str, List[dict]] = {}
     for iid, it in by_id.items():
         if it["status"] in WAIT_ENDED_STATUSES:
@@ -880,6 +1037,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
 
     # -- threads -----------------------------------------------------------
     thread_seen = set()
+    thread_sources: Dict[str, set] = {}
     for t in threads or ():
         tid = str(t.get("id") or t.get("thread") or "")
         if not tid:
@@ -894,6 +1052,11 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             keys = row_keys_for_session(owner)
         if not keys:
             continue
+        participants = [str(x) for x in (t.get("participants") or ()) if x]
+        if not participants and owner:
+            participants = [owner]
+        for key in keys:
+            thread_sources.setdefault(key, set()).update(participants)
         ev = event(
             "thread", id=f"thread:{tid}", title=str(t.get("title") or tid),
             detail=excerpt(t.get("topic") or t.get("excerpt") or ""),
@@ -1023,6 +1186,64 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
         )
 
     rows.sort(key=row_key)
+
+    # -- virtual session-set groups ---------------------------------------
+    row_sources: Dict[str, Dict[str, set]] = {}
+    for r in rows:
+        rid = r["id"]
+        creator: set = set()
+        if r["issue_id"]:
+            id_set = set(descendants(rid)) | {rid}
+            for iid in id_set:
+                it = by_id.get(iid)
+                if not it:
+                    continue
+                by = it.get("created_by") or ""
+                if by and agent_created(by):
+                    creator.add(by)
+        row_sources[rid] = {
+            "creator": creator,
+            "thread": set(thread_sources.get(rid, ())),
+            "working": set(row_sessions.get(rid, ())),
+        }
+    grouping = compute_groups(row_sources, mode=group_mode, min_purity=min_purity)
+    row_by_id = {r["id"]: r for r in rows}
+    order_index = {r["id"]: i for i, r in enumerate(rows)}
+    for r in rows:
+        r["group"] = None
+    groups = grouping["groups"]
+    for g in groups:
+        g["row_ids"].sort(key=lambda rid: order_index.get(rid, len(order_index)))
+        members = [row_by_id[rid] for rid in g["row_ids"] if rid in row_by_id]
+        g["counts"] = {
+            "rows": len(members),
+            "pinned": sum(1 for r in members if r["pinned"]),
+            "needs_user": sum(r["needs_user"] for r in members),
+            "live": sum(r["live"] for r in members),
+            "busy": sum(r["busy"] for r in members),
+            "waiting": sum(r["counts"].get("waiting", 0) for r in members),
+            "bottlenecks": sum(r["counts"].get("bottlenecks", 0) for r in members),
+        }
+        g["pinned"] = g["counts"]["pinned"] > 0
+        g["last_activity_at"] = max(
+            (r["last_activity_at"] for r in members
+             if r["last_activity_at"] is not None), default=None)
+    groups.sort(key=lambda g: (
+        not g["pinned"],
+        -g["counts"]["needs_user"],
+        -g["counts"]["live"],
+        -(g["last_activity_at"] or 0.0),
+        g["id"],
+    ))
+    for g in groups:
+        brief = {
+            "id": g["id"], "key": list(g["key"]), "sessions": list(g["key"]),
+            "source": g["source"], "purity": g["purity"],
+        }
+        for rid in g["row_ids"]:
+            if rid in row_by_id:
+                row_by_id[rid]["group"] = brief
+
     attention: List[dict] = []
     for r in rows:
         for e in r["events"]:
@@ -1055,8 +1276,16 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "interested_waiting": len(attention),
             "waiting_issues": sum(r["counts"].get("waiting", 0) for r in rows),
             "bottlenecks": sum(r["counts"].get("bottlenecks", 0) for r in rows),
+            "groups": len(groups),
         },
         "attention": attention,
+        "grouping": {
+            "requested": grouping["requested"],
+            "selected": grouping["selected"],
+            "min_purity": grouping["min_purity"],
+            "metrics": grouping["metrics"],
+        },
+        "groups": groups,
         "rows": rows,
     }
 
@@ -1270,6 +1499,7 @@ def _path_name(value: Any) -> str:
 
 
 async def collect(app: Mapping[str, Any], *, project: str = "",
+                  group_mode: str = "auto", min_purity: float = 0.0,
                   now: Optional[float] = None) -> dict:
     """Read every source and build the work board."""
     now = time.time() if now is None else float(now)
@@ -1311,7 +1541,7 @@ async def collect(app: Mapping[str, Any], *, project: str = "",
         sessions, gathered["decisions"], issues=issues, edges=edges,
         pins=gathered["pins"], plans=gathered["plans"], threads=gathered["threads"],
         messages=gathered["messages"], nudges=gathered["nudges"],
-        now=now, project=project,
+        now=now, project=project, group_mode=group_mode, min_purity=min_purity,
     )
     result["sources"] = sources
     return result
@@ -1324,7 +1554,14 @@ async def collect(app: Mapping[str, Any], *, project: str = "",
 
 async def h_workboard(request: web.Request) -> web.Response:
     project = str(request.query.get("project") or "").strip()
-    board = await collect(request.app, project=project)
+    group_mode = str(request.query.get("group") or "auto").strip()
+    try:
+        min_purity = float(request.query.get("purity") or 0.0)
+    except ValueError:
+        min_purity = 0.0
+    min_purity = max(0.0, min(1.0, min_purity))
+    board = await collect(request.app, project=project, group_mode=group_mode,
+                          min_purity=min_purity)
     return web.json_response(board)
 
 
