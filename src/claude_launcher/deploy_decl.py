@@ -147,7 +147,13 @@ def compile_pattern(pattern: str) -> "re.Pattern[str]":
             )
         else:
             regex += _segment_regex(part) + ("" if last else "/")
-    return re.compile(regex + r"\Z")
+    # A bracket class can still be one ``re`` refuses (``[z-a]``). That is a
+    # declaration this module does not understand, so it is refused like any
+    # other -- never an exception that escapes the restart fallback.
+    try:
+        return re.compile(regex + r"\Z")
+    except re.error as exc:
+        raise DeclarationError(f"path pattern {pattern!r} is not valid: {exc}") from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -222,7 +228,9 @@ def parse(text: str) -> Declaration:
     if not isinstance(doc, dict):
         raise DeclarationError("the declaration must be a mapping")
     _unknown("top level", doc, _TOP_KEYS)
-    if doc.get("version") != 1:
+    # ``type(...) is int``: YAML ``true`` and ``1.0`` compare equal to 1 in
+    # Python and would otherwise pass as version 1.
+    if type(doc.get("version")) is not int or doc.get("version") != 1:
         raise DeclarationError(
             f"version {doc.get('version')!r} is not understood (expected 1)"
         )

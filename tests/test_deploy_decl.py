@@ -41,6 +41,9 @@ def target(text: str = DECL) -> deploy_decl.Target:
     "text, needle",
     [
         (DECL.replace("version: 1", "version: 2"), "version"),
+        (DECL.replace("version: 1", "version: true"), "version"),
+        (DECL.replace("version: 1", "version: 1.0"), "version"),
+        (DECL.replace("version: 1", "version: '1'"), "version"),
         (DECL + "extra: 1\n", "unknown key"),
         (DECL.replace("branch: master", "branch: master\n    restart: x"), "unknown key"),
         (DECL.replace("kind: claunch-daemon", "kind: command"), "unknown kind"),
@@ -49,6 +52,7 @@ def target(text: str = DECL) -> deploy_decl.Target:
         (DECL.replace('paths: ["src/pkg/static/**"]', "paths: []"), "non-empty list"),
         (DECL.replace('paths: ["src/pkg/static/**"]', 'paths: ["src/pkg/static/"]'), "name files"),
         (DECL.replace('paths: ["src/pkg/static/**"]', 'paths: ["src/a**"]'), "whole segment"),
+        (DECL.replace('paths: ["src/pkg/static/**"]', 'paths: ["src/[z-a].js"]'), "not valid"),
         ("- not a mapping\n", "mapping"),
         (": : :\n", "YAML"),
     ],
@@ -183,6 +187,20 @@ def test_plan_grades_tests_none_src_restart_static_reload(repo):
     assert deploy_decl.plan(repo, base=t2, tip=t3).grade == "restart"
 
 
+def test_a_rename_is_parsed_from_git_and_judged_on_both_paths(repo):
+    boot = git(repo, "rev-parse", "HEAD")
+    git(repo, "mv", "tests/test_a.py", "src/pkg/moved.py")
+    git(repo, "commit", "-q", "-m", "rename")
+    tip = git(repo, "rev-parse", "HEAD")
+    changes = deploy_decl.changed_paths(repo, boot, tip)
+    assert changes == [("R", "tests/test_a.py", "src/pkg/moved.py")]
+    plan = deploy_decl.plan(repo, base=boot, tip=tip)
+    assert plan.grade == "restart"
+    assert [(p.path, p.grade, p.status) for p in plan.paths] == [
+        ("tests/test_a.py", "none", "R"), ("src/pkg/moved.py", "restart", "R"),
+    ]
+
+
 def test_a_none_merge_followed_by_src_accumulates_from_the_boot_commit(repo):
     boot = git(repo, "rev-parse", "HEAD")
     commit(repo, {"tests/test_a.py": "b\n"}, "tests")
@@ -208,6 +226,14 @@ def test_the_declaration_is_read_from_the_tip(repo):
     # The working tree's copy is not consulted.
     (repo / ".claunch/deploy.yaml").write_text(DECL, encoding="utf-8")
     assert deploy_decl.plan(repo, base=boot, tip=tip).refused
+
+
+def test_an_invalid_pattern_in_the_tip_restarts_everything(repo):
+    boot = git(repo, "rev-parse", "HEAD")
+    broken = DECL.replace('"src/pkg/static/**"', '"src/[z-a].js"')
+    tip = commit(repo, {".claunch/deploy.yaml": broken, "tests/test_a.py": "d\n"}, "x")
+    plan = deploy_decl.plan(repo, base=boot, tip=tip)
+    assert plan.grade == "restart" and "not valid" in plan.refused
 
 
 def test_an_unknown_target_restarts_everything(repo):
