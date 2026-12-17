@@ -1386,6 +1386,18 @@ class PoolScheduler:
         url = pool_ref.remote_url(top, remote, push=True) or ""
         name = pool_ref.pool_ref(job_id)
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        # claunch-r1mxf: a worker checks this commit out; its LFS objects
+        # must be on the server before the ref is
+        from .. import lfs_push
+        try:
+            lfs_push.ensure_objects(top, remote, commit,
+                                    base_refs=(f"refs/remotes/{remote}/HEAD",
+                                               f"refs/remotes/{remote}/master",
+                                               f"refs/remotes/{remote}/main"),
+                                    timeout=cfg["push_timeout"], env=env)
+        except lfs_push.LfsPushError as exc:
+            raise Refused(f"LFS objects of {commit[:12]} not uploaded to {remote}: "
+                          f"{exc}") from None
         try:
             proc = _git(top, "push", remote, f"{commit}:{name}",
                         timeout=cfg["push_timeout"], env=env)

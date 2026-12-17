@@ -309,3 +309,18 @@ def test_real_publish_fails_when_a_body_is_missing_locally(remote_and_clone):
     with pytest.raises(milestone.MilestoneError, match="git lfs fetch"):
         milestone.publish(r.planner, str(r.work), "scope/s1")
     assert not _remote_has(r.bare, "refs/heads/scope/s1")
+
+
+def test_pool_prepare_stops_on_an_upload_failure(remote_and_clone, monkeypatch):
+    from claude_launcher.daemon import pool_scheduler
+    r = remote_and_clone
+    sha = _commit(r.work, "s1.txt", "x\n", "plain")
+    tree = git(r.work, "rev-parse", f"{sha}^{{tree}}")
+    sched = pool_scheduler.PoolScheduler(
+        None, SimpleNamespace(path=str(r.work.parent / "pool" / "pool.json")),
+        config=lambda: {**pool_scheduler.settings({}), "push_timeout": 30.0})
+    _refuse(monkeypatch)
+    info = {"toplevel": str(r.work), "ref": {"commit": sha, "tree": tree}}
+    with pytest.raises(pool_scheduler.Refused, match="upload refused"):
+        sched.prepare(info, "job-1")
+    assert git(r.bare, "for-each-ref", "--format=%(refname)") == "refs/heads/master"
