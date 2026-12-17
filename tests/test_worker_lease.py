@@ -9,7 +9,7 @@ import pytest
 
 from claude_launcher import worker_lease as wl
 
-from _pool_daemon import make_repo
+from _pool_daemon import git as pd_git, make_repo
 
 PLATFORM = {"os": "linux", "arch": "x86_64", "python": "3.12.1"}
 
@@ -321,3 +321,87 @@ def test_a_command_job_in_a_checkout_without_an_environment_uses_the_workers_pyt
                            job={"command": ["{python}", "probe.py", "0"]})
     assert (result["outcome"], result["exit_code"]) == ("passed", 0)
     assert "ARGS ['0']" in result["output_tail"]
+
+
+# ------------------------------- the remote the daemon pushed to (claunch-r1u0c)
+
+SECRET_URL = "https://user:ghp_secret0123@github.example/inosphe/claude-launcher.git"
+ABSENT = "f" * 40
+
+
+def _fetch_fails(tmp_path, *, push, remote_url):
+    """A lease whose commit is in no repository the worker reaches: the
+    release body and every post."""
+    def ws_of(repo):
+        pd_git(repo, "remote", "add", "origin", remote_url)
+        return workspace(repo)
+
+    job = {"commit": ABSENT, "ref": "refs/claunch/pool/g.1"}
+    if push is not None:
+        job["push"] = push
+    return _run_release(tmp_path, job, ws_of)
+
+
+def _run_release(tmp_path, job, ws_of):
+    repo, sha, tree = make_repo(tmp_path, {"tests/test_ok.py": "def test_ok():\n    pass\n"})
+    lease = lease_for(repo, sha, tree, [])
+    lease["job"].update(job)
+    posted = []
+
+    async def post(path, body):
+        posted.append((path, body))
+        return 200, {"accepted": True}
+
+    run = wl.LeaseRun(lease, post=post, workspace=ws_of(repo), width=1, platform=PLATFORM,
+                      root=tmp_path / "runs")
+    asyncio.run(run.run())
+    return next(b for p, b in posted if p.endswith("/release")), posted
+
+
+def test_a_push_to_another_repository_is_named_with_both_urls(tmp_path):
+    other = tmp_path / "other.git"
+    pd_git(tmp_path, "init", "-q", "--bare", str(other))
+    release, posted = _fetch_fails(
+        tmp_path, push={"remote": "origin", "url": SECRET_URL}, remote_url=str(other))
+    reason = release["reason"]
+    assert reason.startswith("commit not available: ")
+    assert "https://github.example/inosphe/claude-launcher.git (origin on the daemon)" in reason
+    assert f"this worker fetches from origin = {other}" in reason
+    assert "another repository" in reason
+    # No credential in anything the worker sent: the release, its log.
+    assert "ghp_secret0123" not in repr(posted)
+
+
+def test_a_push_to_the_same_repository_says_no_mismatch(tmp_path):
+    other = tmp_path / "other.git"
+    pd_git(tmp_path, "init", "-q", "--bare", str(other))
+    release, _ = _fetch_fails(tmp_path, push={"remote": "origin", "url": str(other) + "/"},
+                              remote_url=str(other))
+    assert release["reason"].startswith("commit not available: ")
+    assert "pushed to" not in release["reason"]
+
+
+def test_a_lease_without_push_is_released_as_before(tmp_path):
+    other = tmp_path / "other.git"
+    pd_git(tmp_path, "init", "-q", "--bare", str(other))
+    release, _ = _fetch_fails(tmp_path, push=None, remote_url=str(other))
+    assert release["reason"] == (f"commit not available: {ABSENT[:12]} could not be fetched "
+                                 f"from origin refs/claunch/pool/g.1")
+
+
+def test_a_worker_clone_without_the_remote_says_so(tmp_path):
+    release, posted = _run_release(
+        tmp_path, {"commit": ABSENT, "ref": "refs/claunch/pool/g.1",
+                   "push": {"remote": "origin", "url": SECRET_URL}}, workspace)
+    assert "this clone has no remote 'origin'" in release["reason"]
+    assert "ghp_secret0123" not in repr(posted)
+
+
+def test_a_commit_already_in_the_clone_runs_whatever_the_push_says(tmp_path):
+    """The comparison only explains a fetch that failed: a commit the clone
+    has needs no fetch."""
+    result, posted = _run_lease(
+        tmp_path, {"tests/test_ok.py": "def test_ok():\n    pass\n"},
+        job={"files": ["tests/test_ok.py"], "push": {"remote": "origin", "url": SECRET_URL}})
+    assert result["outcome"] == "passed"
+    assert not any(p.endswith("/release") for p, _ in posted)

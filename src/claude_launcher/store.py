@@ -1026,7 +1026,7 @@ DAEMON_DEFAULTS = {
     # after pool_max_attempts give-backs the request runs here. Only when a
     # worker is to run a request, its measuring commit (HEAD of a clean tree,
     # else a snapshot the client made, claunch-i5bqz.19) is pushed to
-    # pool_push_remote under refs/claunch/pool/<job id> within pool_push_timeout
+    # its remote (pool_remotes) under refs/claunch/pool/<job id> within pool_push_timeout
     # seconds, and the ref is deleted when the job ends; a ref nothing accounts
     # for is deleted after pool_ref_grace seconds, checked every pool_ref_sweep
     # seconds. A snapshot with untracked files goes to a worker only while
@@ -1041,7 +1041,17 @@ DAEMON_DEFAULTS = {
     # before it is offered again (claunch-i5bqz.23).
     "pool_baseline_retry_interval": 300,
     "pool_claim_timeout": 120,
-    "pool_push_remote": "origin",
+    # The remote each workspace's measuring commits go to (claunch-r1u0c):
+    # {<workspace name>: <remote name>, "*": <the rest>}; a workspace with no
+    # entry and no "*" pushes to 'origin'. The key is the name 'claunch
+    # workspace list' shows -- the one a worker's log names in "targeted job
+    # <id> of <workspace>" -- and the value a remote name of that workspace's
+    # checkouts ('git remote -v' there), not a URL. A key that is no
+    # workspace's name is logged as a warning once. The worker fetches from its
+    # own clone's remote; the lease carries the pushed URL so a worker whose
+    # remote is another repository says both in its release. It replaces
+    # pool_push_remote, whose value migrate_pool_remotes moves to "*".
+    "pool_remotes": {},
     "pool_push_protected": ["master", "main"],
     "pool_push_timeout": 60,
     "pool_ref_grace": 900,
@@ -2307,6 +2317,47 @@ def migrate_inbox_allow() -> dict:
 #: item 4): today's issues stay on the repository board, so that is what a
 #: relay must be able to ask for.
 DEFAULT_BOARD_TARGET = "claunch"
+
+
+#: the daemon key ``pool_remotes`` replaced (claunch-r1u0c)
+LEGACY_POOL_PUSH_REMOTE = "pool_push_remote"
+
+
+def migrate_pool_remotes() -> dict:
+    """Move ``daemon.pool_push_remote`` into ``daemon.pool_remotes["*"]`` and
+    drop the old key (claunch-r1u0c). A ``"*"`` already in ``pool_remotes``
+    is kept: the old value is then dropped unused. A value that is no
+    non-empty text is dropped too (it never named a remote the scheduler
+    used). Runs at every daemon start and changes nothing once the old key is
+    gone. Returns ``{"ran", "old", "moved", "kept"}``: ``ran`` False when there
+    was no old key; ``moved`` when the old value became ``"*"``; ``kept`` the
+    ``"*"`` that won over it."""
+    result = {"ran": False, "old": None, "moved": False, "kept": None}
+    block = load().get("daemon")
+    if not isinstance(block, dict) or LEGACY_POOL_PUSH_REMOTE not in block:
+        return result  # nothing to move: the file is not rewritten
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict) or LEGACY_POOL_PUSH_REMOTE not in block:
+            return
+        result["ran"] = True
+        old = block.pop(LEGACY_POOL_PUSH_REMOTE)
+        result["old"] = old
+        remotes = block.get("pool_remotes")
+        remotes = dict(remotes) if isinstance(remotes, dict) else {}
+        if "*" in remotes:
+            result["kept"] = remotes["*"]
+        elif isinstance(old, str) and old.strip():
+            remotes["*"] = old.strip()
+            result["moved"] = True
+        if remotes:
+            block["pool_remotes"] = remotes
+        if not block:
+            doc.pop("daemon", None)
+
+    update(_mutate)
+    return result
 
 
 def set_daemon_field(key: str, value) -> None:

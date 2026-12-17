@@ -140,18 +140,18 @@ const registry = {
   setting: {
     values: { enabled: true, heartbeat: 15, lease_timeout: 60, lease_limit: 10800, worker_timeout: 60,
       schedule: true, dispatch_order: [], max_attempts: 3, claim_timeout: 900,
-      push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {},
+      remotes: {}, push_protected: ["master"], push_timeout: 120, require_platform: {},
       stall_timeout: 1800, stall_timeout_testing: 7200, baseline_retry_interval: 300 },
     defaults: { enabled: true, heartbeat: 15, lease_timeout: 60, lease_limit: 10800, worker_timeout: 60,
       schedule: true, dispatch_order: [], max_attempts: 3, claim_timeout: 900,
-      push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {},
+      remotes: {}, push_protected: ["master"], push_timeout: 120, require_platform: {},
       stall_timeout: 1800, stall_timeout_testing: 7200, baseline_retry_interval: 300 },
     limits: { heartbeat: [1, 3600], lease_timeout: [1, 86400], lease_limit: [60, 604800], worker_timeout: [1, 86400],
       max_attempts: [1, 20], claim_timeout: [1, 86400], push_timeout: [1, 3600],
       stall_timeout: [60, 604800], stall_timeout_testing: [60, 604800], baseline_retry_interval: [1, 86400] },
     kinds: { enabled: "bool", heartbeat: "number", lease_timeout: "number", lease_limit: "number", worker_timeout: "number",
       schedule: "bool", dispatch_order: "order", max_attempts: "int", claim_timeout: "number",
-      push_remote: "text", push_protected: "list", push_timeout: "number", require_platform: "platform",
+      remotes: "remotes", push_protected: "list", push_timeout: "number", require_platform: "platform",
       stall_timeout: "number", stall_timeout_testing: "number", baseline_retry_interval: "number" },
   },
   // The dispatch order (claunch-i5bqz.24): slots in effect and the last placements.
@@ -812,7 +812,7 @@ const server = http.createServer((req, res) => {
     const before = written().length;
     const settled = async (n) => {
       for (let i = 0; i < 100 && written().length < n; i++) await page.waitForTimeout(50);
-      await page.waitForFunction(() => !document.querySelector("#pool-setting-push_remote").disabled);
+      await page.waitForFunction(() => !document.querySelector("#pool-setting-remotes").disabled);
     };
     await page.fill("#pool-setting-max_attempts", "5");
     await page.press("#pool-setting-max_attempts", "Tab");
@@ -821,8 +821,8 @@ const server = http.createServer((req, res) => {
     await page.fill("#pool-setting-push_protected", "master, release");
     await page.press("#pool-setting-push_protected", "Tab");
     await settled(before + 2);
-    await page.fill("#pool-setting-push_remote", "upstream");
-    await page.press("#pool-setting-push_remote", "Tab");
+    await page.fill("#pool-setting-remotes", "claude-launcher=github.ncsoft.com, *=origin");
+    await page.press("#pool-setting-remotes", "Tab");
     await settled(before + 3);
     await page.locator("#pool-setting-schedule").uncheck();
     await settled(before + 4);
@@ -835,7 +835,7 @@ const server = http.createServer((req, res) => {
     for (let i = 0; i < 100 && written().length < before + 6; i++) await page.waitForTimeout(50);
     assert.deepEqual(written().slice(before), [
       { max_attempts: 5 }, { push_protected: ["master", "release"] },
-      { push_remote: "upstream" }, { schedule: false },
+      { remotes: { "claude-launcher": "github.ncsoft.com", "*": "origin" } }, { schedule: false },
       { require_platform: { os: "linux" } }, { require_platform: { os: "linux", wsl: true } },
     ], "each scheduler key is written in its own type, one field per change");
     let n = written().length;
@@ -844,20 +844,20 @@ const server = http.createServer((req, res) => {
     await settled(n + 1);
     assert.deepEqual(written().pop(), { push_protected: [] }, "an empty list is a list of its own");
     n = written().length;
-    await page.fill("#pool-setting-push_remote", "");
-    await page.press("#pool-setting-push_remote", "Tab");
+    await page.fill("#pool-setting-remotes", "");
+    await page.press("#pool-setting-remotes", "Tab");
     await settled(n + 1);
-    await page.waitForFunction(() => document.querySelector("#pool-setting-push_remote").value === "origin");
-    assert.deepEqual(written().pop(), { push_remote: null }, "an empty text field restores the default");
+    await page.waitForFunction(() => document.querySelector("#pool-setting-remotes").value === "");
+    assert.deepEqual(written().pop(), { remotes: null }, "an empty remotes field restores the default");
 
     /* 9. a text field being typed in keeps its value and focus */
     const count = written().length;
-    await page.fill("#pool-setting-push_remote", "typed-remote");
+    await page.fill("#pool-setting-remotes", "typed-remote");
     await page.waitForTimeout(1100);
     await refresh();
-    assert.equal(await page.inputValue("#pool-setting-push_remote"), "typed-remote", "a typed text value survives a redraw");
+    assert.equal(await page.inputValue("#pool-setting-remotes"), "typed-remote", "a typed text value survives a redraw");
     assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id),
-      "pool-setting-push_remote", "the text field being typed in keeps focus across the redraw");
+      "pool-setting-remotes", "the text field being typed in keeps focus across the redraw");
     assert.equal(written().length, count, "a poll while typing saves nothing");
     await page.evaluate(() => document.activeElement.blur());
 

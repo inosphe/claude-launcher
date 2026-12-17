@@ -10,7 +10,7 @@ from claude_launcher import store
 from claude_launcher.daemon import pool_scheduler, worker_pool
 from claude_launcher.daemon.worker_pool import POOL_SETTING_KEYS, PoolError
 
-SCHEDULER_FIELDS = ("schedule", "dispatch_order", "max_attempts", "claim_timeout", "push_remote",
+SCHEDULER_FIELDS = ("schedule", "dispatch_order", "max_attempts", "claim_timeout", "remotes",
                     "push_protected", "push_timeout", "require_platform", "ref_grace", "ref_sweep",
                     "snapshot_untracked")
 
@@ -41,7 +41,9 @@ def test_every_scheduler_key_is_a_row_with_the_scheduler_default():
     assert state["kinds"]["require_platform"] == "platform"
     assert state["kinds"]["dispatch_order"] == "order"
     assert "targeted_after" not in POOL_SETTING_KEYS
-    assert "push_remote" not in state["limits"] and "max_attempts" in state["limits"]
+    assert state["kinds"]["remotes"] == "remotes"
+    assert "remotes" not in state["limits"] and "max_attempts" in state["limits"]
+    assert "pool_push_remote" not in store.DAEMON_DEFAULTS  # moved to pool_remotes["*"]
 
 
 def test_the_scheduler_reads_what_was_saved_at_the_ends_of_each_range(saved):
@@ -55,7 +57,8 @@ def test_the_scheduler_reads_what_was_saved_at_the_ends_of_each_range(saved):
 
 def test_each_key_is_saved_and_restored(saved):
     good = {"schedule": False, "dispatch_order": ["w-1", "local", "w-2"], "max_attempts": 5, "claim_timeout": 30,
-            "push_remote": "upstream", "push_protected": ["release", "main"], "push_timeout": 90,
+            "remotes": {"claude-launcher": "github.ncsoft.com", "*": "upstream"},
+            "push_protected": ["release", "main"], "push_timeout": 90,
             "ref_grace": 120, "ref_sweep": 60, "snapshot_untracked": False,
             "require_platform": {"os": "linux", "wsl": True, "python": "3.12"}}
     out = worker_pool.set_settings(good)
@@ -75,7 +78,8 @@ def test_each_key_is_saved_and_restored(saved):
     {"dispatch_order": ["a b"]}, {"dispatch_order": [""]}, {"dispatch_order": [3]},
     {"dispatch_order": ["w"] * 51}, {"max_attempts": 0},
     {"max_attempts": 2.5}, {"max_attempts": 21}, {"max_attempts": True}, {"claim_timeout": 0},
-    {"push_timeout": 3601}, {"push_remote": ""}, {"push_remote": "two words"}, {"push_remote": 3},
+    {"push_timeout": 3601}, {"remotes": "origin"}, {"remotes": {"ws": ""}}, {"remotes": {"ws": "two words"}},
+    {"remotes": {"": "origin"}}, {"remotes": {"ws": 3}}, {"remotes": ["origin"]},
     {"push_protected": "master"}, {"push_protected": ["a b"]}, {"push_protected": [""]},
     {"require_platform": "linux"}, {"require_platform": {"os": "beos"}},
     {"require_platform": {"wsl": "yes"}}, {"require_platform": {"python": "3"}},

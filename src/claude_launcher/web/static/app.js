@@ -47527,8 +47527,29 @@ function poolSameValue(a, b) {
 function poolSettingInputValue(kind, text) {
   const t = String(text).trim();
   if (kind === "list") return t === "" ? [] : t.split(",").map((w) => w.trim()).filter(Boolean);
+  if (kind === "remotes") return t === "" ? null : poolRemotesParse(t);
   if (t === "") return null;
   return kind === "text" ? t : Number(t);
+}
+
+/* pool_remotes (claunch-r1u0c) as one line of text: "ws=remote, *=origin".
+   A pair without "=" is kept whole as a key with no remote, so the server
+   refuses it and says why instead of the box dropping it unsaid. */
+function poolRemotesText(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return String(value ?? "");
+  return Object.entries(value).map(([k, v]) => `${k}=${v}`).join(", ");
+}
+
+function poolRemotesParse(text) {
+  const out = {};
+  for (const pair of String(text).split(",")) {
+    const p = pair.trim();
+    if (!p) continue;
+    const at = p.indexOf("=");
+    if (at < 0) out[p] = "";
+    else out[p.slice(0, at).trim()] = p.slice(at + 1).trim();
+  }
+  return out;
 }
 
 /* A number box holding text that is no number reads as "" and would be saved
@@ -47616,7 +47637,8 @@ function poolSettingField(field, label, unit, detail) {
   input.id = `pool-setting-${field}`;
   input.disabled = st.busy;
   const head = el("label", "sweep-batch-label", `${label} `);
-  const shown = (v) => (Array.isArray(v) ? v.join(", ") : String(v));
+  const shown = (v) => (Array.isArray(v) ? v.join(", ")
+    : kind === "remotes" ? (poolRemotesText(v) || tx("pool.setting.remotes-empty")) : String(v));
   if (kind === "bool") {
     input.type = "checkbox";
     input.checked = st.values[field] !== false;
@@ -47632,7 +47654,9 @@ function poolSettingField(field, label, unit, detail) {
     } else {
       input.type = "text";
     }
-    input.value = st.values[field] === undefined || st.values[field] === null ? "" : shown(st.values[field]);
+    const saved = st.values[field];
+    input.value = saved === undefined || saved === null ? ""
+      : kind === "remotes" ? poolRemotesText(saved) : shown(saved);
     input.addEventListener("change", () => {
       if (input.validity.badInput) poolSettingRefuse(label);
       else savePoolSetting(field, poolSettingInputValue(kind, input.value));
@@ -47728,7 +47752,7 @@ function poolSettingCard() {
   card.appendChild(poolSettingField("max_attempts", tx("pool.setting.max-attempts"), "", tx("pool.setting.max-attempts-detail")));
   card.appendChild(poolSettingField("baseline_retry_interval", tx("pool.setting.baseline-retry-interval"), tx("pool.unit.seconds"), tx("pool.setting.baseline-retry-interval-detail")));
   card.appendChild(poolSettingField("claim_timeout", tx("pool.setting.claim-timeout"), tx("pool.unit.seconds"), tx("pool.setting.claim-timeout-detail")));
-  card.appendChild(poolSettingField("push_remote", tx("pool.setting.push-remote"), "", tx("pool.setting.push-remote-detail")));
+  card.appendChild(poolSettingField("remotes", tx("pool.setting.remotes"), "", tx("pool.setting.remotes-detail")));
   card.appendChild(poolSettingField("push_protected", tx("pool.setting.push-protected"), "", tx("pool.setting.push-protected-detail")));
   card.appendChild(poolSettingField("push_timeout", tx("pool.setting.push-timeout"), tx("pool.unit.seconds"), tx("pool.setting.push-timeout-detail")));
   card.appendChild(poolSettingField("ref_grace", tx("pool.setting.ref-grace"), tx("pool.unit.seconds"), tx("pool.setting.ref-grace-detail")));

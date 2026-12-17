@@ -2889,3 +2889,133 @@ def test_the_cooldown_survives_a_scheduler_restart(tmp_path, repo):
 def test_the_cooldown_setting_is_read_with_its_default():
     assert pool_scheduler.settings({})["checkout_fail_cooldown"] == 3600.0
     assert pool_scheduler.settings({"daemon": {"pool_checkout_fail_cooldown": 30}})["checkout_fail_cooldown"] == 30
+
+
+# ---- the remote per workspace and the pushed URL (claunch-r1u0c) ----------- #
+
+def _second_remote(tmp_path, clone, name="ncsoft") -> Path:
+    """Another bare repository, a remote ``name`` of the clone."""
+    other = tmp_path / f"{name}.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "master", str(other)], check=True)
+    _git(clone, "remote", "add", name, str(other))
+    return other
+
+
+def test_pool_remotes_sends_a_workspace_to_its_own_remote(tmp_path, repo):
+    clone, bare = repo
+    other = _second_remote(tmp_path, clone)
+
+    async def run():
+        rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft"})
+        rec = rig.worker()
+        answer = await _sweep(rig)
+        await rig.sched.run_once()
+        job = (await _claim(rig, rec))["job"]
+        assert _pool_refs(other) == [job["ref"]] and _pool_refs(bare) == []
+        rig.sched.give_back(answer["grant_id"], "test")
+        await rig.sched._collect()
+        return job
+
+    job = asyncio.run(run())
+    assert job["push"] == {"remote": "ncsoft", "url": str(other)}
+    assert _pool_refs(other) == []  # deleted from where it was pushed
+
+
+def test_a_workspace_without_an_entry_takes_origin(tmp_path, repo):
+    clone, bare = repo
+    other = _second_remote(tmp_path, clone)
+
+    async def run():
+        rig = Rig(tmp_path, clone, remotes={"elsewhere": "ncsoft"})
+        rec = rig.worker()
+        await _sweep(rig)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert _pool_refs(bare) == [job["ref"]] and _pool_refs(other) == []
+    assert job["push"] == {"remote": "origin", "url": str(bare)}
+
+
+def test_the_orphan_sweep_reads_each_workspace_at_its_remote(tmp_path, repo):
+    clone, bare = repo
+    other = _second_remote(tmp_path, clone)
+    head = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "push", "-q", "ncsoft", f"{head}:refs/claunch/pool/stray.1")
+    rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft"})
+    rig.sched._candidate_tops = lambda: [(str(clone), "claunch")]
+    rows = asyncio.run(rig.sched.refs_state())["refs"]
+    remote_rows = [r for r in rows if r["where"] == "remote" and r["ref"]]
+    assert [(r["ref"], r["remote"]) for r in remote_rows] == [("refs/claunch/pool/stray.1", "ncsoft")]
+    out = asyncio.run(rig.sched.cleanup_refs(None, apply=True))
+    assert [r["ref"] for r in out["deleted"]] == ["refs/claunch/pool/stray.1"]
+    assert _pool_refs(other) == []
+
+
+def test_the_lease_carries_no_credential_of_the_push_url(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    entry = {"grant_id": "g1", "label": "t", "cls": "targeted",
+             "borrow_info": rig.info(("tests/test_ok.py",))}
+    job = rig.sched.job_for(entry, 1, "refs/claunch/pool/g1.1", None,
+                            {"remote": "origin", "url": "https://u:ghp_tok@h.example/o/r.git"})
+    assert job["push"] == {"remote": "origin", "url": "https://h.example/o/r.git"}
+    job_id = rig.pool.offer(dict(job, push={"remote": "origin",
+                                            "url": "https://ghp_tok@h.example/o/r.git"}))
+    assert rig.pool.jobs[job_id]["push"]["url"] == "https://h.example/o/r.git"
+
+
+def test_the_push_log_line_says_no_credential(tmp_path, repo, caplog):
+    clone, bare = repo
+    _git(clone, "config", "remote.origin.url", "https://u:ghp_tok@h.example/o/r.git")
+    _git(clone, "config", "remote.origin.pushurl", str(bare))
+    rig = Rig(tmp_path, clone)
+    info = rig.info()
+    with caplog.at_level(logging.INFO, logger=pool_scheduler.log.name):
+        placed = rig.sched.prepare(info, "g9.1")
+    assert placed["url"] == str(bare) and placed["remote"] == "origin"
+    assert "ghp_tok" not in caplog.text
+
+
+def test_an_unknown_pool_remotes_key_is_warned_about_once(tmp_path, repo, caplog):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft", "claude_launcher": "ncsoft",
+                                        "*": "origin"})
+    with caplog.at_level(logging.WARNING, logger=pool_scheduler.log.name):
+        assert rig.sched.warn_unknown_remote_keys({"claunch", "shelter"}) == ["claude_launcher"]
+        assert rig.sched.warn_unknown_remote_keys({"claunch", "shelter"}) == []
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 1 and "'claude_launcher'" in warned[0] and "claunch, shelter" in warned[0]
+
+
+def test_pool_remotes_reads_only_text_pairs():
+    assert pool_scheduler._remotes({"a": "r", "b": "", "": "r", "c": 3, " d ": " s "}) \
+        == {"a": "r", "d": "s"}
+    assert pool_scheduler._remotes(["a"]) == {} and pool_scheduler._remotes(None) == {}
+
+
+def test_a_workspace_entry_wins_over_star_and_star_over_origin(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft", "*": "upstream"})
+    assert rig.sched.remote_for("claunch") == "ncsoft"
+    assert rig.sched.remote_for("shelter") == "upstream"
+    rig.cfg["remotes"] = {"claunch": "ncsoft"}
+    assert rig.sched.remote_for("shelter") == "origin"
+    rig.cfg["remotes"] = {}
+    assert rig.sched.remote_for("claunch") == "origin"
+
+
+def test_a_star_entry_sends_an_unnamed_workspace_there(tmp_path, repo):
+    clone, bare = repo
+    other = _second_remote(tmp_path, clone)
+
+    async def run():
+        rig = Rig(tmp_path, clone, remotes={"elsewhere": "origin", "*": "ncsoft"})
+        rec = rig.worker()
+        await _sweep(rig)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert _pool_refs(other) == [job["ref"]] and _pool_refs(bare) == []
+    assert job["push"] == {"remote": "ncsoft", "url": str(other)}
