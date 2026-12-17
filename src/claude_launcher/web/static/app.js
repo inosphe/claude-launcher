@@ -29360,6 +29360,122 @@ async function refreshTermWindow() {
   renderTermWindow(v);
 }
 
+/* ---- remote terminal line (#term-remote, claunch-supqt) ----
+   A session's requests for a remote terminal (daemon/terminal_hub.py,
+   docs/remote-terminal.md) and the grants it holds, under the measurement
+   window strip of the same panel: waiting for the person, with the three
+   limits and Reject; or in use, until when, whether the PC's pool worker is
+   on a lease, with Revoke. The person answers here or on the notification
+   card (refreshTerminalGate); both post to the same routes. Up only while
+   the session has a request or a grant. */
+let termRemoteView = null;    // the last GET /api/sessions/<name>/terminal
+let termRemoteBusy = new Set();
+let termRemoteError = "";
+
+
+function termRemoteClock(iso) {
+  if (!iso) return "";
+  const t = new Date(iso);
+  if (isNaN(t.getTime())) return "";
+  return t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+async function termRemoteAct(key, path, body) {
+  if (termRemoteBusy.has(key)) return;
+  termRemoteBusy.add(key);
+  renderTermRemote(termRemoteView);
+  try {
+    termRemoteError = await terminalPost(path, body);
+  } finally {
+    termRemoteBusy.delete(key);
+  }
+  await refreshTermRemote();
+  if (typeof refreshTerminalGate === "function") refreshTerminalGate();
+}
+
+function termRemoteFacts(r) {
+  if (r.kind === "request") {
+    const parts = ["waiting for your approval"];
+    if (r.reason) parts.push(r.reason);
+    return parts;
+  }
+  const parts = [r.online ? "in use" : "in use (terminal offline)"];
+  if (r.expiry === "1h") parts.push(`expires ${termRemoteClock(r.expires_at_iso)}`);
+  else if (r.expiry === "session") parts.push("until this session ends");
+  else parts.push("no time limit");
+  if (r.running) parts.push(`${r.running} running`);
+  return parts;
+}
+
+function renderTermRemote(v) {
+  const box = $("term-remote");
+  if (!box) return;
+  if (v && v.session !== currentName) v = null;   // a previous session's read
+  termRemoteView = v;
+  const rows = (v && v.rows) || [];
+  const show = rows.length > 0 && currentPage === "terminal" && !!currentName;
+  const sig = show ? rows.map((r) => `${r.kind}:${r.id}`).join(",") : "hidden";
+  const changed = box.dataset.sig !== sig;
+  box.dataset.sig = sig;
+  if (!show) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    if (changed) refitSoon(60);
+    return;
+  }
+  box.innerHTML = "";
+  for (const r of rows) {
+    const line = el("div", `tr-line tr-${r.kind}`);
+    line.appendChild(el("span", "tr-head", `terminal ${r.terminal || r.terminal_id}`));
+    line.appendChild(el("span", "tr-facts", termRemoteFacts(r).join(" · ")));
+    if (r.kind === "grant" && r.pool_lease_active) {
+      const lease = el("span", "tr-lease", "pool lease in progress");
+      lease.title = "this PC's pool worker is running a test lease: commands share its CPU and disk";
+      line.appendChild(lease);
+    }
+    const acts = line.appendChild(el("span", "tr-acts"));
+    const busy = termRemoteBusy.has(r.id);
+    const button = (text, cls, title, onClick) => {
+      const b = el("button", `wf-btn ${cls}`, text);
+      b.type = "button";
+      b.title = title;
+      b.disabled = busy;
+      b.addEventListener("click", onClick);
+      acts.appendChild(b);
+    };
+    if (r.kind === "request") {
+      for (const [expiry, text, title] of TERMINAL_EXPIRIES) {
+        button(text, "approve", title, () => termRemoteAct(
+          r.id, `/api/terminal-requests/${encodeURIComponent(r.id)}/approve`, { expiry }));
+      }
+      button("Reject", "clear", "refuse the request; nothing runs", () => termRemoteAct(
+        r.id, `/api/terminal-requests/${encodeURIComponent(r.id)}/reject`));
+    } else {
+      button("Revoke", "clear", "end this session's access now; its running commands are stopped",
+        () => termRemoteAct(r.id, `/api/terminal-grants/${encodeURIComponent(r.id)}/revoke`));
+    }
+    box.appendChild(line);
+  }
+  if (termRemoteError) box.appendChild(el("div", "tr-error", termRemoteError));
+  box.classList.remove("hidden");
+  if (changed) refitSoon(60);
+}
+
+async function refreshTermRemote() {
+  const name = currentName;
+  if (!name || currentPage !== "terminal") { renderTermRemote(null); return; }
+  let v = null;
+  try {
+    const resp = await api(`/api/sessions/${encodeURIComponent(name)}/terminal`);
+    if (!resp.ok) { renderTermRemote(null); return; } // older daemon: no route
+    v = await resp.json();
+  } catch {
+    return;
+  }
+  if (name !== currentName || currentPage !== "terminal") return;
+  renderTermRemote(v);
+}
+
 /* ---- keep-warm (claunch-uz50d) ----
    The daemon's keep-warm clock (daemon/keepwarm.py) types a short ping into
    an idle session before its prompt cache expires, in two cases: the session
@@ -35533,6 +35649,8 @@ function showView(name) {
   // place in the queue, re-asked-for on the way back in.
   if (!showTerm) renderTermWindow(null);
   else refreshTermWindow();
+  if (!showTerm) renderTermRemote(null);
+  else refreshTermRemote();
   // The timer line, the same way: re-asked-for on the way back in. It stays
   // on the session's HTML view too (claunch-hjux5); openTranscript re-asks
   // once the page knows which session it reads.
@@ -81429,7 +81547,7 @@ const NOTICE_BARS = [
   "#mobile-top", "#mobile-pane-row", "#mobile-notice-row", "#session-tabs", "#term-header",
   "#term-fatal-row", "#term-landing-row", "#term-subproc-row", "#mobile-landing-row",
   "#term-queued", "#term-window", "#term-timers", "#term-procs",
-  "#term-cflow",
+  "#term-cflow", "#term-remote",
   ".wf-head", ".page-head",
 ].join(", ");
 const NOTICE_TOP = 12;         // no bar at all: the corner it always had
@@ -82748,6 +82866,8 @@ const NOTICE_SOURCES = [
     refresh: () => refreshAdoptGate(), row: noticeRowAdopt },
   { id: "execute", label: "agent requests to run a person's action", gate: true,
     refresh: () => refreshExecuteGate(), row: noticeRowExecute },
+  { id: "terminal", label: "remote terminal requests and enrolments", gate: true,
+    refresh: () => refreshTerminalGate(), row: noticeRowTerminal },
   { id: "broadcast", label: "agent messages to five or more sessions", gate: true,
     deadline: "expires as a refusal at its deadline (5 minutes): nothing is sent",
     refresh: () => refreshBroadcastGate(), row: noticeRowBroadcast },
@@ -88624,6 +88744,172 @@ async function refreshAdoptGate() {
 }
 
 /* ------------------------------------------------------------------ */
+/* remote terminals: a session asks for a PC, a PC asks to enrol      */
+/* ------------------------------------------------------------------ */
+/* daemon/terminal_hub.py (claunch-supqt, docs/remote-terminal.md). Two
+   kinds of card wait on a person here: a session's request for a remote
+   terminal (Approve for 1 hour / until the session ends / with no limit, or
+   Reject), and a remote PC's enrolment (`claunch terminal run`, Approve or
+   Reject). Nothing runs on a PC without a grant, and time never grants one:
+   an unanswered request waits. The answer is typed into the asking
+   session's terminal by the daemon. The session's own panel shows the same
+   request on its #term-remote line. */
+const TERMINAL_EXPIRIES = [
+  ["1h", "1 hour", "grant this terminal to the session for one hour"],
+  ["session", "until session ends", "grant it until the session ends"],
+  ["forever", "no limit", "grant it with no time limit (revoke it here at any time)"],
+];
+
+/* One decision post, shared by the #term-remote line and the card: the
+   refusal's reason, or "" when the daemon took it. A refusal is also a page
+   notice. */
+async function terminalPost(path, body) {
+  let resp;
+  let doc = {};
+  try {
+    resp = await api(path, { method: "POST", body: JSON.stringify(body || {}) });
+    doc = await resp.json().catch(() => ({}));
+  } catch {
+    return "terminal: could not reach the daemon";
+  }
+  if (resp.ok) return "";
+  const why = doc.error || `HTTP ${resp.status}`;
+  notify("terminal: refused", why, { source: "page", kind: "warn" });
+  return `terminal: ${why}`;
+}
+
+const TERMINAL_GATE_PREFIX = "terminal-gate-";
+const TERMINAL_GATE_WAIT = "no deadline: waits until you answer — time never grants it";
+
+function terminalGateRecords(body) {
+  const out = [];
+  for (const r of (body && body.requests) || []) {
+    out.push({ ...r, kind: "request" });
+  }
+  for (const t of (body && body.terminals) || []) {
+    out.push({ ...t, id: t.terminal_id, kind: "enrol" });
+  }
+  return out;
+}
+
+function terminalGateTitle(rec) {
+  if (rec.kind === "enrol") {
+    const plat = rec.platform || {};
+    return `terminal enrolment: ${rec.name || "?"} (${plat.os || "?"}${plat.wsl ? ", WSL" : ""})`;
+  }
+  return `terminal access requested: ${rec.terminal || rec.terminal_id || "?"}`;
+}
+
+function terminalGateBody(node, rec) {
+  const sub = el("div", "notice-sub");
+  if (rec.kind === "enrol") {
+    sub.appendChild(el("span", null,
+      `${rec.hostname || "a PC"} asks to serve this daemon as a remote terminal`));
+    node.appendChild(sub);
+    node.appendChild(el("div", "notice-sub gate-effects",
+      "effects: approved, it can run the commands of sessions you grant it to — each grant is asked for separately"));
+  } else {
+    sub.appendChild(gateSessionLink(rec.session));
+    sub.appendChild(el("span", null, ` asks to run commands on ${rec.terminal || "?"}`));
+    node.appendChild(sub);
+    node.appendChild(el("div", "notice-sub gate-effects",
+      "effects: while granted, the session can run any command there as that PC's user"));
+    node.appendChild(el("div", "notice-sub gate-reason",
+      `reason: ${rec.reason || "(no reason given)"}`));
+  }
+  node.appendChild(el("div", "notice-sub gate-clock", TERMINAL_GATE_WAIT));
+}
+
+/* The verbs of one record: [label, class, title, path, body]. */
+function terminalGateVerbs(rec) {
+  if (rec.kind === "enrol") {
+    const base = `/api/terminals/${encodeURIComponent(rec.id)}`;
+    return [
+      ["Approve", "approve", "let this PC serve as a remote terminal", `${base}/approve`, null],
+      ["Reject", "clear", "refuse the PC; it stops asking", `${base}/reject`, null],
+    ];
+  }
+  const base = `/api/terminal-requests/${encodeURIComponent(rec.id)}`;
+  return TERMINAL_EXPIRIES.map(([expiry, text, title]) =>
+    [text, "approve", title, `${base}/approve`, { expiry }]
+  ).concat([["Reject", "clear", "refuse the request; nothing runs", `${base}/reject`, null]]);
+}
+
+async function refreshTerminalGate() {
+  const host = $("notices");
+  if (!host) return;
+  let body;
+  try {
+    const resp = await api("/api/terminals");
+    if (!resp.ok) return;   // an older daemon: no route
+    body = await resp.json();
+  } catch {
+    return;
+  }
+  const all = terminalGateRecords(body);
+  const pending = all.filter((r) => r.status === "pending");
+  gateHistorySync("terminal", pending, all);
+  const seen = new Set();
+  for (const rec of pending) {
+    const key = TERMINAL_GATE_PREFIX + rec.id;
+    gateHistoryOpen(
+      "terminal", String(rec.id), terminalGateTitle(rec),
+      rec.kind === "enrol" ? `${rec.name || "?"} asks to enrol`
+        : `${rec.session || "?"} asks for ${rec.terminal || "?"}`,
+      rec.session ? { session: rec.session } : undefined
+    );
+    if (gateCardAside("terminal", rec.id)) continue;
+    seen.add(key);
+    const card = notices.get(key);
+    if (card && card.node.isConnected) continue;
+    dismissNotice(key);
+    const node = el("div", "notice warn gate terminal-gate");
+    node.appendChild(el("div", "notice-title", terminalGateTitle(rec)));
+    terminalGateBody(node, rec);
+    const actions = el("div", "gate-actions");
+    for (const [text, cls, title, path, verbBody] of terminalGateVerbs(rec)) {
+      const b = el("button", `wf-btn ${cls}`, text);
+      b.title = title;
+      b.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        b.disabled = true;
+        if (!(await terminalPost(path, verbBody))) {
+          dismissNotice(key);
+          if (typeof refreshTermRemote === "function") refreshTermRemote();
+        } else {
+          b.disabled = false;
+        }
+      });
+      actions.appendChild(b);
+    }
+    actions.appendChild(gateAsideActions("terminal", rec.id, key,
+      "close this card only — the request stays open with no deadline; the " +
+      "bell keeps it in the notification history"));
+    node.appendChild(actions);
+    noticeCardAdd(host, node, gateSeenAt("terminal", rec.id));
+    notices.set(key, { node, timer: null });
+  }
+  for (const key of [...notices.keys()]) {
+    if (key.startsWith(TERMINAL_GATE_PREFIX) && !seen.has(key)) dismissNotice(key);
+  }
+}
+
+/* The panel's row for a terminal request or enrolment: the card's body and
+   its verbs. */
+function noticeRowTerminal(row, head, actions, rec) {
+  head.appendChild(el("span", "notice-title", terminalGateTitle(rec)));
+  row.appendChild(head);
+  terminalGateBody(row, rec);
+  for (const [text, cls, title, path, verbBody] of terminalGateVerbs(rec)) {
+    actions.appendChild(noticePanelButton(text, cls, title, async () => {
+      await terminalPost(path, verbBody);
+      refreshTerminalGate();
+      if (typeof refreshTermRemote === "function") refreshTermRemote();
+    }));
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* the execute gate: an agent asks for a person's action              */
 /* ------------------------------------------------------------------ */
 /* An agent's `claunch execute-request` (or the MCP execute_request tool)
@@ -91027,6 +91313,7 @@ async function pollOnce() {
     refreshShellRail(),
     refreshTermQueued(),
     refreshTermWindow(),
+    refreshTermRemote(),
     refreshTermTimers(),
     refreshTermProcs(),
     refreshTermLandingQ(),

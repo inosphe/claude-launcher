@@ -646,6 +646,7 @@ CHECKS = [
         "boarddump_check.js",
         "bootreads_check.js",
         "vmnotice_check.js",
+        "termremote_check.js",
         "vmlineage_check.js",
         "batchpoll_check.js",
         "controlsocket_check.js",

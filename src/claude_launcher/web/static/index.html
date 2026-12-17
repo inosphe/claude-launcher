@@ -1087,6 +1087,13 @@
          holds nor waits. Each row opens the Window page. -->
     <div id="term-window" class="hidden" role="status"
          aria-label="measurement window"></div>
+    <!-- Remote terminals (claunch-supqt, docs/remote-terminal.md): this
+         session's pending requests for a remote PC's terminal and the grants
+         it holds -- waiting, in use until when, a pool lease on that PC --
+         with the person's Approve (three limits) / Reject / Revoke. Rendered
+         by renderTermRemote(); hidden while there is neither. -->
+    <div id="term-remote" class="hidden" role="status"
+         aria-label="remote terminals"></div>
     <!-- The session's timer line (claunch-7dzae): every countdown the
          session waits on (a cflow v2 choice held until its interval window
          opens, as await-landing's nudge; a wait; a loop pause; an ask

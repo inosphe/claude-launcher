@@ -145,6 +145,7 @@ SUBCOMMAND_MODULES = (
     ("cli_work", ("work",)),
     ("cli_worktree", ("worktree",)),
     ("cli_vm", ("vm",)),
+    ("cli_terminal", ("terminal",)),
     ("cli_connections", ("connections", "conns")),
     ("cli_loops", ("loops",)),
     ("cli_operators", ("operators",)),

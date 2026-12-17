@@ -165,6 +165,8 @@ function build(opts) {
     "refreshModelPrices",
     // The poll's batch also reads the window strip (termwindow_check).
     "refreshTermWindow",
+    // and the remote terminal line (claunch-supqt).
+    "refreshTermRemote",
     // and the timer line (termtimers_check).
     "refreshTermTimers",
     // and the process line (termprocs_check).
@@ -217,6 +219,7 @@ function build(opts) {
     async () => {},   // refreshModelPrices (the price table for the context bucket line; modelprice_check)
 
     () => {},   // refreshTermWindow (the header's window strip; termwindow_check)
+    () => {},   // refreshTermRemote (the remote terminal line, claunch-supqt)
     () => {},   // refreshTermTimers (the timer line; termtimers_check)
     () => {},   // refreshTermProcs (the process line; termprocs_check)
     () => {},   // refreshTermLandingQ (the leader landing queue line; termlandingq_check)
