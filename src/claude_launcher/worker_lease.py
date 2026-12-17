@@ -83,6 +83,16 @@ def lease_limit_of(job: dict) -> float:
     return limit if limit > 0 and limit == limit and limit != float("inf") else float(DEFAULT_LEASE_LIMIT)
 
 
+def checkout_repeat_of(job: dict) -> int:
+    """How many slots may fail with the same error before the lease is given
+    back (claunch-efwmg): the daemon's ``pool_checkout_repeat`` as the lease
+    carries it, else ``worker_slots.CHECKOUT_REPEAT``."""
+    value = job.get("checkout_repeat")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 1:
+        return worker_slots.CHECKOUT_REPEAT
+    return int(value)
+
+
 def runs_root() -> Path:
     return config.launcher_home() / "worker" / "runs"
 
@@ -324,6 +334,20 @@ class PytestProgress:
 class Release(Exception):
     """This worker gives the lease back: the job goes to another worker."""
 
+    #: What the release body carries besides its reason (``checkout_failed``).
+    extra: Dict[str, Any] = {}
+
+
+class CheckoutRelease(Release):
+    """The checkout failed the same way in more than one slot (claunch-efwmg):
+    the release says so, and the daemon ends the lease ``checkout-failed``
+    and runs the request on its own machine. A daemon from before reads
+    the release as any other."""
+
+    def __init__(self, error: str, attempts: int) -> None:
+        super().__init__(f"checkout failed {attempts} time(s) with the same error: {error}")
+        self.extra = {"checkout_failed": {"error": error, "attempts": attempts}}
+
 
 class Refuse(Exception):
     """The lease cannot run anywhere as given: answered ``outcome: error``."""
@@ -444,12 +468,12 @@ class LeaseRun:
         if status == 410 or body.get("cancel"):
             raise asyncio.CancelledError()
 
-    async def _release(self, reason: str) -> None:
+    async def _release(self, reason: str, extra: Optional[Dict[str, Any]] = None) -> None:
         from .worker_transport import Unreachable
 
         with contextlib.suppress(Unreachable):
             await self._post(f"/pool/lease/{self.lease_id}/release",
-                             {"protocol": 1, "reason": reason[:500]})
+                             {"protocol": 1, "reason": reason[:500], **(extra or {})})
 
     async def _send_result(self, body: dict) -> str:
         """Post the result, retrying while the daemon may still take it."""
@@ -519,7 +543,7 @@ class LeaseRun:
                 self.note = str(exc)
                 self.log.line(self.phase, f"[released: {exc}]")
                 await self._flush_log(pump)
-                await self._release(str(exc))
+                await self._release(str(exc), exc.extra)
                 return f"released: {exc}"
             except Refuse as exc:
                 self.log.line(self.phase, f"[refused: {exc}]")
@@ -750,7 +774,10 @@ class LeaseRun:
 
             try:
                 slot = await asyncio.to_thread(worker_slots.acquire, str(job.get("workspace")),
-                                               repo, commit, say_checkout)
+                                               repo, commit, say_checkout,
+                                               repeat=checkout_repeat_of(job))
+            except worker_slots.CheckoutFailed as exc:
+                raise CheckoutRelease(exc.error, exc.attempts) from None
             except worker_slots.SlotError as exc:
                 raise Refuse(str(exc)) from None
             self.state["slot"] = slot

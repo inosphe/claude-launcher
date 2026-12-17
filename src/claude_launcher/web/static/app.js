@@ -46407,6 +46407,13 @@ function poolEndedLeaseRow(lease, workers) {
   const logKey = poolLogKey("lease", lease.lease_id);
   actions.appendChild(poolLogButton(logKey));
   row.appendChild(actions);
+  // A checkout that failed the same way in more than one slot (claunch-efwmg):
+  // its error is the reason the request ran here, so it is shown, not only
+  // in the tooltip.
+  if (lease.state === "checkout-failed") {
+    row.appendChild(el("p", "wf-note pool-checkout-failed",
+      tx("pool.leases.checkout-failed", { error: lease.checkout_error || lease.end_reason || "?" })));
+  }
   if (poolLogs[logKey]) row.appendChild(poolLogPanel(logKey));
   return row;
 }
@@ -47319,6 +47326,9 @@ function poolSettingCard() {
   card.appendChild(poolSettingField("worker_timeout", tx("pool.setting.worker-timeout"), tx("pool.unit.seconds"), tx("pool.setting.worker-timeout-detail")));
   card.appendChild(poolSettingField("stall_timeout", tx("pool.setting.stall-timeout"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-detail")));
   card.appendChild(poolSettingField("stall_timeout_testing", tx("pool.setting.stall-timeout-testing"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-testing-detail")));
+  card.appendChild(poolSettingField("stall_timeout_checkout", tx("pool.setting.stall-timeout-checkout"), tx("pool.unit.seconds"), tx("pool.setting.stall-timeout-checkout-detail")));
+  card.appendChild(poolSettingField("checkout_repeat", tx("pool.setting.checkout-repeat"), "", tx("pool.setting.checkout-repeat-detail")));
+  card.appendChild(poolSettingField("checkout_fail_cooldown", tx("pool.setting.checkout-fail-cooldown"), tx("pool.unit.seconds"), tx("pool.setting.checkout-fail-cooldown-detail")));
   card.appendChild(poolSettingField("schedule", tx("pool.setting.schedule"), "", tx("pool.setting.schedule-detail")));
   card.appendChild(poolSettingField("max_attempts", tx("pool.setting.max-attempts"), "", tx("pool.setting.max-attempts-detail")));
   card.appendChild(poolSettingField("baseline_retry_interval", tx("pool.setting.baseline-retry-interval"), tx("pool.unit.seconds"), tx("pool.setting.baseline-retry-interval-detail")));

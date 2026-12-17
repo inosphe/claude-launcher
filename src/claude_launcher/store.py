@@ -1008,6 +1008,15 @@ DAEMON_DEFAULTS = {
     # 1698 s at p99), pool_stall_timeout in every other phase.
     "pool_stall_timeout": 1800,
     "pool_stall_timeout_testing": 7200,
+    # The checkout phase's own stall limit (claunch-efwmg): the value it had
+    # under pool_stall_timeout until the leases' checkout_seconds give a
+    # measured one. pool_checkout_repeat: slots one lease may see fail with
+    # the same error before the worker gives it back checkout-failed; the
+    # request then runs here and that worker takes no request of the same
+    # workspace and commit for pool_checkout_fail_cooldown seconds.
+    "pool_stall_timeout_checkout": 1800,
+    "pool_checkout_repeat": 2,
+    "pool_checkout_fail_cooldown": 3600,
     # The pool's scheduler (claunch-i5bqz.4, daemon/pool_scheduler.py,
     # docs/test-worker-pool.md section 10). pool_schedule off lends nothing
     # to the pool. A request goes to the first slot of pool_dispatch_order

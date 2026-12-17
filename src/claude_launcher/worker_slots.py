@@ -24,6 +24,11 @@ when the stamp the last setup left no longer holds.
 * A slot that cannot be reset or removed (Windows refuses to delete a file a
   process that has ended still maps) is marked discarded and left; the lease
   goes on in the next slot, and the next ``worker run`` tries to remove it.
+* A failure that repeats (claunch-efwmg): the same error, with the slot's own
+  path and number taken out (:func:`error_key`), ``repeat`` times in one
+  acquisition ends it with :class:`CheckoutFailed` -- a checkout that fails
+  the same way in a second slot fails the same way in every slot (an LFS
+  smudge that cannot fetch an object discarded 31 slots of one lease).
 """
 
 from __future__ import annotations
@@ -54,8 +59,42 @@ MAX_SLOTS = 64
 Say = Callable[[str], None]
 
 
+#: How many times one acquisition may fail with the same error before it
+#: stops (claunch-efwmg); a lease's ``job.checkout_repeat`` overrides it.
+CHECKOUT_REPEAT = 2
+
+
 class SlotError(RuntimeError):
     """No slot could be made ready."""
+
+
+class CheckoutFailed(SlotError):
+    """The same error made ``attempts`` slots in a row fail (claunch-efwmg):
+    another slot would fail the same way. ``error`` is its first line."""
+
+    def __init__(self, error: str, attempts: int) -> None:
+        super().__init__(f"checkout failed {attempts} time(s) with the same error: {error}")
+        self.error = error
+        self.attempts = attempts
+
+
+def first_line(text: str) -> str:
+    """The first line of ``text`` that is not blank, cut at 400 characters."""
+    for line in str(text).splitlines():
+        if line.strip():
+            return line.strip()[:400]
+    return ""
+
+
+def error_key(text: str, slot_dir: Path) -> str:
+    """``text``'s first line with the slot's own directory taken out, in any
+    spelling git or Windows gives it (either slash, any case), so two slots
+    failing the same way give the same key."""
+    line = first_line(text)
+    spellings = {str(slot_dir), slot_dir.as_posix(), str(slot_dir).replace("\\", "/")}
+    for spelling in sorted(spellings, key=len, reverse=True):
+        line = re.sub(re.escape(spelling), "<slot>", line, flags=re.IGNORECASE)
+    return line
 
 
 def slots_root() -> Path:
@@ -236,13 +275,16 @@ def _lock(slot_dir: Path) -> Optional[BinaryIO]:
 
 
 def acquire(workspace: str, repo: str, sha: str, say: Say, *,
-            root: Optional[Path] = None) -> Slot:
+            root: Optional[Path] = None, repeat: int = CHECKOUT_REPEAT) -> Slot:
     """The lowest-numbered free slot of ``workspace``, set to ``sha``.
 
     A slot that is in use is passed over. One that cannot be made ready is
-    discarded and the next number tried; ``SlotError`` only when no slot
-    works."""
+    discarded and the next number tried; ``SlotError`` when no slot works,
+    :class:`CheckoutFailed` as soon as ``repeat`` slots failed with the same
+    error (claunch-efwmg)."""
     base = (root or slots_root()) / safe_name(workspace)
+    repeat = max(1, int(repeat))
+    seen: dict = {}
     for number in range(1, MAX_SLOTS + 1):
         slot_dir = base / str(number)
         handle = _lock(slot_dir)
@@ -274,6 +316,11 @@ def acquire(workspace: str, repo: str, sha: str, say: Say, *,
                 _reset(checkout, sha)
         except (OSError, reposync.SyncError, RuntimeError) as exc:
             _discard(slot, str(exc), say)
+            key = error_key(str(exc), slot_dir)
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] >= repeat:
+                say(f"the same error in {seen[key]} slot(s); no more slots are tried")
+                raise CheckoutFailed(first_line(str(exc)), seen[key]) from None
             continue
         return slot
     raise SlotError(f"no checkout slot of workspace {workspace!r} could be made ready")

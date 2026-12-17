@@ -257,3 +257,101 @@ def test_a_slot_whose_worktree_belongs_to_another_clone_is_recreated(tmp_path):
     slot = slots.acquire("ws", str(other / "clone"), sha, print)
     assert slot.number == 1 and slot.created
     slots.release(slot, print)
+
+
+# ------------------------------------------------------ a checkout that fails the same way
+# claunch-efwmg: lease l-6c37fb74be (2026-12-16) discarded 31 slots, each with
+# the same LFS error, until the daemon reclaimed it 30 minutes later.
+
+#: Two error lines of that lease's checkout.log, as the slot discarded them.
+REAL_SLOT_ROOT = r"C:\Users\NCCloudUser\.claude-launcher\worker\slots\shelter-zero-2"
+REAL_ERRORS = [
+    rf"git worktree add --detach {REAL_SLOT_ROOT}\{n}\checkout "
+    "0771d1500ffc5b6b488e277031fd482fa11a04e8: fatal: "
+    "Content/DataAssets/AS_Zombie_Common.uasset: smudge filter lfs failed"
+    for n in (1, 2)]
+
+
+def test_the_two_real_error_lines_give_one_key():
+    from pathlib import PureWindowsPath
+
+    keys = {slots.error_key(text, PureWindowsPath(REAL_SLOT_ROOT, str(n)))
+            for n, text in zip((1, 2), REAL_ERRORS)}
+    assert len(keys) == 1
+    key = keys.pop()
+    assert "<slot>" in key and "shelter-zero-2\\1" not in key
+    assert key.endswith("smudge filter lfs failed")
+    # A different error is a different key.
+    other = REAL_ERRORS[0].replace("smudge filter lfs failed", "unable to create file")
+    assert slots.error_key(other, PureWindowsPath(REAL_SLOT_ROOT, "1")) != key
+
+
+def _failing_add(monkeypatch, errors):
+    """``add_detached`` fails with ``errors(n)`` for slot n; None succeeds."""
+    tried = []
+    real = slots.test_exec.add_detached
+
+    def add(repo, checkout, sha):
+        number = int(checkout.parent.name)
+        tried.append(number)
+        error = errors(number)
+        if error is None:
+            return real(repo, checkout, sha)
+        raise RuntimeError(f"git worktree add --detach {checkout} {sha}: {error}")
+
+    monkeypatch.setattr(slots.test_exec, "add_detached", add)
+    return tried
+
+
+def test_the_same_error_twice_stops_the_acquisition(tmp_path, monkeypatch):
+    repo, sha, _ = make_repo(tmp_path, SUITE)
+    tried = _failing_add(monkeypatch, lambda n: "fatal: x.uasset: smudge filter lfs failed")
+    said = []
+    with pytest.raises(slots.CheckoutFailed) as caught:
+        _acquire(repo, sha, said.append)
+    assert tried == [1, 2]
+    assert caught.value.attempts == 2
+    assert caught.value.error.endswith("fatal: x.uasset: smudge filter lfs failed")
+    assert isinstance(caught.value, slots.SlotError)
+    assert any("no more slots are tried" in line for line in said)
+
+
+def test_the_repeat_count_is_the_callers(tmp_path, monkeypatch):
+    repo, sha, _ = make_repo(tmp_path, SUITE)
+    tried = _failing_add(monkeypatch, lambda n: "fatal: the same")
+    with pytest.raises(slots.CheckoutFailed):
+        slots.acquire("ws", str(repo), sha, lambda line: None, repeat=3)
+    assert tried == [1, 2, 3]
+
+
+def test_different_errors_go_on_to_the_next_slot(tmp_path, monkeypatch):
+    repo, sha, _ = make_repo(tmp_path, SUITE)
+    tried = _failing_add(monkeypatch, lambda n: {1: "fatal: one", 2: "fatal: two"}.get(n))
+    slot = _acquire(repo, sha)
+    assert tried == [1, 2, 3] and slot.number == 3
+    slots.release(slot, print)
+
+
+def test_a_lease_whose_checkout_fails_the_same_way_is_released_with_the_error(tmp_path, monkeypatch):
+    repo, sha, tree = make_repo(tmp_path, SUITE)
+    _failing_add(monkeypatch, lambda n: "fatal: x.uasset: smudge filter lfs failed")
+    posted = []
+
+    async def post(path, body):
+        posted.append((path, body))
+        return 200, {"accepted": True}
+
+    ws = {"path": str(repo), "python": sys.executable, "setup": None}
+    run = wl.LeaseRun(_lease(repo, sha, tree, "l-cf", {"checkout_repeat": 2}), post=post,
+                      workspace=ws, width=1, platform=PLATFORM, root=tmp_path / "runs")
+    verdict = asyncio.run(run.run())
+    assert verdict.startswith("released: checkout failed 2 time(s)")
+    assert not any(p.endswith("/result") for p, _ in posted)
+    body = next(b for p, b in posted if p.endswith("/release"))
+    assert body["checkout_failed"]["attempts"] == 2
+    assert body["checkout_failed"]["error"].endswith("smudge filter lfs failed")
+
+
+@pytest.mark.parametrize("value, want", [(3, 3), (None, 2), (0, 2), (True, 2), ("4", 2)])
+def test_the_lease_carries_the_repeat_count(value, want):
+    assert wl.checkout_repeat_of({} if value is None else {"checkout_repeat": value}) == want

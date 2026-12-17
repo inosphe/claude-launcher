@@ -199,3 +199,75 @@ def test_a_config_without_the_limit_grants_the_default(tmp_path):
     pool.offer(dict(JOB))
     assert _claim(pool, rec)["job"]["lease_limit"] == worker_pool.LEASE_LIMIT == 10800.0
     assert worker_pool.settings({})["lease_limit"] == 10800.0
+
+
+# ---- the checkout phase (claunch-efwmg) --------------------------------------- #
+
+def test_checkout_has_its_own_limit(tmp_path):
+    pool, clock, rec, lid = _leased(tmp_path, stall_timeout=5000.0, stall_timeout_checkout=600.0)
+    pool.progress(rec, lid, {"protocol": 1, "phase": "checkout"})
+    assert pool.list_leases()["leases"][0]["stall_limit"] == 600.0
+    _beat_for(pool, clock, rec, lid, 700, phase="checkout")
+    lease = pool.leases[lid]
+    assert lease["state"] == "expired"
+    assert "stalled in checkout" in lease["end_reason"] and "limit 600s" in lease["end_reason"]
+
+
+def test_the_checkout_limit_defaults_to_the_other_phases_value():
+    assert worker_pool.STALL_TIMEOUT_CHECKOUT == worker_pool.STALL_TIMEOUT == 1800.0
+    assert worker_pool.settings({})["stall_timeout_checkout"] == 1800.0
+
+
+def test_the_lease_records_how_long_its_checkout_took(tmp_path):
+    pool, clock, rec, lid = _leased(tmp_path)
+    pool.progress(rec, lid, {"protocol": 1, "phase": "fetching"})
+    clock.now += 5
+    pool.progress(rec, lid, {"protocol": 1, "phase": "checkout"})
+    clock.now += 42.5
+    pool.progress(rec, lid, {"protocol": 1, "phase": "setup"})
+    assert pool.leases[lid]["checkout_seconds"] == 42.5
+    clock.now += 100
+    pool.progress(rec, lid, {"protocol": 1, "phase": "testing"})
+    assert pool.leases[lid]["checkout_seconds"] == 42.5
+
+
+def test_a_lease_that_ends_in_checkout_records_its_checkout_time_too(tmp_path):
+    pool, clock, rec, lid = _leased(tmp_path)
+    pool.progress(rec, lid, {"protocol": 1, "phase": "checkout"})
+    _beat_for(pool, clock, rec, lid, 1900, phase="checkout")
+    lease = pool.leases[lid]
+    assert lease["state"] == "expired" and lease["checkout_seconds"] >= 1800
+
+
+def test_a_release_with_checkout_failed_ends_the_lease_checkout_failed(tmp_path):
+    pool, clock, rec, lid = _leased(tmp_path)
+    pool.progress(rec, lid, {"protocol": 1, "phase": "checkout"})
+    clock.now += 90
+    error = "git worktree add --detach C:\\s\\1\\checkout abc: fatal: x.uasset: smudge filter lfs failed"
+    assert pool.release(rec, lid, {"protocol": 1, "reason": "checkout failed",
+                                   "checkout_failed": {"error": error, "attempts": 2}}) \
+        == {"released": True}
+    lease = pool.leases[lid]
+    assert lease["state"] == "checkout-failed"
+    assert lease["checkout_error"] == error and lease["checkout_attempts"] == 2
+    assert lease["end_reason"] == f"checkout failed in 2 slot(s) with the same error: {error}"
+    assert lease["checkout_seconds"] == 90.0
+    # Seen on the page as it is kept.
+    view = pool.list_leases()["leases"][0]
+    assert view["state"] == "checkout-failed" and view["checkout_error"] == error
+
+
+def test_a_plain_release_is_still_released(tmp_path):
+    pool, clock, rec, lid = _leased(tmp_path)
+    pool.release(rec, lid, {"protocol": 1, "reason": "commit not available"})
+    assert pool.leases[lid]["state"] == "released"
+    assert "checkout_error" not in pool.leases[lid]
+
+
+def test_the_lease_carries_the_repeat_count(tmp_path):
+    clock = Clock()
+    pool = WorkerPool(tmp_path / "pool" / "workers.json", clock=clock, daemon_name=lambda: "d1",
+                      config=lambda: dict(CFG, checkout_repeat=3))
+    wid, token, rec = _approved(pool)
+    pool.offer(dict(JOB))
+    assert _claim(pool, rec)["job"]["checkout_repeat"] == 3
