@@ -154,12 +154,19 @@ PURPOSE_SESSION = "session"
 PURPOSE_SCOPE = "scope"
 PURPOSE_INTEGRATION = "integration"
 PURPOSE_TEMP = "temp"
-PURPOSES = (PURPOSE_SESSION, PURPOSE_SCOPE, PURPOSE_INTEGRATION, PURPOSE_TEMP)
-PURPOSE_DIRS = {PURPOSE_SCOPE: "sc", PURPOSE_INTEGRATION: "in", PURPOSE_TEMP: "t"}
+#: A milestone worker's fixed checkout ``sc/w-<worker>``, reused for every
+#: scope that worker takes (claunch-xneb1.1). ``milestone.scope_checkout``
+#: makes it with purpose ``scope`` -- so the create hook and the post steps
+#: that name ``scope`` run for it as for any scope checkout -- and then
+#: records it as ``worker``.
+PURPOSE_WORKER = "worker"
+PURPOSES = (PURPOSE_SESSION, PURPOSE_SCOPE, PURPOSE_INTEGRATION, PURPOSE_TEMP, PURPOSE_WORKER)
+PURPOSE_DIRS = {PURPOSE_SCOPE: "sc", PURPOSE_INTEGRATION: "in", PURPOSE_TEMP: "t",
+                PURPOSE_WORKER: "sc"}
 
 #: The purposes a post step runs for when it names none: every one but
 #: ``temp``, whose checkouts are throwaway verification trees.
-DEFAULT_STEP_PURPOSES = (PURPOSE_SESSION, PURPOSE_SCOPE, PURPOSE_INTEGRATION)
+DEFAULT_STEP_PURPOSES = (PURPOSE_SESSION, PURPOSE_SCOPE, PURPOSE_INTEGRATION, PURPOSE_WORKER)
 
 #: ue-setup's spec file, read (with a warning) when ``.claunch/worktree.yaml``
 #: declares neither ``clone:`` nor ``create:``.

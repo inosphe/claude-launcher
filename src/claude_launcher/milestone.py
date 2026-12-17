@@ -3487,6 +3487,10 @@ def _scope_owner(path: str) -> Optional[dict]:
     if record.get("purpose") == worktree_mod.PURPOSE_SCOPE:
         return {"session": str(record.get("owner") or ""), "scope": str(record.get("scope") or ""),
                 "at": str(record.get("claimed_at") or record.get("created_at") or "")}
+    if record.get("purpose") == worktree_mod.PURPOSE_WORKER:
+        return {"session": str(record.get("owner") or ""), "scope": str(record.get("scope") or ""),
+                "at": str(record.get("claimed_at") or record.get("created_at") or ""),
+                "worker": str(record.get("worker") or ""), "purpose": worktree_mod.PURPOSE_WORKER}
     admin = worktree_mod._admin_dir(Path(path))
     try:
         with open(os.path.join(str(admin), SCOPE_OWNER), encoding="utf-8") as f:
@@ -3510,6 +3514,261 @@ def _claim_scope(path: str, issue: str, session: str) -> dict:
                    "scope": issue, "claimed_at": at})
     worktree_mod._write_record(Path(path), record)
     return {"session": session, "scope": issue, "at": at}
+
+
+def worker_dir_name(worker: str) -> str:
+    """``w-<worker>``: the directory name of a worker's fixed checkout
+    (claunch-xneb1.1), under ``<worktrees_dir>/sc`` beside the scope ones."""
+    return "w-" + re.sub(r"[^A-Za-z0-9._-]+", "-", str(worker))
+
+
+def worker_checkout_path(repo: str, worker: str) -> str:
+    """Where the fixed checkout of ``worker`` is: ``<worktrees_dir>/sc/w-<worker>``."""
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+
+    root = worktree_mod.repo_root(repo) or Path(repo)
+    return str(worktree_mod.checkout_path(root, worker_dir_name(worker),
+                                          worktree_mod.PURPOSE_WORKER))
+
+
+def _is_worker_checkout(path: str) -> bool:
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+
+    return worktree_mod._read_record(Path(path)).get("purpose") == worktree_mod.PURPOSE_WORKER
+
+
+def _claim_worker(path: str, worker: str, issue: str, session: str) -> dict:
+    """Make the creation record of the checkout at ``path`` the fixed
+    checkout of ``worker``: purpose ``worker``, ``worker``, ``scope``
+    (``""`` between scopes), ``owner``."""
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+
+    at = datetime.now().astimezone().isoformat(timespec="seconds")
+    record = worktree_mod._read_record(Path(path)) or {"mode": "", "adopted": True}
+    record.update({"purpose": worktree_mod.PURPOSE_WORKER, "worker": worker, "owner": session,
+                   "scope": issue, "claimed_at": at})
+    worktree_mod._write_record(Path(path), record)
+    return {"session": session, "scope": issue, "at": at, "worker": worker,
+            "purpose": worktree_mod.PURPOSE_WORKER}
+
+
+#: ``scope-checkout`` exit codes for a fixed checkout it will not switch
+#: (claunch-xneb1.1): changes not committed, or the previous scope's HEAD on
+#: no remote ref and not in the integration branch.
+EXIT_SCOPE_DIRTY = 6
+EXIT_SCOPE_UNPUBLISHED = 7
+
+
+class ScopeCheckoutRefused(MilestoneError):
+    """A worker's fixed checkout that :func:`scope_checkout` leaves as it is:
+    ``kind`` is ``dirty`` (``files``: the ``git status`` lines) or
+    ``unpublished`` (``head``, ``branch``: commits nowhere else)."""
+
+    def __init__(self, message: str, *, kind: str, worktree: str, files=None,
+                 head: str = "", branch: str = "") -> None:
+        super().__init__(message)
+        self.kind, self.worktree = kind, worktree
+        self.files, self.head, self.branch = list(files or []), head, branch
+
+    @property
+    def exit_code(self) -> int:
+        return EXIT_SCOPE_DIRTY if self.kind == "dirty" else EXIT_SCOPE_UNPUBLISHED
+
+    def to_json(self) -> dict:
+        out: dict = {"kind": self.kind, "worktree": self.worktree}
+        if self.kind == "dirty":
+            out["files"] = self.files
+        else:
+            out.update({"head": self.head, "branch": self.branch})
+        return out
+
+
+def _made_with(path: str) -> set:
+    """The ``??`` paths the checkout at ``path`` was made with (its creation
+    snapshot, :func:`worktree.read_snapshot`): what a create hook brought on
+    purpose, never a scope's leftover."""
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+
+    entries = worktree_mod.read_snapshot(Path(path)).get("entries") or []
+    return {str(e.get("path")) for e in entries if isinstance(e, dict) and e.get("path")}
+
+
+#: Seconds after the creation snapshot (taken once the create hook and the
+#: post steps are done) within which a link in the checkout counts as made
+#: with it.
+MADE_LINK_SLACK = 5
+
+
+def _link_born(link) -> Optional[float]:
+    """When the link itself was made, by ``os.lstat`` (never followed):
+    its birth time where the platform keeps one, else its own mtime."""
+    try:
+        st = os.lstat(link)
+    except OSError:
+        return None
+    born = getattr(st, "st_birthtime", None)
+    return float(born) if born else float(st.st_mtime)
+
+
+def _made_links(path: str, made: set, candidates=()) -> set:
+    """The links (relative paths) the checkout at ``path`` was made with.
+    The first link on the path of each ``??`` file of its creation snapshot
+    (git lists the files inside a junction, never the junction); and, among
+    the links on the paths of ``candidates``, those made no later than
+    :data:`MADE_LINK_SLACK` seconds after the creation snapshot was taken
+    (its ``taken_at``: after the hook and the post steps; the record's
+    ``created_at`` is stamped before the hook runs, which can take minutes)
+    -- a hook's junction whose target was empty at creation
+    left nothing in the snapshot (s1433-bl review of a10ba5c27). What is
+    below them is the create hook's or clone's, whatever appears there
+    later."""
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+    from .worktree_clone import links
+
+    top = Path(path)
+    out = set()
+    for rel in made:
+        link = links.link_on_path(top, rel)
+        if link is not None:
+            out.add(link.relative_to(top).as_posix())
+    created = _when(worktree_mod.read_snapshot(top).get("taken_at"))
+    if created is None:
+        return out
+    for rel in candidates:
+        link = links.link_on_path(top, rel)
+        if link is None:
+            continue
+        name = link.relative_to(top).as_posix()
+        born = _link_born(link)
+        if name not in out and born is not None and born <= created + MADE_LINK_SLACK:
+            out.add(name)
+    return out
+
+
+def _below(rel: str, tops) -> bool:
+    return any(rel == t or rel.startswith(t + "/") for t in tops)
+
+
+def _declared_kept(path: str) -> List[str]:
+    """The ``junctions``/``plain_copy`` paths the repository's clone block
+    declares: what a clone brought, kept by the clean-up like a temp
+    checkout's (:func:`worktree._clean_temp_untracked`)."""
+    from pathlib import Path
+
+    from . import worktree as worktree_mod
+
+    root = worktree_mod.repo_root(path)
+    cfg = worktree_mod.load_config(root) if root else None
+    spec = getattr(cfg, "spec", None)
+    out: List[str] = []
+    for entry in (list(spec.junctions) + list(spec.plain_copy)) if spec is not None else []:
+        if isinstance(entry, dict) and entry.get("path"):
+            out.append(Path(str(entry["path"])).as_posix().strip("/"))
+    return out
+
+
+def _uncommitted(path: str) -> List[str]:
+    """``git status`` lines (ignored files left out) of the checkout at
+    ``path``, without the ``??`` files it was made with."""
+    made = _made_with(path)
+    out = _git(path, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
+    lines: List[str] = []
+    parts = out.split("\0")
+    made_links = _made_links(path, made, [p[3:] for p in parts if p.startswith("?? ")])
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if not entry:
+            continue
+        if entry[:1] in ("R", "C"):
+            i += 1  # the rename's source path follows
+        if entry.startswith("?? ") and (entry[3:] in made or _below(entry[3:], made_links)):
+            continue
+        lines.append(entry)
+    return lines
+
+
+def _head_kept(path: str, sha: str, integration_branch: str, remote: str) -> Tuple[bool, str, str]:
+    """``(kept, head, branch)``: whether the HEAD of the checkout at ``path``
+    is somewhere else than this checkout -- in ``sha`` (the start of the next
+    scope), in the integration branch (local or ``<remote>/<branch>``), or in
+    any remote-tracking ref. Read from the refs this clone has; no fetch."""
+    head = _git(path, "rev-parse", "HEAD").stdout.strip()
+    branch = _git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+    if _git(path, "merge-base", "--is-ancestor", head, sha, check=False).returncode == 0:
+        return True, head, branch
+    for ref in (f"refs/heads/{integration_branch}" if integration_branch else "",
+                f"refs/remotes/{remote}/{integration_branch}"
+                if remote and integration_branch else ""):
+        if ref and _git(path, "rev-parse", "--verify", "--quiet", ref,
+                        check=False).returncode == 0 and \
+                _git(path, "merge-base", "--is-ancestor", head, ref,
+                     check=False).returncode == 0:
+            return True, head, branch
+    held = _git(path, "for-each-ref", "--contains", head, "--format=%(refname)",
+                "refs/remotes/", check=False).stdout.split()
+    return bool(held), head, branch
+
+
+def _clean_untracked(path: str) -> dict:
+    """``git clean -fd`` without ``-x``, done by claunch's own deletion: the
+    untracked files ``git ls-files --others --exclude-standard`` lists go
+    through :func:`worktree_remove.delete_entries` -- a link removed as
+    itself and never followed, nothing below a link touched -- so ignored
+    files (build output) stay. The ``??`` files the checkout was made with,
+    the links it was made with (link and target both) and the clone block's
+    declared paths stay too. ``git clean`` itself is
+    not run: what it does with a junction on Windows is not something this
+    code can promise."""
+    from . import worktree_remove
+
+    made = _made_with(path)
+    declared = _declared_kept(path)
+    rels = [r for r in _git(path, "ls-files", "--others", "--exclude-standard", "-z")
+            .stdout.split("\0") if r]
+    made_links = _made_links(path, made, rels)
+    rels = [r for r in rels if r not in made and not _below(r, declared)
+            and not _below(r, made_links)]
+    # git walks into a junction and lists what is inside it: name the link
+    # itself instead, which delete_entries removes as itself (the files
+    # below it, in its target, are never touched).
+    from pathlib import Path
+
+    from .worktree_clone import links
+
+    top = Path(path)
+    named: List[str] = []
+    for r in rels:
+        link = links.link_on_path(top, r)
+        rel = link.relative_to(top).as_posix() if link is not None else r
+        if rel not in named:
+            named.append(rel)
+    rels = named
+    if not rels:
+        return {"removed": [], "skipped": [], "left": []}
+    done = worktree_remove.delete_entries(path, rels)
+    return {"removed": done["removed"], "skipped": done["skipped"], "left": done["left"]}
+
+
+def _move_checkout(repo: str, src: str, dest: str) -> str:
+    """``git worktree move src dest``; answers ``""`` or git's error. Nothing
+    is deleted when it fails (a held file on Windows): the checkout stays
+    where it was."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    done = _git(repo, "worktree", "move", src, dest, check=False)
+    return "" if done.returncode == 0 else (done.stderr or done.stdout).strip() or \
+        f"git worktree move exited {done.returncode}"
 
 
 def _worktrees(repo: str) -> List[Tuple[str, str]]:
@@ -3557,7 +3816,8 @@ def _scratch_alias(scratch: str, issue: str) -> Tuple[str, str]:
 
 
 def scope_checkout(repo: str, issue: str, sha: str, *, scratch: str = "",
-                   session: str = "") -> dict:
+                   session: str = "", worker: str = "", integration_branch: str = "",
+                   remote: str = "") -> dict:
     """The worker's checkout of scope ``issue``: branch ``scope/<issue>`` at
     ``sha`` in a worktree of ``repo`` (claunch-l3pur.1).
 
@@ -3573,13 +3833,20 @@ def scope_checkout(repo: str, issue: str, sha: str, *, scratch: str = "",
     only looked at, as a link at most, and never followed.
 
     The creation record names ``session`` and the scope: :func:`scope_prune`
-    reads it, and a session removes only its own checkouts."""
+    reads it, and a session removes only its own checkouts.
+
+    With ``worker`` the checkout is that worker's fixed one,
+    ``<worktrees_dir>/sc/w-<worker>`` (claunch-xneb1.1, th-fb4789
+    m-a8e7f311), reused for every scope: :func:`_worker_checkout`."""
     if not issue:
         raise MilestoneError("scope-checkout: a scope id is required")
     repo = os.path.abspath(repo)
     sha = _full(repo, sha, "scope-checkout")
     branch = f"scope/{issue}"
     name = scope_dir_name(issue)
+    if worker:
+        return _worker_checkout(repo, issue, sha, worker=worker, session=session,
+                                integration_branch=integration_branch, remote=remote)
     from .worktree_clone import links
 
     alias, kind = _scratch_alias(scratch, issue)
@@ -3587,9 +3854,10 @@ def scope_checkout(repo: str, issue: str, sha: str, *, scratch: str = "",
     if kind in (links.DIR_LINK, links.FILE_LINK):
         notes.append(f"{alias} is a link; not followed -- the checkout is used at the "
                      "path git registered")
-    found = [p for p, b, i in _scope_worktrees(repo) if b == branch] or \
-        [p for p, b, i in _scope_worktrees(repo)
-         if os.path.basename(os.path.normpath(p)) == name]
+    # A worker's fixed checkout is never taken over here: it is that worker's.
+    scoped = [(p, b, i) for p, b, i in _scope_worktrees(repo) if not _is_worker_checkout(p)]
+    found = [p for p, b, i in scoped if b == branch] or \
+        [p for p, b, i in scoped if os.path.basename(os.path.normpath(p)) == name]
     if found:
         path = found[0]
         if not os.path.isdir(path):
@@ -3613,8 +3881,81 @@ def scope_checkout(repo: str, issue: str, sha: str, *, scratch: str = "",
             "owner": owner, **({"notes": notes} if notes else {})}
 
 
+def _worker_checkout(repo: str, issue: str, sha: str, *, worker: str, session: str,
+                     integration_branch: str, remote: str) -> dict:
+    """The fixed checkout of ``worker`` on ``scope/<issue>`` at ``sha``
+    (claunch-xneb1.1).
+
+    Missing: this session's checkout of the same scope (``sc/scope-<issue>``,
+    made before the fixed one) is moved there with ``git worktree move`` --
+    its work and build output come along -- else it is made as any scope
+    checkout is (:func:`_checkout`, purpose ``scope``: the create hook and
+    the scope post steps), and recorded as purpose ``worker``.
+
+    There (or just moved there), before anything changes:
+    :class:`ScopeCheckoutRefused` ``dirty`` when ``git status`` (ignored
+    files left out, the ``??`` files it was made with too) is not empty;
+    ``unpublished`` when its HEAD is in none of ``sha``, the integration
+    branch, a remote-tracking ref (:func:`_head_kept`). Then ``git switch -C
+    scope/<issue> <sha>`` and the clean-up of untracked files
+    (:func:`_clean_untracked`: ``clean -fd``, no ``-x``, links never
+    followed) -- the build output, ignored, stays for an incremental build."""
+    from . import worktree as worktree_mod
+
+    branch = f"scope/{issue}"
+    path = worker_checkout_path(repo, worker)
+    registered = {os.path.normcase(p): b for p, b in _worktrees(repo)[1:]}
+    created = False
+    moved_from = ""
+    if os.path.exists(path) and os.path.normcase(os.path.abspath(path)) not in registered:
+        raise MilestoneError(f"{path} exists and is not a worktree of {repo}")
+    if not os.path.exists(path):
+        legacy = [p for p, b, i in _scope_worktrees(repo)
+                  if not _is_worker_checkout(p) and (b == branch or i == issue)
+                  and (_scope_owner(p) or {}).get("session") == session and session]
+        if legacy:
+            err = _move_checkout(repo, legacy[0], path)
+            if err:
+                raise MilestoneError(f"scope-checkout: could not move {legacy[0]} to {path} "
+                                     f"({err}); it stays where it is, nothing was deleted")
+            moved_from = legacy[0]
+        else:
+            exists = _git(repo, "rev-parse", "--verify", "--quiet",
+                          f"refs/heads/{branch}", check=False).returncode == 0
+            if exists:
+                _git(repo, "branch", "-f", branch, sha)
+            path = _checkout(repo, "", branch, purpose=worktree_mod.PURPOSE_SCOPE,
+                             name=worker_dir_name(worker), scope=issue,
+                             start="" if exists else sha, owner=session or None)
+            created = True
+    cleaned: dict = {"removed": [], "skipped": [], "left": []}
+    if not created:
+        dirty = _uncommitted(path)
+        if dirty:
+            raise ScopeCheckoutRefused(
+                f"{path}: {len(dirty)} uncommitted change(s) (first: {dirty[0]}); "
+                "commit or remove them, then run scope-checkout again",
+                kind="dirty", worktree=path, files=dirty)
+        kept, head, at = _head_kept(path, sha, integration_branch, remote)
+        if not kept:
+            raise ScopeCheckoutRefused(
+                f"{path}: HEAD {head[:12]} ({at or 'detached'}) is on no remote ref and not "
+                f"in {integration_branch or 'the integration branch'}; publish it first",
+                kind="unpublished", worktree=path, head=head, branch=at)
+        _git(path, "switch", "-C", branch, sha)
+        cleaned = _clean_untracked(path)
+    owner = _claim_worker(path, worker, issue, session)
+    head = _git(path, "rev-parse", "HEAD").stdout.strip()
+    return {"worktree": path, "branch": branch, "head": head, "created": created,
+            "owner": owner, "worker": worker,
+            "cleaned": len(cleaned["removed"]),
+            **({"clean_left": cleaned["left"]} if cleaned["left"] else {}),
+            **({"moved_from": moved_from} if moved_from else {})}
+
+
 def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
-                session: str = "", dry_run: bool = False, scratch: str = "") -> dict:
+                session: str = "", dry_run: bool = False, scratch: str = "",
+                worker: str = "") -> dict:
     """Remove this session's finished scope checkouts of ``repo``
     (claunch-l3pur.1): ``{"removed": [...], "kept": [{worktree, scope,
     reason}], "partial": [{worktree, scope, reason, left}], "unlinked":
@@ -3636,7 +3977,19 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
 
     A removed scope's ``<scratch>/scope-<id>`` that is a link (a checkout
     moved by hand and linked back, th-a0dbf0 m-79c2ad96) is removed as a link
-    (:func:`links.remove_link`), never followed: ``unlinked``."""
+    (:func:`links.remove_link`), never followed: ``unlinked``.
+
+    A worker's fixed checkout (purpose ``worker``, claunch-xneb1.1) is never
+    removed: when it is this session's and its scope is done (closed, HEAD
+    in the integration branch) the record's scope is emptied. Each one is
+    listed in ``fixed`` (``{worktree, worker, scope, state}``, ``state``
+    ``released`` or ``kept: <why>``) and costs no exit code. With ``worker``
+    and no ``sc/w-<worker>`` yet, the latest of this session's scope
+    checkouts that would be removed (by its record's claim or creation
+    time) is moved there instead (``git worktree move``) and recorded as
+    the fixed checkout, scope empty: ``adopted``. When the move fails,
+    nothing is removed in this call -- every one stays, in ``kept``, with
+    git's reason (a held file on Windows); there is no fallback to delete."""
     from . import worktree_remove
     from .worktree_clone import links
 
@@ -3650,6 +4003,26 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
     kept: List[dict] = []
     partial: List[dict] = []
     unlinked: List[str] = []
+    fixed: List[dict] = []
+    adopted: List[dict] = []
+    done_scopes: List[Tuple[str, str, str]] = []  # (path, scope, claimed/created at)
+
+    def finished(issue: str, path: str) -> str:
+        """``""`` when scope ``issue`` is closed and the HEAD at ``path`` is
+        in the integration branch, else why not."""
+        try:
+            status = str(board.show(issue).get("status") or "")
+        except Exception as exc:  # noqa: BLE001 -- unreadable: keep it
+            return f"cannot read scope {issue}: {exc}"
+        if status != "closed":
+            return f"scope {issue} is {status or 'unknown'}"
+        head = _git(path, "rev-parse", "HEAD").stdout.strip()
+        if not any(_git(repo, "merge-base", "--is-ancestor", head, tip,
+                        check=False).returncode == 0 for tip in tips):
+            return (f"HEAD {head[:12]} is not in {integration_branch}"
+                    + ("" if tips else " (the branch is not here)"))
+        return ""
+
     for path, branch, issue in _scope_worktrees(repo):
 
         def keep(reason: str) -> None:
@@ -3662,6 +4035,23 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
         if owner is None:
             keep("no owner record (claunch-create.json or " + SCOPE_OWNER + ")")
             continue
+        if owner.get("purpose") == "worker":
+            row = {"worktree": path, "worker": owner.get("worker") or "",
+                   "scope": owner.get("scope") or ""}
+            if not session or owner.get("session") != session:
+                row["state"] = f"kept: owned by {owner.get('session') or '?'}"
+            elif not row["scope"]:
+                row["state"] = "kept: no scope"
+            else:
+                why = finished(row["scope"], path)
+                if why:
+                    row["state"] = "kept: " + why
+                else:
+                    row["state"] = "released"
+                    if not dry_run:
+                        _claim_worker(path, row["worker"], "", session)
+            fixed.append(row)
+            continue
         if not session or owner.get("session") != session:
             keep(f"owned by {owner.get('session') or '?'}, not {session or '?'}")
             continue
@@ -3669,20 +4059,34 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
         if branch != f"scope/{issue}":
             keep(f"on {branch or 'a detached HEAD'}, not scope/{issue}")
             continue
-        try:
-            status = str(board.show(issue).get("status") or "")
-        except Exception as exc:  # noqa: BLE001 -- unreadable: keep it
-            keep(f"cannot read scope {issue}: {exc}")
+        why = finished(issue, path)
+        if why:
+            keep(why)
             continue
-        if status != "closed":
-            keep(f"scope {issue} is {status or 'unknown'}")
-            continue
-        head = _git(path, "rev-parse", "HEAD").stdout.strip()
-        if not any(_git(repo, "merge-base", "--is-ancestor", head, tip,
-                        check=False).returncode == 0 for tip in tips):
-            keep(f"HEAD {head[:12]} is not in {integration_branch}"
-                 + ("" if tips else " (the branch is not here)"))
-            continue
+        done_scopes.append((path, issue, str(owner.get("at") or "")))
+
+    target = worker_checkout_path(repo, worker) if worker else ""
+    if target and done_scopes and not os.path.exists(target):
+        path, issue, _ = max(done_scopes, key=lambda d: (_when(d[2]) or 0.0, d[0]))
+        err = "" if dry_run else _move_checkout(repo, path, target)
+        if err:
+            for p, i, _ in done_scopes:
+                kept.append({"worktree": p, "scope": i,
+                             "reason": f"adopting {path} as {target} failed ({err}); "
+                                       "nothing removed"})
+            done_scopes = []
+        else:
+            if not dry_run:
+                _claim_worker(target, worker, "", session)
+            adopted.append({"worktree": target, "moved_from": path, "scope": issue,
+                            "worker": worker})
+            done_scopes = [d for d in done_scopes if d[0] != path]
+
+    for path, issue, _ in done_scopes:
+
+        def keep(reason: str) -> None:
+            kept.append({"worktree": path, "scope": issue, "reason": reason})
+
         done = worktree_remove.remove(repo, path, session=session, dry_run=dry_run)
         if done["state"] == worktree_remove.PARTIAL:
             partial.append({"worktree": path, "scope": issue, "left": done["left"],
@@ -3700,7 +4104,8 @@ def scope_prune(repo: str, board, *, integration_branch: str, remote: str = "",
             except OSError as exc:
                 keep(f"{alias}: the link stays ({exc})")
     return {"removed": removed, "kept": kept, "partial": partial, "unlinked": unlinked,
-            "dry_run": dry_run}
+            "fixed": fixed, "adopted": adopted, "dry_run": dry_run}
+
 
 
 # --------------------------------------------------------------------------- #
