@@ -67,6 +67,7 @@ def test_get_reads_the_defaults(home):
             "session_reminder_full_every": store.DAEMON_DEFAULTS["session_reminder_full_every"],
             "flow_reply_reduce": store.DAEMON_DEFAULTS["flow_reply_reduce"],
             "flow_reply_full_every": store.DAEMON_DEFAULTS["flow_reply_full_every"],
+            "flow_reply_schema": store.DAEMON_DEFAULTS["flow_reply_schema"],
             **{f"compaction.{k}": v for k, v in comp.items()},
             "cflow2_renudge_interval": store.DAEMON_DEFAULTS["cflow2_renudge_interval"],
             "cflow2_fork_queue_max": store.DAEMON_DEFAULTS["cflow2_fork_queue_max"],
@@ -161,12 +162,22 @@ _BAD_OVER_HTTP = [
     {"compaction.ctx_cooltime": -1},
     {"compaction.ctx_drop": 0.96},
     {"flow_reply_reduce": True, "flow_reply_full_every": 99999},
+    {"flow_reply_schema": "v4"},
+    {"flow_reply_reduce": True, "flow_reply_schema": "v4"},
 ]
 
 #: The other rows: every one must still be refused by the check the handler
 #: runs per key, so a range or type that loosens for one key fails here.
 _BAD_BY_CHECK = [
     {"session_reminder_reduce": 1},
+    {"flow_reply_schema": "v4"},
+    {"flow_reply_schema": "V3"},
+    {"flow_reply_schema": " v3"},
+    {"flow_reply_schema": ""},
+    {"flow_reply_schema": 3},
+    {"flow_reply_schema": True},
+    {"flow_reply_schema": None},
+    {"flow_reply_schema": ["v3"]},
     {"flow_reply_full_every": -1},
     {"compaction.ctx_drop": 0},
     {"compaction.hook": None},
@@ -210,12 +221,14 @@ def test_bad_values_are_refused_whole(home, bad):
     _serve(body)
     block = store.load().get("daemon") or {}
     assert not set(NEW_KEYS) & set(block)    # a refused body writes nothing
+    assert "flow_reply_schema" not in block
     assert "flow_reply_reduce" not in block
     assert "compaction" not in block
     assert "session_reminder_reduce" not in block
 
 
-@pytest.mark.parametrize("payload", [{}, {"values": {}}, {"values": []}])
+@pytest.mark.parametrize("payload", [{}, {"values": {}}, {"values": []},
+                                     {"flow_reply_schema": "v3"}])
 def test_empty_body_is_refused(home, payload):
     async def body(client):
         resp = await client.put("/api/reduce-settings", headers=BEARER, json=payload)
@@ -306,6 +319,7 @@ def test_new_keys_are_written_and_read_by_their_readers(home, capsys):
 def test_the_api_ranges_are_the_readers_ranges():
     """One range per key: the API's is the one its reader clamps to."""
     from claude_launcher import cli_sessions, threads_mcp
+    from claude_launcher.cflow2 import reply_schema
     from claude_launcher.daemon import restart_wait
     from claude_launcher.daemon.api import REDUCE_SETTINGS_FIELDS
 
@@ -315,6 +329,70 @@ def test_the_api_ranges_are_the_readers_ranges():
         float, restart_wait.MIN_TIMEOUT, restart_wait.MAX_TIMEOUT)
     assert REDUCE_SETTINGS_FIELDS["sessions_default_limit"] == (
         int, 0, cli_sessions.SESSIONS_LIMIT_MAX)
+    assert REDUCE_SETTINGS_FIELDS["flow_reply_schema"] == (str, reply_schema.SCHEMAS, None)
+    assert store.DAEMON_DEFAULTS["flow_reply_schema"] == reply_schema.DEFAULT_SCHEMA
+
+
+def test_flow_reply_schema_round_trips_through_the_store_and_policy(home, capsys):
+    """claunch-kj99i.2: GET reports the v2 default; PUT v3 writes through the
+    store the CLI reads, and reply_schema.policy() sees it on its next call
+    without a restart; setting it back to v2 returns the default reply."""
+    from claude_launcher.cflow2 import reply_schema
+
+    assert store.DAEMON_DEFAULTS["flow_reply_schema"] == "v2"
+    assert reply_schema.policy() == {"schema": "v2"}
+
+    async def body(client):
+        data = await (await client.get("/api/reduce-settings", headers=BEARER)).json()
+        assert data["values"]["flow_reply_schema"] == "v2"
+        assert data["defaults"]["flow_reply_schema"] == "v2"
+        resp = await client.put("/api/reduce-settings", headers=BEARER,
+                                json={"values": {"flow_reply_schema": "v3"}})
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["values"]["flow_reply_schema"] == "v3"
+        again = await (await client.get("/api/reduce-settings", headers=BEARER)).json()
+        assert again["values"]["flow_reply_schema"] == "v3"
+        assert again["defaults"]["flow_reply_schema"] == "v2"
+        resp = await client.put("/api/reduce-settings", headers=BEARER,
+                                json={"values": {"flow_reply_schema": "v2"}})
+        assert resp.status == 200
+        assert (await resp.json())["values"]["flow_reply_schema"] == "v2"
+
+    _serve(body)
+    assert store.load()["daemon"]["flow_reply_schema"] == "v2"
+    assert _cli_value(capsys, "flow_reply_schema") == "v2"
+
+
+def test_flow_reply_schema_saves_v3_live(home, capsys):
+    async def body(client):
+        resp = await client.put("/api/reduce-settings", headers=BEARER,
+                                json={"values": {"flow_reply_schema": "v3"}})
+        assert resp.status == 200, await resp.text()
+
+    _serve(body)
+    assert store.load()["daemon"]["flow_reply_schema"] == "v3"
+    assert _cli_value(capsys, "flow_reply_schema") == "v3"
+    from claude_launcher.cflow2 import reply_schema
+    assert reply_schema.policy(store.daemon_config()) == {"schema": "v3"}
+    store.set_daemon_field("flow_reply_schema", "v2")
+    assert reply_schema.policy(store.daemon_config()) == {"schema": "v2"}
+
+
+def test_unknown_flow_reply_schema_in_the_file_reads_as_v2(home):
+    """A value the choices do not name stays in the file but GET reports the
+    default, the same fallback reply_schema.policy() takes."""
+    from claude_launcher.cflow2 import reply_schema
+
+    store.set_daemon_field("flow_reply_schema", "v9")
+    assert reply_schema.policy() == {"schema": "v2"}
+
+    async def body(client):
+        data = await (await client.get("/api/reduce-settings", headers=BEARER)).json()
+        assert data["values"]["flow_reply_schema"] == "v2"
+        assert data["defaults"]["flow_reply_schema"] == "v2"
+
+    _serve(body)
+    assert store.load()["daemon"]["flow_reply_schema"] == "v9"
 
 
 def test_claunch_sessions_asks_for_the_configured_limit(home, monkeypatch, capsys):

@@ -103,7 +103,15 @@ assert.equal(
 
 const dynamic = new Map(); // key -> the original text the call site falls back to
 for (const [k, , , note] of t.WINDOW_ENFORCEMENT_ROWS) dynamic.set(`settings.windowEnforcement.row.${k}`, note);
-for (const [k, , , note] of t.REDUCE_SETTINGS_ROWS) dynamic.set(`settings.reduceSettings.row.${k}`, note);
+for (const [k, kind, label, note, , , , choices] of t.REDUCE_SETTINGS_ROWS) {
+  dynamic.set(`settings.reduceSettings.row.${k}`, note);
+  if (kind === "select") {
+    dynamic.set(`settings.reduceSettings.label.${k}`, label);
+    for (const choice of choices) {
+      dynamic.set(`settings.reduceSettings.option.${k}.${choice.value}`, choice.label);
+    }
+  }
+}
 for (const f of t.PROVIDER_FORM_FIELDS) if (f.note) dynamic.set(`settings.providerForm.note.${f.key}`, f.note);
 for (const [type, what] of t.MESH_STRATEGY_TYPES) dynamic.set(`settings.meshStrategy.type.${type}`, what);
 for (const [kind, what] of t.NOTICE_DELIVERY_KIND_NOTES) dynamic.set(`settings.noticeDelivery.kind.${kind}`, what);

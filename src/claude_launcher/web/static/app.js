@@ -54052,7 +54052,9 @@ function windowEnforcementCard() {
    key is read LIVE by the daemon, so a save applies without a restart. */
 let reduceSettings = { values: {}, defaults: {}, loaded: false, error: "", busy: false, notice: "", lastKey: "" };
 
-// [key, kind, label, note, min, max, step] — kind bool | int | float.
+// [key, kind, label, note, min, max, step, choices] — kind bool | int | float | select.
+// A select row lists choices as {value, label}; label and choice labels go
+// through i18n (settings.reduceSettings.label.<key> / option.<key>.<value>).
 const REDUCE_SETTINGS_ROWS = [
   ["session_reminder_reduce", "bool", "Session reminder: changed sections only",
    "A session reminder restates only the sections that changed since the last one. " +
@@ -54064,6 +54066,13 @@ const REDUCE_SETTINGS_ROWS = [
    "Off: every reply whole."],
   ["flow_reply_full_every", "int", "cflow v2 replies: whole reply every N replies (0 = never)",
    "With reduced replies on, every N-th reply goes out whole.", 0, 1000, 1],
+  ["flow_reply_schema", "select", "cflow v2 reply schema",
+   "The reply format the cflow v2 flow_* tools return. v2: the current reply. " +
+   "v3: a versioned envelope with schema, run, scope, status, next, as_of and " +
+   "changed_since_reference, and a receipt with next for writes. Applies from the next flow_* call. No restart.",
+   null, null, null,
+   [{ value: "v2", label: "v2 — current reply format" },
+    { value: "v3", label: "v3 — versioned envelope (cflow2.mcp.v3)" }]],
   ["compaction.hook", "bool", "Compaction signal: SessionStart hook",
    "Count the harness's SessionStart hook (compact or clear) as a compaction."],
   ["compaction.pty", "bool", "Compaction signal: terminal notice",
@@ -54199,7 +54208,7 @@ function reduceSettingsRowsCard(cls, title, intro, pick) {
   }
   const values = reduceSettings.values;
   const defaults = reduceSettings.defaults;
-  for (const [key, kind, label, note, min, max, step] of REDUCE_SETTINGS_ROWS) {
+  for (const [key, kind, label, note, min, max, step, choices] of REDUCE_SETTINGS_ROWS) {
     if (!pick(key)) continue;
     const row = el("div", "reduce-settings-row");
     const def = defaults[key];
@@ -54214,6 +54223,24 @@ function reduceSettingsRowsCard(cls, title, intro, pick) {
       box.addEventListener("change", () => saveReduceSettings({ [key]: box.checked }));
       toggle.append(box, ` ${label}${defText}`);
       row.appendChild(toggle);
+    } else if (kind === "select") {
+      const line = el("label", "reduce-settings-select");
+      line.appendChild(document.createTextNode(
+        `${tx(`settings.reduceSettings.label.${key}`, null, label)}${defText} `));
+      const select = document.createElement("select");
+      select.dataset.setting = key;
+      select.disabled = reduceSettings.busy;
+      for (const choice of choices || []) {
+        const opt = document.createElement("option");
+        opt.value = choice.value;
+        opt.textContent = tx(`settings.reduceSettings.option.${key}.${choice.value}`, null, choice.label);
+        opt.selected = String(values[key] ?? "") === choice.value;
+        select.appendChild(opt);
+      }
+      select.value = String(values[key] ?? "");
+      select.addEventListener("change", () => saveReduceSettings({ [key]: select.value }));
+      line.appendChild(select);
+      row.appendChild(line);
     } else {
       const line = el("label", "reduce-settings-number");
       line.appendChild(document.createTextNode(`${label}${defText} `));

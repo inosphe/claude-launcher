@@ -107,6 +107,7 @@ from . import pr_actions, pr_stamps
 from ..cflow2 import expr as cflow2_expr, frontend as cflow2_frontend
 from ..cflow2 import inputs as cflow2_inputs, ir as cflow2_ir, runtime as cflow2_runtime, store as cflow2_store
 from ..cflow2 import layers as cflow2_layers
+from ..cflow2 import reply_schema as cflow2_reply_schema
 from . import (
     briefing, cflow_clock, clipty, compaction_state, ctxsize, key_switch, loops, model_tiers, onboard,
     prompt_presets, prompter, rebrief, session_input, session_packs, status_checks,
@@ -7726,17 +7727,24 @@ async def h_window_enforcement_set(request: web.Request) -> web.Response:
 
 #: The reminder/reply reduction and compaction-estimate settings, as the
 #: Settings card edits them (claunch-2ybw3.9): key -> (type, low, high).
+#: A str entry's second slot holds the choices it accepts instead of a low
+#: bound (``flow_reply_schema``, claunch-kj99i.2).
 #: A ``compaction.<name>`` key is one entry of the nested ``compaction``
 #: block. Every one is read LIVE where it acts (reminder_cadence.policy,
-#: reply_delta, compaction_state.policy), so none needs a restart. The
-#: ranges are the values those readers keep as given: the reminder floors
-#: ``full_every`` at 1, the flow reply takes 0 as "no periodic full reply",
-#: and ``ctx_drop`` above 0.95 is clamped there.
+#: reply_delta, compaction_state.policy, reply_schema.policy), so none needs
+#: a restart. The ranges are the values those readers keep as given: the
+#: reminder floors ``full_every`` at 1, the flow reply takes 0 as "no
+#: periodic full reply", and ``ctx_drop`` above 0.95 is clamped there.
 REDUCE_SETTINGS_FIELDS = {
     "session_reminder_reduce": (bool, None, None),
     "session_reminder_full_every": (int, 1, 1000),
     "flow_reply_reduce": (bool, None, None),
     "flow_reply_full_every": (int, 0, 1000),
+    # The cflow v2 reply schema (claunch-kj99i.2): read LIVE on every flow_*
+    # call by cflow2/reply_schema.py policy(). The choices are that module's
+    # SCHEMAS; GET reports a value already in the file that is not one of
+    # them as the default (v2), matching policy()'s fallback.
+    "flow_reply_schema": (str, cflow2_reply_schema.SCHEMAS, None),
     "compaction.hook": (bool, None, None),
     "compaction.pty": (bool, None, None),
     "compaction.ctxsize": (bool, None, None),
@@ -7776,12 +7784,15 @@ def _reduce_settings_state() -> dict:
     block = cfg.get("compaction")
     block = block if isinstance(block, dict) else {}
     values = {}
-    for key, (kind, _low, _high) in REDUCE_SETTINGS_FIELDS.items():
+    for key, (kind, low, _high) in REDUCE_SETTINGS_FIELDS.items():
         default = _reduce_setting_default(key)
         if key.startswith(_COMPACTION_PREFIX):
             value = block.get(key[len(_COMPACTION_PREFIX):], default)
         else:
             value = cfg.get(key, default)
+        if kind is str:
+            values[key] = value if isinstance(value, str) and value in low else default
+            continue
         try:
             values[key] = kind(value)
         except (TypeError, ValueError):
@@ -7799,6 +7810,10 @@ def _check_reduce_setting(key: str, value):
     if kind is bool:
         if not isinstance(value, bool):
             return None, f"{key} must be true or false"
+        return value, None
+    if kind is str:
+        if not isinstance(value, str) or value not in low:
+            return None, f"{key} must be one of {', '.join(low)}"
         return value, None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None, f"{key} must be a number"
