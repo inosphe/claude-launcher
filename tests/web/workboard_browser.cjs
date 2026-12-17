@@ -183,8 +183,12 @@ const BOARD = {
     assert.deepEqual(bandKeys, ["band:c-1", "band:session:s1"]);
     const edgeClasses = await first.locator("svg.wb-edges path.wb-edge")
       .evaluateAll(els => els.map(e => e.getAttribute("class")));
-    for (const want of ["e-parent", "e-works", "e-spawn", "e-attach"]) {
+    // the default view draws the band time spines and the entry connector only
+    for (const want of ["e-flow", "e-entry"]) {
       assert.ok(edgeClasses.some(c => c.includes(want)), want);
+    }
+    for (const gone of ["e-parent", "e-works", "e-spawn", "e-attach"]) {
+      assert.ok(!edgeClasses.some(c => c.includes(gone)), `exact edge ${gone} is not drawn by default`);
     }
     // edges are rounded orthogonal grid paths (no bezier curves)
     const edgeDs = await first.locator("svg.wb-edges path.wb-edge")
@@ -212,6 +216,8 @@ const BOARD = {
 
     // 4a. clicking a decision node opens the detail panel with options and deadline
     await gateNode.click();
+    assert.ok(await first.locator("svg.wb-edges path.wb-edge.sel").count() > 0,
+      "the selected node's exact relations are drawn");
     const detail = first.locator(".wb-detail");
     assert.match(await detail.locator(".wb-options").textContent(), /approve \/ reject/);
     assert.match(await detail.locator(".wb-deadline").textContent(), /후 마감$/);
