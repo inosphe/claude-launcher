@@ -70,6 +70,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, NamedTuple, Optional, Sequence, Tuple
@@ -3569,6 +3570,40 @@ def export_target(rest: Sequence[str]) -> Optional[str]:
     return path if path and not path.startswith("-") else None
 
 
+#: Pauses between connect attempts while the daemon is UNRESPONSIVE (alive,
+#: announced, silent for one 3s observation). The last one repeats until
+#: :data:`REMOTE_RECONNECT_BUDGET` is spent.
+REMOTE_RECONNECT_BACKOFF = (0.5, 1.0, 2.0, 4.0)
+
+#: How long a remote board call waits out an UNRESPONSIVE daemon before it
+#: fails (claunch-apdqo): the patience ``daemon_client.ensure_running`` grants
+#: the same state. One 3s observation failed two milestone integrates
+#: outright while the daemon logged event-loop stalls of 1.36s and 1.48s.
+REMOTE_RECONNECT_BUDGET = 15.0
+
+
+def _remote_connect():
+    """A client for this machine's daemon and the report of the last look.
+
+    Only UNRESPONSIVE is looked at again: nothing has been sent yet, so a
+    retry cannot write twice, and a live daemon that missed one short look is
+    usually busy for a second or two. A daemon that is absent (or any other
+    state) is answered at once, as before."""
+    from . import daemon_client
+    started = time.monotonic()
+    attempts = 0
+    while True:
+        client, why = daemon_client.connect_with_diagnosis()
+        attempts += 1
+        if client is not None or why.get("state") != daemon_client.UNRESPONSIVE:
+            return client, why, attempts, time.monotonic() - started
+        pause = REMOTE_RECONNECT_BACKOFF[min(attempts, len(REMOTE_RECONNECT_BACKOFF)) - 1]
+        remaining = REMOTE_RECONNECT_BUDGET - (time.monotonic() - started)
+        if remaining <= 0:
+            return None, why, attempts, time.monotonic() - started
+        time.sleep(min(pause, remaining))
+
+
 def _remote_post(ref: beads_db.BoardRef, machine: str, args: List[str], *, client=None):
     """POST one call to this machine's daemon for a remote board and answer
     the ``data`` it returned (bd's JSON). Raises :class:`BeadsError` when the
@@ -3577,12 +3612,14 @@ def _remote_post(ref: beads_db.BoardRef, machine: str, args: List[str], *, clien
     words = [w for w in _without_actor(args) if w != "--json"]
     actor = _caller_actor(args)
     if client is None:
-        client, why = daemon_client.connect_with_diagnosis()
+        client, why, attempts, waited = _remote_connect()
         if client is None:
+            looked = (f" (connect tried {attempts} times over {waited:.1f}s)"
+                      if attempts > 1 else "")
             raise BeadsError(
                 f"board {ref.name!r} is hosted by {machine} (beads.remote) and is reached "
                 f"through this machine's daemon, which cannot be reached: "
-                f"{daemon_client.unreachable_reason(why)}. The local board is not used "
+                f"{daemon_client.unreachable_reason(why)}{looked}. The local board is not used "
                 f"in its place and nothing was written. {_remote_next_step(ref, machine)}")
     try:
         got = client.post("/api/beads/remote/run",
