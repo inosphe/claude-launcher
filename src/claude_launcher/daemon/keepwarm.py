@@ -22,6 +22,16 @@ restart long ago, for instance): pinging it would only pay a full cache
 write, so keep-warm stops for it until the next model activity (the
 emergency stop).
 
+A session whose current process started after its last recorded model
+activity (a daemon restart's restore, a respawn, a held wake) has not sent a
+model request from that process yet. That first request may carry a different
+prompt prefix than the cache holds (the tools list can differ while MCP
+servers settle, claunch-j0ixf.1), so a ping there would itself pay a full
+cache write. Keep-warm holds the ping until the transcript records a model
+activity newer than the process start (:func:`session_process_started`), then
+resumes the normal schedule. A process adopted from a surviving PTY host kept
+its prefix and is not held.
+
 The TTL is read per session (:func:`resolve_ttl`): ``CLAUNCH_KEEPWARM_TTL``
 (``5m``/``1h``; ``auto`` or unset defers) in the session's settings env, then
 the ephemeral cache fields of the session's own transcript, then
@@ -275,6 +285,20 @@ class TranscriptReader:
 # --------------------------------------------------------------------------- #
 # the decision
 # --------------------------------------------------------------------------- #
+def session_process_started(session) -> Optional[float]:
+    """Wall-clock epoch when ``session``'s current process started, or None.
+
+    ``Session._started_mono`` is the monotonic mark set at spawn (and reset
+    by a respawn or a restore); it is turned into wall-clock time here so it
+    can be compared with the transcript's assistant timestamps. A session
+    with no such mark (test doubles) answers None.
+    """
+    started = getattr(session, "_started_mono", None)
+    if started is None:
+        return None
+    return time.time() - (time.monotonic() - started)
+
+
 def evaluate(
     *,
     now: float,
@@ -287,12 +311,16 @@ def evaluate(
     armed_at: Optional[float],
     ttl: str,
     idle: bool,
+    process_started: Optional[float] = None,
 ) -> dict:
     """What keep-warm does for one session now. A pure function.
 
     ``state`` is one of ``off`` (nothing asks for keep-warm), ``on`` (a ping
     is sent when due), ``stopped`` (the emergency stop: the cache is
-    estimated gone). ``due`` says a ping should go now.
+    estimated gone). ``due`` says a ping should go now. ``deferred`` marks a
+    session whose current process (``process_started``) has not recorded a
+    model activity yet: the state is ``on`` and ``due`` stays False until one
+    lands.
     """
     ttl_s = TTL_SECONDS.get(ttl, TTL_SECONDS[DEFAULT_TTL])
     interval = ping_interval(ttl_s)
@@ -311,6 +339,7 @@ def evaluate(
         "interval": interval,
         "last_activity": last_activity,
         "last_ping": last_ping,
+        "process_started": process_started,
         "age": age,
         # The cache-expiry risk the session list colours: age over TTL.
         "risk": round(age / ttl_s, 3) if age is not None else None,
@@ -323,6 +352,7 @@ def evaluate(
         "modes": modes,
         "next_ping_at": None,
         "due": False,
+        "deferred": False,
     }
     if not modes:
         view["state"] = "off"
@@ -342,6 +372,16 @@ def evaluate(
         view["reason"] = "cache estimated expired: the last ping got no model activity"
         return view
     view["state"] = "on"
+    if process_started is not None and (last_activity is None
+                                        or last_activity <= process_started):
+        # The current process has not sent a model request yet: its first
+        # prompt may differ from the cached one, so a ping now would pay the
+        # full cache write. Hold until the transcript records a model activity
+        # newer than the process start (claunch-j0ixf.1).
+        view["deferred"] = True
+        view["reason"] = ("new process has no model activity yet: ping held "
+                          "until its first turn")
+        return view
     if anchor is not None:
         view["next_ping_at"] = anchor + interval
         view["due"] = bool(idle and now >= anchor + interval)
@@ -484,6 +524,10 @@ class KeepWarmClock:
             idle = False
         held = bool(getattr(session, "held_at", None))
         armed = self._armed.get(name)
+        # A process adopted from a surviving PTY host kept its prompt prefix
+        # across a daemon restart, so it is not held like a new process.
+        adopted = name in (getattr(self.manager, "adopted", None) or ())
+        process_started = None if adopted else session_process_started(session)
         view = evaluate(
             now=stamp,
             window_on=window_on,
@@ -495,6 +539,7 @@ class KeepWarmClock:
             armed_at=armed if armed is not None else (stamp if arm else None),
             ttl=ttl,
             idle=idle and not held,
+            process_started=process_started,
         )
         if arm:
             if view["modes"]:
