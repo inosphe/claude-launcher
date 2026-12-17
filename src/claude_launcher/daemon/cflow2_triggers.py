@@ -1046,7 +1046,7 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
                     slots=landing_slots(manager, cwds, holders=holders),
                     route_cache=landing_route_cache.DEFAULT)
     found = router.independent(cwd, session) if target == "leader" else router.stacked(cwd, session)
-    if found.from_record:
+    if getattr(found, "from_record", False):
         log.info("cflow2 enqueue-landing from %s: leader %r from the route record",
                  session, found.owner)
     if found.holder is None:
