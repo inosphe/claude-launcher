@@ -851,7 +851,7 @@ def landing_slots(manager: Any, cwds: Sequence[str], *,
                 base = str(cflow2_store.resolve_cwd(cwd))
             except (OSError, ValueError):
                 continue
-            if repo is not None and cflow_landing.common_dir(base) != repo:
+            if repo is not None and cflow_landing.common_dir_cached(base) != repo:
                 continue
             for scope, driver, status in index.runs(base):
                 if driver == session and index.declared(base, scope):
@@ -980,10 +980,10 @@ def landing_holders(manager: Any, cwds: Sequence[str], *,
         for c, sc in sorted(set(v2_holders(LANDING, session,
                                            list(cwds) + session_cwds(manager, session),
                                            index))):
-            if repo is None or cflow_landing.common_dir(c) == repo:
+            if repo is None or cflow_landing.common_dir_cached(c) == repo:
                 out.append(Holder(c, sc, sc == cstore.main_scope(sc), "v2"))
         for c, run in v1_landing_holders(session):
-            if repo is None or cflow_landing.common_dir(c) == repo:
+            if repo is None or cflow_landing.common_dir_cached(c) == repo:
                 out.append(Holder(c, run, run is None, "v1"))
         return sorted(out, key=lambda h: (h.cwd, h.run or ""))
 

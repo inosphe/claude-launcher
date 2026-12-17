@@ -482,7 +482,7 @@ class Router:
             found = self.holders(name, None)
         except Exception:  # noqa: BLE001 - the plain reason stands
             return ""
-        others = sorted({cflow_landing.common_dir(h.cwd) or h.cwd for h in found} - {repo})
+        others = sorted({cflow_landing.common_dir_cached(h.cwd) or h.cwd for h in found} - {repo})
         if not others:
             return ""
         return (f"takes landings for another repository ({', '.join(others)}), "
