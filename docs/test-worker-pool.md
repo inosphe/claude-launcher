@@ -1036,6 +1036,15 @@ worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클
   않는다(.18까지의 브랜치 push·detached ref 선택·protected 판정은 이 경로로 대체되어
   없어졌다). worker는 job의 `ref`(`refs/claunch/pool/<job id>`)를 fetch해 커밋을
   체크아웃하고 트리 해시를 lease의 `tree`와 대조한다(`worker_lease.py`, 11.3).
+- push할 remote는 요청 체크아웃의 workspace에 대한 `pool_push_remotes` 값, 없으면
+  `pool_push_remote`다. worker는 자기 clone의 remote(workspace 설정 `remote`, 기본 `origin`)에서
+  fetch하므로, 이름이 같아도 두 쪽이 다른 저장소를 가리킬 수 있다(claunch-r1u0c: 보내는 쪽
+  `origin`은 github.com, worker clone의 `origin`은 github.ncsoft.com이었다). 그래서 job은
+  push한 remote의 이름과 URL을 `push: {remote, url}`로 싣고(URL의 userinfo는 뗀다,
+  `pool_ref.public_url`), worker는 그 URL과 자기 remote의 URL을 호스트·경로로 대조한다
+  (`pool_ref.repo_key`). 다르면 fetching 단계 로그에 두 URL을 적고, fetch가 실패하면
+  반려 사유 `commit not available: ...`에 두 URL을 함께 적는다. 커밋이 이미 clone에 있으면
+  대조 결과와 관계없이 진행한다. `push`가 없는 job(이전 데몬)은 대조하지 않는다.
 - 실측(2026-12-02, GitHub Enterprise `github.ncsoft.com`): 브랜치 밖 이름공간 `refs/claunch/pool/*`
   에 이 계정이 push·fetch·삭제할 수 있다. 같은 ref를 무관한 커밋으로 옮기는 push는
   non-fast-forward로 거절된다. remote에는 `refs/claunch/preview/*`(트레인 프리뷰)가 이미
@@ -1159,6 +1168,7 @@ lease와 job만 옮기고, 창 요청의 처분은 스케줄러 훅이 한다 �
 | `pool_max_attempts` | `2` | 요청 하나를 worker에 넘기는 최대 횟수 |
 | `pool_claim_timeout` | `120` | offer한 job을 아무도 가져가지 않으면 돌려받는 시간(초) |
 | `pool_push_remote` | `"origin"` | 측정 ref를 push할 remote |
+| `pool_push_remotes` | `{}` | workspace마다 `pool_push_remote` 대신 쓸 remote 이름 `{<workspace 이름>: <remote 이름>}`(claunch-r1u0c). 키는 `claunch workspace list`가 보여 주는 이름이고, worker 로그의 `targeted job <id> of <workspace>`에 찍히는 값과 같다. 값은 그 workspace 체크아웃의 remote 이름(`git remote -v`)이고 URL이 아니다. 어느 workspace 이름도 아닌 키는 데몬 로그에 경고로 한 번 남는다. 이 remote는 push, ref 삭제, 기준 실행의 기본 브랜치 조회에 모두 쓰인다 |
 | `pool_push_protected` | `["master", "main"]` | remote에 HEAD가 없을 때 기준 실행(10.6)이 측정하는 브랜치 후보. 요청의 push에는 쓰지 않는다 |
 | `pool_push_timeout` | `60` | push·삭제 시간 상한(초) |
 | `pool_ref_grace` | `900` | 어느 요청·job도 가리키지 않는 ref를 지우기 전 유예(초) |

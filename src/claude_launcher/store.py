@@ -1042,6 +1042,15 @@ DAEMON_DEFAULTS = {
     "pool_baseline_retry_interval": 300,
     "pool_claim_timeout": 120,
     "pool_push_remote": "origin",
+    # Per workspace, the remote its pushes go to in place of pool_push_remote
+    # (claunch-r1u0c): {<workspace name>: <remote name>}. The key is the name
+    # 'claunch workspace list' shows -- the one a worker's log names in
+    # "targeted job <id> of <workspace>" -- and the value a remote name of that
+    # workspace's checkouts ('git remote -v' there), not a URL. A key that is
+    # no workspace's name is logged as a warning once. The worker fetches from
+    # its own clone's remote; the lease carries the pushed URL so a worker
+    # whose remote is another repository says both in its release.
+    "pool_push_remotes": {},
     "pool_push_protected": ["master", "main"],
     "pool_push_timeout": 60,
     "pool_ref_grace": 900,

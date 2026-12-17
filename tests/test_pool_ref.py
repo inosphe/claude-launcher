@@ -116,3 +116,47 @@ def test_tokens_are_unique():
     assert len({pool_ref.new_token() for _ in range(200)}) == 200
     assert pool_ref.pool_ref("g1.2") == "refs/claunch/pool/g1.2"
     assert Path(pool_ref.window_ref("x")).name == "x"
+
+
+# ---- the remote a pool ref went to (claunch-r1u0c) -------------------------- #
+
+@pytest.mark.parametrize("url, public", [
+    ("https://user:ghp_secret@github.example/o/r.git", "https://github.example/o/r.git"),
+    ("https://ghp_secret@github.example/o/r", "https://github.example/o/r"),
+    ("https://a@b:tok@github.example/o/r", "https://github.example/o/r"),
+    ("ssh://git:tok@github.example:22/o/r.git", "ssh://github.example:22/o/r.git"),
+    ("git@github.example:o/r.git", "git@github.example:o/r.git"),
+    ("https://github.example/o/r.git", "https://github.example/o/r.git"),
+    ("C:\\works\\claunch", "C:\\works\\claunch"),
+    ("", ""),
+])
+def test_public_url_takes_the_userinfo_off_a_scheme_url(url, public):
+    assert pool_ref.public_url(url) == public
+    assert "tok" not in public and "secret" not in public
+
+
+@pytest.mark.parametrize("a, b", [
+    ("https://github.example/Org/Repo.git", "https://github.example/org/repo"),
+    ("https://u:t@github.example/o/r.git/", "git@github.example:o/r"),
+    ("ssh://git@github.example:22/o/r", "https://github.example/o/r.git"),
+    ("C:\\works\\r", "c:/works/r/"),
+])
+def test_repo_key_is_one_for_one_repository(a, b):
+    assert pool_ref.repo_key(a) == pool_ref.repo_key(b) != ""
+
+
+@pytest.mark.parametrize("a, b", [
+    ("https://github.com/inosphe/claude-launcher.git",
+     "https://github.ncsoft.com/RnIAgentDev/claunch.git"),
+    ("https://github.example/o/r", "https://github.example/o/r2"),
+    ("git@github.example:o/r", "git@other.example:o/r"),
+])
+def test_repo_key_tells_two_repositories_apart(a, b):
+    assert pool_ref.repo_key(a) != pool_ref.repo_key(b)
+
+
+def test_remote_url_says_no_credentials(repo):
+    _git(repo, "remote", "add", "up", "https://user:ghp_secret@github.example/o/r.git")
+    assert pool_ref.remote_url(str(repo), "up") == "https://github.example/o/r.git"
+    assert pool_ref.remote_url(str(repo), "up", push=True) == "https://github.example/o/r.git"
+    assert pool_ref.remote_url(str(repo), "nope") is None

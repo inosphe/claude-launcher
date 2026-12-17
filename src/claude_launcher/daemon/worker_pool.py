@@ -51,7 +51,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .. import atomic, store
+from .. import atomic, pool_ref, store
 from . import paths, pool_logs
 
 log = logging.getLogger("claunch.daemon.worker_pool")
@@ -934,6 +934,12 @@ class WorkerPool:
             # set, so a pytest job's record keeps its shape; _match hands it
             # only to a worker that allows commands for the workspace.
             rec["command"] = list(command)
+        push = job.get("push")
+        if isinstance(push, dict) and push.get("url"):
+            # Where the job's ref was pushed (claunch-r1u0c), userinfo off:
+            # the worker compares it with the remote it fetches from.
+            rec["push"] = {"remote": str(push.get("remote") or ""),
+                           "url": pool_ref.public_url(str(push["url"]))}
         self.jobs[job_id] = rec
         self._queue.append(job_id)
         self._save_leases()

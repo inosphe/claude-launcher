@@ -32,6 +32,10 @@ What is owed before a worker may fetch it: the commit must be on the remote.
 Only when a worker is to run the request, its measuring commit is pushed under
 ``refs/claunch/pool/<job id>`` -- ``<commit>:<that ref>``, never forced, with
 ``GIT_TERMINAL_PROMPT=0`` and a time limit; no branch of the user's is pushed.
+The remote is the workspace's ``pool_push_remotes`` entry, else
+``pool_push_remote`` (claunch-r1u0c), and the job carries the remote's name
+and URL (``push``, userinfo off) so a worker whose own remote is another
+repository says both URLs when it cannot fetch the commit.
 A refused or timed-out push: the request runs here, and why is kept on its
 window entry (``pool.refused``). The ref is deleted when the job ends (a
 result, a give-back, a cancel); a deletion that fails is retried, and a ref
@@ -102,6 +106,7 @@ DEFAULTS = {
     "baseline_retry_interval": 300.0,
     "claim_timeout": 120.0,
     "push_remote": "origin",
+    "push_remotes": {},
     "push_protected": ["master", "main"],
     "push_timeout": 60.0,
     "require_platform": {},
@@ -130,6 +135,16 @@ def _order(value) -> List[str]:
     return out
 
 
+def _remotes(value) -> Dict[str, str]:
+    """``pool_push_remotes`` as saved: workspace name -> remote name, the
+    pairs whose both sides are non-empty text; a value that is no mapping
+    reads as empty."""
+    if not isinstance(value, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in value.items()
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()}
+
+
 def settings(doc: Optional[dict] = None) -> dict:
     """The scheduler's daemon settings (``store.DAEMON_DEFAULTS`` ``pool_*``), live."""
     cfg = store.daemon_config(doc)
@@ -146,6 +161,7 @@ def settings(doc: Optional[dict] = None) -> dict:
                                         DEFAULTS["baseline_retry_interval"], floor=1),
         "claim_timeout": _num(cfg.get("pool_claim_timeout"), DEFAULTS["claim_timeout"], floor=1),
         "push_remote": str(cfg.get("pool_push_remote") or DEFAULTS["push_remote"]),
+        "push_remotes": _remotes(cfg.get("pool_push_remotes")),
         "push_protected": [str(b) for b in protected] if isinstance(protected, list) else [],
         "push_timeout": _num(cfg.get("pool_push_timeout"), DEFAULTS["push_timeout"], floor=1),
         "require_platform": dict(required) if isinstance(required, dict) else {},
@@ -324,6 +340,8 @@ class PoolScheduler:
         #: accounting for it; sweep_refs deletes it after ``pool_ref_grace``
         self._orphans: Dict[tuple, float] = {}
         self._swept_at = 0.0
+        #: ``pool_push_remotes`` keys already warned about as no workspace's name
+        self._warned_remote_keys: set = set()
         self._wake: Optional[asyncio.Event] = None
         self._busy: Optional[asyncio.Lock] = None
         self._cleaning: Optional[asyncio.Lock] = None
@@ -924,6 +942,34 @@ class PoolScheduler:
         else:
             self.refuse(gid, why)
 
+    def remote_for(self, workspace: Optional[str]) -> str:
+        """The remote a workspace's measuring commits are pushed to (and its
+        pool refs deleted from, its baselines read at): ``pool_push_remotes``
+        for that workspace name, else ``pool_push_remote`` (claunch-r1u0c)."""
+        cfg = self.config()
+        return (cfg.get("push_remotes") or {}).get(workspace or "") or cfg["push_remote"]
+
+    def warn_unknown_remote_keys(self, known: Optional["set"] = None) -> List[str]:
+        """Log a warning, once per key, for a ``pool_push_remotes`` key that
+        is no registered workspace's name: such a key never matches, and the
+        workspace it was meant for pushes to ``pool_push_remote``. Returns
+        the keys warned about now."""
+        keys = set((self.config().get("push_remotes") or {}).keys()) - self._warned_remote_keys
+        if not keys:
+            return []
+        if known is None:
+            try:
+                known = {ws.name for ws in workspaces.list_all()}
+            except Exception:  # noqa: BLE001 -- a registry read error warns nothing
+                return []
+        unknown = sorted(keys - set(known))
+        for key in unknown:
+            log.warning("pool scheduler: pool_push_remotes names %r, which is no workspace "
+                        "(known: %s); its pushes go to pool_push_remote %r",
+                        key, ", ".join(sorted(known)) or "none", self.config()["push_remote"])
+        self._warned_remote_keys |= keys
+        return unknown
+
     def _discard_job_ref(self, job: dict) -> None:
         """Queue the deletion of a stopped job's remote push: nothing accounts
         for it once its loan is gone (``sweep_refs`` would take it after
@@ -932,7 +978,7 @@ class PoolScheduler:
         name = str(job.get("ref") or "")
         top = self.workspace_path(str(job.get("workspace") or ""))
         if name.startswith(pool_ref.POOL_PREFIX) and top:
-            self._discard(name, top)
+            self._discard(name, top, self.remote_for(str(job.get("workspace") or "")))
 
     def _deliver(self, job: dict) -> None:
         if (job.get("origin") or {}).get("by") == pool_baseline.ORIGIN_BY:
@@ -1051,12 +1097,15 @@ class PoolScheduler:
         push made."""
         loan = self.loans.pop(grant_id, None)
         if loan is not None and loan.get("pushed") and loan.get("top"):
-            self._discard(str(loan["pushed"]), str(loan["top"]))
+            self._discard(str(loan["pushed"]), str(loan["top"]), loan.get("remote"))
         return loan
 
-    def _discard(self, name: str, top: str) -> None:
+    def _discard(self, name: str, top: str, remote: Optional[str] = None) -> None:
+        """Queue the deletion of ``name`` from ``remote`` (the remote it was
+        pushed to; unknown: the checkout's workspace's push remote)."""
         if not any(g["ref"] == name and g["top"] == top for g in self.garbage):
-            self.garbage.append({"ref": name, "top": top, "remote": self.config()["push_remote"],
+            remote = remote or self.remote_for(self.workspace_of(top))
+            self.garbage.append({"ref": name, "top": top, "remote": remote,
                                  "since": self.clock(), "tries": 0})
             self._save()
 
@@ -1137,7 +1186,8 @@ class PoolScheduler:
         """Everything a scan reads of the scheduler, copied. Loop only."""
         cfg = self.config()
         live_local, live_remote = self._live_refs()
-        return {"remote": cfg["push_remote"], "timeout": cfg["push_timeout"],
+        return {"remote": cfg["push_remote"], "remotes": dict(cfg.get("push_remotes") or {}),
+                "timeout": cfg["push_timeout"],
                 "grace": cfg["ref_grace"], "now": self.clock(),
                 "live_local": live_local, "live_remote": live_remote,
                 "tops": self._candidate_tops()}
@@ -1160,24 +1210,25 @@ class PoolScheduler:
             tops.append((top, workspace))
         rows: List[dict] = []
         for top, workspace in tops:
+            remote = (plan.get("remotes") or {}).get(workspace or "") or plan["remote"]
             for name in pool_ref.list_local(top):
                 rows.append({"where": "local", "top": top, "workspace": workspace, "ref": name,
                              "state": "live" if name in plan["live_local"] else "orphan"})
             try:
-                proc = _git(top, "ls-remote", plan["remote"], f"{pool_ref.POOL_PREFIX}*",
+                proc = _git(top, "ls-remote", remote, f"{pool_ref.POOL_PREFIX}*",
                             timeout=plan["timeout"],
                             env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
             except (OSError, subprocess.TimeoutExpired):
                 proc = None
             if proc is None or proc.returncode != 0:
                 rows.append({"where": "remote", "top": top, "workspace": workspace, "ref": "",
-                             "state": "unreachable"})
+                             "remote": remote, "state": "unreachable"})
                 continue
             for line in proc.stdout.splitlines():
                 sha, _, name = line.partition("\t")
                 if name.startswith(pool_ref.POOL_PREFIX):
                     rows.append({"where": "remote", "top": top, "workspace": workspace,
-                                 "ref": name, "sha": sha,
+                                 "ref": name, "sha": sha, "remote": remote,
                                  "state": "live" if name in plan["live_remote"] else "orphan"})
         return rows
 
@@ -1217,7 +1268,8 @@ class PoolScheduler:
         if row["where"] == "local":
             done = await asyncio.to_thread(pool_ref.delete_local, row["top"], row["ref"])
         else:
-            done = await asyncio.to_thread(self._delete_remote, row["top"], plan["remote"],
+            done = await asyncio.to_thread(self._delete_remote, row["top"],
+                                           row.get("remote") or plan["remote"],
                                            row["ref"], plan["timeout"])
         return "deleted" if done else "failed"
 
@@ -1285,9 +1337,13 @@ class PoolScheduler:
         commit, tree = str(ref["commit"]), str(ref["tree"])
         if _out(top, "rev-parse", "--verify", "-q", f"{commit}^{{tree}}") != tree:
             raise Refused(f"{commit[:12]} is not the commit of tree {tree[:12]}")
-        remote = cfg["push_remote"]
+        remote = self.remote_for(self.workspace_of(top))
         if _out(top, "remote", "get-url", remote) is None:
             raise Refused(f"the repository has no remote {remote!r}")
+        # Said to the worker (claunch-r1u0c): it fetches from a remote of its
+        # own clone, and a name alike on both sides is no proof of one
+        # repository. Credentials never leave: pool_ref.public_url.
+        url = pool_ref.remote_url(top, remote, push=True) or ""
         name = pool_ref.pool_ref(job_id)
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
         try:
@@ -1301,10 +1357,12 @@ class PoolScheduler:
         if proc.returncode != 0:
             said = " ".join((proc.stderr or proc.stdout or "").split())[-240:]
             raise Refused(f"push of {name} to {remote} refused: {said}")
-        log.info("pool scheduler: pushed %s as %s/%s", commit[:12], remote, name)
-        return {"ref": name, "pushed": name}
+        log.info("pool scheduler: pushed %s as %s/%s (%s)", commit[:12], remote, name,
+                 url or "no url")
+        return {"ref": name, "pushed": name, "remote": remote, "url": url}
 
-    def job_for(self, entry: dict, attempt: int, ref: str, slot: Optional[str] = None) -> dict:
+    def job_for(self, entry: dict, attempt: int, ref: str, slot: Optional[str] = None,
+                push: Optional[dict] = None) -> dict:
         info = entry["borrow_info"]
         required = self.config()["require_platform"]
         job = {
@@ -1318,6 +1376,11 @@ class PoolScheduler:
             "origin": {"by": ORIGIN_BY, "grant_id": entry["grant_id"], "attempt": attempt,
                        "label": entry.get("label") or ""},
         }
+        if push and push.get("url"):
+            # where ``ref`` was pushed (claunch-r1u0c): the worker compares it
+            # with the remote it fetches from and names both when they differ
+            job["push"] = {"remote": str(push.get("remote") or ""),
+                           "url": pool_ref.public_url(str(push["url"]))}
         command = self.is_command(entry)
         if command:
             # claunch-i5bqz.32: the worker runs this instead of pytest; it
@@ -1404,12 +1467,14 @@ class PoolScheduler:
                                       toplevel=doc.get("toplevel") or "",
                                       args=last.get("args") or [], by=by)
 
-    def default_branch(self, top: str) -> "tuple[Optional[str], Optional[str]]":
+    def default_branch(self, top: str, workspace: Optional[str] = None
+                       ) -> "tuple[Optional[str], Optional[str]]":
         """The remote's default branch and its tip in the checkout ``top``:
         ``refs/remotes/<remote>/HEAD``, else the first ``pool_push_protected``
-        branch the remote has. Blocking (git)."""
+        branch the remote has; the remote is the workspace's push remote
+        (:meth:`remote_for`). Blocking (git)."""
         cfg = self.config()
-        remote = cfg["push_remote"]
+        remote = self.remote_for(workspace if workspace is not None else self.workspace_of(top))
         target = _out(top, "symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD") or ""
         names = [target.rsplit("/", 1)[-1]] if target.startswith(f"refs/remotes/{remote}/") else []
         names += [b for b in cfg["push_protected"] if b not in names]
@@ -1435,8 +1500,9 @@ class PoolScheduler:
         top, commit, branch = self.checkout_of(doc), ready.get("commit"), ready.get("branch")
         if not (top and commit and branch):
             return None
+        remote = self.remote_for(str(doc.get("workspace") or "") or self.workspace_of(str(top)))
         tip = _out(str(top), "rev-parse", "--verify", "-q",
-                   f"refs/remotes/{self.config()['push_remote']}/{branch}^{{commit}}")
+                   f"refs/remotes/{remote}/{branch}^{{commit}}")
         if not tip:
             return None
         count = _out(str(top), "rev-list", "--count", f"{commit}..{tip}")
@@ -1471,10 +1537,10 @@ class PoolScheduler:
                     f"no checkout of {workspace} to read its default branch from: neither its "
                     f"registered path nor {doc.get('toplevel') or '?'} exists"))
                 continue
-            branch, tip = await asyncio.to_thread(self.default_branch, top)
+            branch, tip = await asyncio.to_thread(self.default_branch, top, workspace)
             if tip is None:
                 self.baselines.fail(workspace, key, (
-                    f"no default branch of {self.config()['push_remote']!r} in {top}: "
+                    f"no default branch of {self.remote_for(workspace)!r} in {top}: "
                     "neither its HEAD nor a pool_push_protected branch"))
                 continue
             tree = await asyncio.to_thread(_out, top, "rev-parse", f"{tip}^{{tree}}")
@@ -1496,7 +1562,7 @@ class PoolScheduler:
             self.baselines.update_run(workspace, key, state="running", job_id=job_id,
                                       attempts=attempt, branch=branch, commit=tip, tree=tree)
             log.info("pool scheduler: baseline of %s on %s offered at %s/%s %s",
-                     workspace, key, self.config()["push_remote"], branch, tip[:12])
+                     workspace, key, self.remote_for(workspace), branch, tip[:12])
 
     def _baseline_of(self, job: dict) -> "tuple[str, str, Optional[dict]]":
         origin = job.get("origin") or {}
@@ -1618,6 +1684,7 @@ class PoolScheduler:
                 self._swept_at = now
                 await self.sweep_refs()
     async def _pass(self) -> None:
+        self.warn_unknown_remote_keys()
         for job in self.pool.pending_results():
             self._deliver(job)
         cfg = self.config()
@@ -1697,9 +1764,9 @@ class PoolScheduler:
             if self.loans.get(gid) is not loan:
                 # answered or given back while git ran: the push it made is
                 # nobody's now
-                self._discard(placed["pushed"], top)
+                self._discard(placed["pushed"], top, placed.get("remote"))
                 continue
-            loan.update(pushed=placed["pushed"], top=top)
+            loan.update(pushed=placed["pushed"], top=top, remote=placed.get("remote"))
             # The window may have revoked the borrow (or the waiter left)
             # while git ran: then the request is no longer the pool's.
             if self.window.borrow_beat(gid, loan["token"], "pool:offering") != "ok":
@@ -1707,7 +1774,7 @@ class PoolScheduler:
                 self._save()
                 log.info("pool scheduler: %s left the pool before its offer", gid)
                 continue
-            job = self.job_for(entry, attempt, placed["ref"], loan.get("slot"))
+            job = self.job_for(entry, attempt, placed["ref"], loan.get("slot"), placed)
             try:
                 job_id = self.pool.offer(job)
             except ValueError as exc:

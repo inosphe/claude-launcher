@@ -59,6 +59,62 @@ def pool_ref(grant_id: str) -> str:
     return f"{POOL_PREFIX}{grant_id}"
 
 
+def public_url(url: str) -> str:
+    """``url`` without the userinfo of a scheme URL
+    (``https://user:token@host/x`` -> ``https://host/x``): what a lease, a log
+    line or a refusal may carry of a remote (claunch-r1u0c). An scp-style
+    address (``git@host:x``) names a login, never a secret, and is kept."""
+    url = str(url or "").strip()
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        return url
+    netloc, slash, path = rest.partition("/")
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return f"{scheme}{sep}{netloc}{slash}{path}"
+
+
+def repo_key(url: str) -> str:
+    """What two remote URLs share when they name the same repository: host
+    and path, lower case, without the scheme, the login, the port of an
+    ``ssh://`` URL, a trailing ``.git`` or ``/``. ``https://h/o/r.git``,
+    ``ssh://git@h:22/o/r`` and ``git@h:o/r`` give one key; a local path gives
+    itself with ``/`` separators. Empty for an empty URL."""
+    url = public_url(url)
+    if not url:
+        return ""
+    scheme, sep, rest = url.partition("://")
+    if sep:
+        host, _, path = rest.partition("/")
+        if scheme.lower() in ("ssh", "git+ssh", "ssh+git", "git"):
+            host = host.split(":", 1)[0]
+        key = f"{host}/{path}"
+    elif _scp_host(url):
+        host, _, path = url.partition(":")  # scp form: [user@]host:path
+        key = f"{host.rsplit('@', 1)[-1]}/{path}"
+    else:
+        key = url.replace("\\", "/")
+    key = key.rstrip("/")
+    if key.endswith(".git"):
+        key = key[:-4]
+    return key.rstrip("/").lower()
+
+
+def _scp_host(url: str) -> bool:
+    """Whether a URL without a scheme is git's scp form ``[user@]host:path``:
+    a colon before any slash, after more than one character (``C:/x`` and
+    ``C:\\x`` are paths)."""
+    head, sep, _ = url.partition(":")
+    return bool(sep) and len(head) > 1 and "/" not in head and "\\" not in head
+
+
+def remote_url(top: str, remote: str, *, push: bool = False) -> Optional[str]:
+    """The URL git uses for ``remote`` in ``top`` (``--push``: for a push),
+    with its userinfo taken off (:func:`public_url`); None when it has none."""
+    url = _out(top, "remote", "get-url", *(["--push"] if push else []), remote)
+    return public_url(url) if url else None
+
+
 def _git(top: str, *args: str, env: Optional[dict] = None, timeout: float = GIT_TIMEOUT):
     return subprocess.run(["git", "-C", top, *args], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=timeout, env=env)

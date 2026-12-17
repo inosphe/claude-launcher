@@ -56,10 +56,31 @@ from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
-from . import (config, log_redact, pool_setup, pytest_basetemp, test_exec, test_window,
-               tree_setup, worker_logs, worker_slots)
+from . import (config, log_redact, pool_ref, pool_setup, pytest_basetemp, test_exec,
+               test_window, tree_setup, worker_logs, worker_slots)
 
 log = logging.getLogger(__name__)
+
+
+def push_mismatch(repo: str, remote: str, push) -> Optional[str]:
+    """When the lease's ``push`` ({remote, url}: where the daemon pushed the
+    job's ref, claunch-r1u0c) names another repository than ``remote`` of the
+    clone ``repo``, a sentence naming both URLs; else None (also for a lease
+    without ``push``, from a daemon that does not say it). URLs go through
+    :func:`pool_ref.public_url`: no userinfo is said."""
+    if not isinstance(push, dict) or not push.get("url"):
+        return None
+    pushed = pool_ref.public_url(str(push["url"]))
+    named = str(push.get("remote") or "")
+    where = f"{pushed} ({named} on the daemon)" if named else pushed
+    mine = pool_ref.remote_url(repo, remote)
+    if mine is None:
+        return f"the daemon pushed to {where}, and this clone has no remote {remote!r}"
+    if pool_ref.repo_key(mine) == pool_ref.repo_key(pushed):
+        return None
+    return (f"the daemon pushed to {where}, but this worker fetches from {remote} = {mine}: "
+            f"another repository (set the daemon's pool_push_remotes for this workspace, "
+            f"or this worker's workspace remote)")
 
 KINDS = ("sweep", "shard", "targeted")
 
@@ -746,6 +767,9 @@ class LeaseRun:
 
         await self._progress("fetching", commit[:12])
         remote = ws.get("remote") or "origin"
+        mismatch = await asyncio.to_thread(push_mismatch, repo, remote, job.get("push"))
+        if mismatch:
+            self._line("fetching", f"[{mismatch}]")
         # Said in the thread, written on the loop (the log is the loop's) as
         # it is said: a fetch that hangs shows its command while it hangs.
         loop = asyncio.get_running_loop()
@@ -757,7 +781,8 @@ class LeaseRun:
             await asyncio.to_thread(test_exec.fetch_commit, repo, remote, commit, job.get("ref"),
                                     say)
         except RuntimeError as exc:
-            raise Release(f"commit not available: {exc}") from None
+            said = f"commit not available: {exc}"
+            raise Release(f"{said}; {mismatch}" if mismatch else said) from None
 
         await self._progress("checkout")
         workdir.mkdir(parents=True, exist_ok=True)
