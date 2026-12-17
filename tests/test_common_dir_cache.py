@@ -22,12 +22,13 @@ def test_a_reading_older_than_the_ttl_is_taken_again(monkeypatch):
     assert landing.common_dir_cached("C:/w/a", now=landing.COMMON_DIR_TTL + 0.1) == "/new/.git"
 
 
-def test_an_unreadable_directory_is_reused_as_unreadable(monkeypatch):
-    calls = []
-    monkeypatch.setattr(landing, "common_dir", lambda r: calls.append(r) and None)
-    assert landing.common_dir_cached("C:/gone", now=5.0) is None
-    assert landing.common_dir_cached("C:/gone", now=6.0) is None
-    assert len(calls) == 1
+def test_none_is_never_kept(monkeypatch):
+    # common_dir answers None on a timeout too: one slow spawn under memory
+    # pressure must not drop the directory from routing for the TTL.
+    answers = iter([None, "/repo/.git"])
+    monkeypatch.setattr(landing, "common_dir", lambda r: next(answers))
+    assert landing.common_dir_cached("C:/w/a", now=5.0) is None
+    assert landing.common_dir_cached("C:/w/a", now=6.0) == "/repo/.git"
 
 
 def test_the_landing_slot_reader_uses_the_cached_reading():

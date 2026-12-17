@@ -99,9 +99,11 @@ def common_dir_cached(repo: str, *, ttl: float = COMMON_DIR_TTL,
     within ``ttl`` seconds. For readers that ask the same directories many
     times in one pass (the landing Router and its slot readers); a caller
     that must see a checkout created a moment ago calls :func:`common_dir`.
-    ``None`` answers are reused too: an unreadable directory stays
-    unreadable for the pass, which is what the uncached loop concluded
-    anyway, only slower."""
+    ``None`` is never kept: it is also what a read that did not finish
+    (timeout, OSError) answers, and one slow spawn under memory pressure
+    must not drop a holder from routing for the whole TTL. A live
+    session's directory that is not a repository is rare, so re-reading
+    it costs little."""
     import time
 
     key = os.path.normcase(os.path.normpath(str(repo)))
@@ -110,6 +112,8 @@ def common_dir_cached(repo: str, *, ttl: float = COMMON_DIR_TTL,
     if hit is not None and t - hit[0] < ttl:
         return hit[1]
     value = common_dir(repo)
+    if value is None:
+        return None
     _COMMON_DIR_CACHE[key] = (t, value)
     if len(_COMMON_DIR_CACHE) > 4096:
         for k in [k for k, (at, _v) in _COMMON_DIR_CACHE.items() if t - at >= ttl]:
