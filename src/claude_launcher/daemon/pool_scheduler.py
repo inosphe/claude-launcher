@@ -663,16 +663,42 @@ class PoolScheduler:
                     + (f" (last: {run['reason']})" if run.get("reason") else ""))
         return f"no baseline of {workspace} on {key} yet"
 
+    def _waiting_pytest_workspaces(self) -> set:
+        """Workspaces with a waiting request a pool worker could take as a
+        pytest run: a baseline reason for a pair with no record is reported
+        for these only (claunch-7h20e). A command, an ineligible request or
+        one already lent to a peer asks no baseline here."""
+        out = set()
+        for entry in self._entries().values():
+            if entry.get("borrow") or self.is_command(entry) or self.ineligible(entry) is not None:
+                continue
+            top = str((entry.get("borrow_info") or {}).get("toplevel") or "")
+            workspace = self.workspace_of(top) if top else None
+            if workspace is not None:
+                out.add(workspace)
+        return out
+
     def unassignable(self, rec: dict) -> List[dict]:
         """Every reason ``rec`` is not taking work, for the worker page: the
-        worker-wide one, or one per allowed workspace, and a full budget."""
+        worker-wide one, or one per allowed workspace, and a full budget.
+        A pair with no baseline record is listed only while a pool-eligible
+        pytest request for its workspace waits (claunch-7h20e): a workspace
+        whose requests are commands or that never sends pytest asks for no
+        baseline and is not a reason."""
         why = self.worker_gate(rec)
         if why is not None:
             return [why]
         out = []
+        key = self._key(rec)
+        waiting: Optional[set] = None
         for workspace in rec.get("workspaces") or []:
             gate = self.workspace_gate(workspace, rec)
             if gate is not None:
+                if gate["code"] == "baseline" and self.baselines.get(workspace, key) is None:
+                    if waiting is None:
+                        waiting = self._waiting_pytest_workspaces()
+                    if workspace not in waiting:
+                        continue
                 out.append(gate)
         total = int(((rec.get("budget") or {}).get("total")) or 1)
         busy = sum(1 for lease in self.pool.leases.values()

@@ -1408,9 +1408,17 @@
       en: "Reset",
       ko: "초기화",
     },
+    "pool.action.remove": {
+      en: "Remove record",
+      ko: "기록 삭제",
+    },
     "pool.confirm.revoke": {
       en: "Revoke worker {name}? Its token stops working and its running leases return to the queue.",
       ko: "worker {name}을(를) 회수합니다. 토큰이 무효가 되고 실행 중인 lease는 큐로 돌아갑니다.",
+    },
+    "pool.confirm.remove": {
+      en: "Remove the record of worker {name} ({platform}) from the list? Its record and token are deleted; a worker that comes back must register again.",
+      ko: "worker {name}({platform}) 기록을 목록에서 삭제할까요? 레코드와 토큰이 지워지며, 다시 돌아오려면 새로 등록해야 합니다.",
     },
     "pool.state.pending": {
       en: "awaiting approval",
@@ -1683,6 +1691,14 @@
     "pool.lease.confirm.reject": {
       en: "Reject this run? The request runs locally instead, and the worker stops at its next report.",
       ko: "이 실행을 거부할까요? 요청은 이 머신에서 실행되고, worker는 다음 보고 때 멈춥니다.",
+    },
+    "pool.lease.remove": {
+      en: "Remove record",
+      ko: "기록 삭제",
+    },
+    "pool.lease.confirm.remove": {
+      en: "Remove the ended lease record {lease} from the list? Its log is kept until the retention limit.",
+      ko: "끝난 lease {lease} 기록을 목록에서 삭제할까요? 로그는 보존 한도까지 남습니다.",
     },
     "pool.job.run-here": {
       en: "Run here",
@@ -2135,6 +2151,14 @@
     "pool.baselines.rerun-refused": {
       en: "Run again was refused: {reason}",
       ko: "다시 실행이 거절되었습니다: {reason}",
+    },
+    "pool.baselines.delete": {
+      en: "Remove record",
+      ko: "기록 삭제",
+    },
+    "pool.baselines.confirm.delete": {
+      en: "Remove the baseline record of {workspace} on {platform}? Its known-failure list and history are deleted; a new baseline is asked for the next time a pytest request for that workspace reaches the pool.",
+      ko: "{workspace}의 {platform} 기준 실행 기록을 삭제할까요? 기존 실패 목록과 이력이 지워지고, 다음에 이 워크스페이스의 pytest 요청이 풀에 오면 기준 실행을 다시 요청합니다.",
     },
     "pool.blocker.offline": {
       en: "Start the worker (claunch worker) on {name}'s machine; it reconnects by itself.",

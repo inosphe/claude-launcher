@@ -46180,7 +46180,10 @@ function poolDispatchSlotRow(slots, i) {
     row.appendChild(el("span", "pool-dispatch-note", tx("pool.dispatch.unregistered")));
   }
   for (const why of slot.unassignable || []) {
-    row.appendChild(el("span", "pool-dispatch-note", why.text));
+    const note = el("span", "pool-dispatch-note", poolReasonText(why));
+    note.title = why.text || why.code || "";
+    note.dataset.unassignableCode = why.code || "";
+    row.appendChild(note);
   }
   if (slot.slot !== "local" && slot.registered !== false && (slot.unassignable || []).length) {
     // The actions for these reasons are on the worker's own row.
@@ -46342,10 +46345,12 @@ async function poolAction(rec, action) {
   const key = `${rec.worker_id}/${action}`;
   if (poolBusy.has(key)) return;
   if (action === "revoke" && !confirm(tx("pool.confirm.revoke", { name: rec.name }))) return;
+  if (action === "remove" && !confirm(tx("pool.confirm.remove", { name: rec.name, platform: rec.platform_key || "?" }))) return;
   poolBusy.add(key);
   if (windowPageOpen) renderWindow();
   try {
-    const resp = await api(`/api/pool/workers/${encodeURIComponent(rec.worker_id)}/${action}`, { method: "POST" });
+    const url = `/api/pool/workers/${encodeURIComponent(rec.worker_id)}${action === "remove" ? "" : `/${action}`}`;
+    const resp = await api(url, { method: action === "remove" ? "DELETE" : "POST" });
     const data = await resp.json().catch(() => ({}));
     poolMessage = resp.ok ? "" : (data.error || `HTTP ${resp.status}`);
     await refreshWindowPool();
@@ -46561,6 +46566,9 @@ function poolWorkerRow(rec, pool) {
     actions.appendChild(poolLogButton(poolLogKey("worker", rec.worker_id)));
     button("revoke", tx("pool.action.revoke"), "clear");
   }
+  const removable = rec.status !== "approved"
+    || ((rec.liveness || "") !== "online" && !(rec.leases || []).length);
+  if (removable) button("remove", tx("pool.action.remove"), "clear");
   head.appendChild(actions);
   row.appendChild(head);
   if (rec.status === "pending") {
@@ -46712,6 +46720,12 @@ function poolEndedLeaseRow(lease, workers) {
   const actions = el("span", "pool-lease-actions");
   const logKey = poolLogKey("lease", lease.lease_id);
   actions.appendChild(poolLogButton(logKey));
+  const remove = el("button", "wf-btn clear", tx("pool.lease.remove"));
+  remove.type = "button";
+  remove.dataset.poolLeaseRemove = lease.lease_id || "";
+  remove.disabled = poolBusy.has(`${lease.lease_id}/remove`);
+  remove.addEventListener("click", () => poolLeaseRemove(lease));
+  actions.appendChild(remove);
   row.appendChild(actions);
   // A checkout that failed the same way in more than one slot (claunch-efwmg):
   // its error is the reason the request ran here, so it is shown, not only
@@ -46942,6 +46956,27 @@ async function poolLeaseAction(lease, action) {
   if (windowPageOpen) renderWindow();
 }
 
+/* Drop an ended lease record (DELETE /api/pool/leases/<id>): a person's edit
+   of the pool list. An active lease is refused; stop it first. */
+async function poolLeaseRemove(lease) {
+  const key = `${lease.lease_id}/remove`;
+  if (poolBusy.has(key)) return;
+  if (!window.confirm(tx("pool.lease.confirm.remove", { lease: lease.lease_id || "?" }))) return;
+  poolBusy.add(key);
+  if (windowPageOpen) renderWindow();
+  try {
+    const resp = await api(`/api/pool/leases/${encodeURIComponent(lease.lease_id)}`, { method: "DELETE" });
+    const data = await resp.json().catch(() => ({}));
+    poolMessage = resp.ok ? "" : (data.error || `HTTP ${resp.status}`);
+    await refreshWindowPool();
+  } catch {
+    poolMessage = tx("pool.error.unreachable");
+  } finally {
+    poolBusy.delete(key);
+  }
+  if (windowPageOpen) renderWindow();
+}
+
 /* A job no worker has taken yet: run it here instead (POST
    /api/pool/jobs/<id>/skip, the same hand-back a running lease's skip makes). */
 async function poolJobRunHere(job) {
@@ -46997,6 +47032,30 @@ const POOL_BASELINE_STATE_TEXT = {
   none: () => tx("pool.baselines.state.none"),
 };
 const POOL_BASELINE_LIST_CAP = 50;
+
+/* Drop a baseline record (DELETE .../<workspace>/<platform>): a person's edit
+   of the pool list. Refused while its run is asked for or running. */
+async function poolBaselineDelete(b) {
+  const key = `${b.workspace}/${b.platform}`;
+  if (poolBaselineBusy.has(key)) return;
+  if (!window.confirm(tx("pool.baselines.confirm.delete", { workspace: b.workspace, platform: b.platform }))) return;
+  poolBaselineBusy.add(key);
+  if (windowPageOpen) renderWindow();
+  try {
+    const resp = await api(
+      `/api/pool/baselines/${encodeURIComponent(b.workspace)}/${encodeURIComponent(b.platform)}`,
+      { method: "DELETE" });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) poolBaselineError.delete(key);
+    else poolBaselineError.set(key, data.error || `HTTP ${resp.status}`);
+    await refreshWindowPool();
+  } catch {
+    poolBaselineError.set(key, tx("pool.error.unreachable"));
+  } finally {
+    poolBaselineBusy.delete(key);
+  }
+  if (windowPageOpen) renderWindow();
+}
 
 /* Ask for a baseline again (POST .../rerun): the daemon refuses a pair that is
    already asked for (409), a person's request only (an agent gets 403). */
@@ -47058,6 +47117,12 @@ function poolBaselineRow(b, nested) {
   button.disabled = busy || asked;
   button.addEventListener("click", () => poolBaselineRerun(b));
   actions.appendChild(button);
+  const remove = el("button", "wf-btn clear", tx("pool.baselines.delete"));
+  remove.type = "button";
+  remove.dataset.baselineDelete = `${b.workspace}/${b.platform}`;
+  remove.disabled = busy || asked;
+  remove.addEventListener("click", () => poolBaselineDelete(b));
+  actions.appendChild(remove);
   head.appendChild(actions);
   row.appendChild(head);
   if (b.state === "failed") {
@@ -47118,7 +47183,8 @@ const POOL_BLOCKER_HINT = {
 /* The reason of one unassignable item as a phrase. A code this page does not
    know shows the daemon's own words, so a code the daemon adds stays readable. */
 function poolReasonText(item) {
-  return tx(`pool.reason.${item.code}`, { workspace: item.workspace || "?" }, item.text || item.code || "?");
+  return tx(`pool.reason.${item.code}`, { workspace: item.workspace || "?" },
+    item.text || item.why || item.code || "?");
 }
 
 function poolBlockerItems(rec) {

@@ -198,6 +198,7 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
 | `POST /api/pool/workers/{worker_id}/approve` | `pending` → `approved`, 토큰 발급 |
 | `POST /api/pool/workers/{worker_id}/reject` | `pending` → `rejected` |
 | `POST /api/pool/workers/{worker_id}/revoke` | `approved` → `revoked`, 그 worker의 lease를 모두 회수 |
+| `DELETE /api/pool/workers/{worker_id}` | worker 레코드 삭제(사람만). 승인된 worker가 online이면 `409 worker_online`, 활성 lease가 있으면 `409 worker_busy`다. 없는 worker는 `404 unknown_worker` |
 | `POST /api/pool/workers/{worker_id}/config` | 설정 변경 요청 등록 (5절) |
 | `GET /api/pool/leases` | 대기 job과 lease 목록. lease마다 `job`(`{kind, workspace, commit, origin}`)이 붙는다(claunch-i5bqz.6) |
 | `GET /api/pool-setting` | 풀 데몬 설정 `{"values", "defaults", "limits", "kinds"}` (필드: `enabled`, `heartbeat`, `lease_timeout`, `worker_timeout`과 스케줄러 키 `schedule`, `dispatch_order`, `max_attempts`, `claim_timeout`, `push_remote`, `push_protected`, `push_timeout`, `require_platform`; `kinds`는 필드별 형식 bool·number·int·text·list·order·platform) |
@@ -205,8 +206,12 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
 | `PUT /api/pool-setting` | 위 필드를 쓴다. `null`은 기본값으로 되돌린다(7절의 키). 범위 밖 값이나 형식이 틀린 값은 `400 bad_request`(요청의 모든 필드를 검증한 뒤에만 쓴다), 필드를 하나도 주지 않아도 `400`. `int` 형식은 정수로 떨어지는 값(`3.0`)을 받아 정수(`3`)로 저장한다 |
 
 에이전트 세션의 요청(`actors.from_request(request)["kind"]`가 `agent` 또는
-`cflow`)은 approve·reject·revoke·config와 `PUT /api/pool-setting` 모두 `403`으로 거절한다. 기준은 borrow
+`cflow`)은 approve·reject·revoke·config·worker 레코드 삭제와 `PUT /api/pool-setting` 모두 `403`으로 거절한다. 기준은 borrow
 라우트(`api.h_window_borrow`)와 같다. 목록 조회(GET)는 거절하지 않는다.
+
+`unassignable`의 baseline 사유는 기준 실행 문서가 있는 쌍(failed·running·requested)이거나,
+문서가 없어도 그 workspace의 풀 대상 pytest 요청이 실제로 대기 중일 때만 나온다
+(claunch-7h20e). command 요청만 오는 workspace는 사유로 뜨지 않는다.
 
 ## 3. heartbeat
 
@@ -541,6 +546,7 @@ lease는 `released`, job은 `queued`로 돌아간다. 응답 `200` `{"released":
 | `POST /api/pool/leases/{lease_id}/skip` | 같음 | 같음 |
 | `POST /api/pool/leases/{lease_id}/reject` | 같음 | 같음 |
 | `POST /api/pool/jobs/{job_id}/skip` | 같음 | `200 {"action", "job"}` — 아직 아무도 받지 않은 대기 job |
+| `DELETE /api/pool/leases/{lease_id}` | 없음 | `200 {"lease_id", "removed": true}` — 끝난 lease 레코드 삭제(사람만). 실행 중 lease는 `409 lease_active`(먼저 반환·건너뛰기·거부), 없는 lease는 `404 unknown_lease` |
 
 없는 lease는 `404 unknown_lease`, 이미 끝난 lease는 `410 lease_gone`, 대기 상태가
 아닌 job의 skip은 `409 not_waiting`(그 job은 worker가 쥐고 있으니 lease id로 끊는다),
@@ -565,7 +571,10 @@ claunch window pool job <job_id> skip [--reason TEXT] [--json]
 
 **웹 UI**: Window 페이지의 풀 구역, 실행 중 lease 행마다 `반환`·`건너뛰기`·`거부`
 버튼과 확인 대화상자, phase·배정·마지막 진행 경과. 대기 job 행에는 `로컬로 실행`
-버튼(같은 skip 경로)이 있다.
+버튼(같은 skip 경로)이 있다. 끝난 lease 행과 기준 실행 행, 회수·거절·오프라인 worker
+행에는 목록에서 기록을 지우는 `기록 삭제` 버튼과 확인 대화상자가 있다(승인된 online
+worker와 실행 중 lease에는 없다). 배정 순서 줄의 사유는 i18n 문구로, 데몬 원문은
+tooltip으로 보여 준다.
 
 ### 4.6 회수
 
@@ -1273,6 +1282,7 @@ testcase마다 `time` 속성, skip 약 1천건, 실패 약 150건)으로 junit�
 | `POST /api/pool/refs/cleanup` | 사람만. 본문 `{apply, refs}`: orphan ref를 삭제한다(`apply`가 거짓이면 대상만 낸다) |
 | `GET /api/pool/baselines` | `{baselines: [항목]}` |
 | `POST /api/pool/baselines/<workspace>/<platform>/rerun` | `202 {baseline: 항목}`. 에이전트 세션 요청은 `403 agent_refused`, 문서가 없는 쌍은 `404 unknown_baseline`, 이미 요청·실행 중이면 `409 already_running`, 스케줄러가 없으면 `503 no_scheduler` |
+| `DELETE /api/pool/baselines/<workspace>/<platform>` | `200 {deleted: true, workspace, platform}` — 기준 실행 문서 삭제(사람만). 에이전트 세션은 `403 agent_refused`, 문서가 없으면 `404 unknown_baseline`, 실행이 requested·running이면 `409 baseline_running` |
 
 항목(`pool_baseline.view`): `workspace`, `platform`, `platform_info`, `state`
 (`requested`|`running`|`ready`|`failed`, 쓰는 목록이 있으면 `ready`), `branch`, `commit`,

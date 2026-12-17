@@ -1355,6 +1355,57 @@ def test_http_baselines_list_and_rerun_refuses_a_session(tmp_path, repo):
     assert unknown == 404 and unknown_code == "unknown_baseline"
 
 
+def test_http_baseline_delete_is_a_persons_and_refuses_a_running_run(tmp_path, repo):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    clone, _ = repo
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        rig = Rig(tmp_path, clone)
+        rig.seed_baseline(LINUX, {"tests/test_ok.py::test_unix": "failure"})
+        rig.sched.baselines.request("claunch", "windows-py3.12", platform_info=dict(WINDOWS),
+                                    toplevel=rig.top, args=["tests"], by="test")
+        app["pool_scheduler"] = rig.sched
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        person = {"Authorization": "Bearer secret"}
+        agent = {**person, actors.HEADER: "agent:s1"}
+        try:
+            ready = "/api/pool/baselines/claunch/linux-wsl-py3.12"
+            running = "/api/pool/baselines/claunch/windows-py3.12"
+            agent_delete = await client.delete(ready, headers=agent)
+            still_there = rig.sched.baselines.get("claunch", "linux-wsl-py3.12") is not None
+            running_delete = await client.delete(running, headers=person)
+            running_body = await running_delete.json()
+            ok = await client.delete(ready, headers=person)
+            ok_body = await ok.json()
+            gone = await client.delete(ready, headers=person)
+            listed = await (await client.get("/api/pool/baselines", headers=person)).json()
+            return (agent_delete.status, (await agent_delete.json())["code"], still_there,
+                    running_delete.status, running_body["code"],
+                    ok.status, ok_body, gone.status, (await gone.json())["code"],
+                    listed, rig.sched.baselines.get("claunch", "linux-wsl-py3.12"))
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    (agent, agent_code, still_there, running, running_code, ok, ok_body,
+     gone, gone_code, listed, doc) = asyncio.run(run())
+    assert agent == 403 and agent_code == "agent_refused" and still_there
+    assert running == 409 and running_code == "baseline_running"
+    assert ok == 200 and ok_body == {"deleted": True, "workspace": "claunch",
+                                    "platform": "linux-wsl-py3.12"}
+    assert gone == 404 and gone_code == "unknown_baseline"
+    assert doc is None
+    assert [b["platform"] for b in listed["baselines"]] == ["windows-py3.12"]
+
+
 def test_a_worker_of_a_platform_without_a_baseline_takes_no_sweep(tmp_path, repo):
     """d-pre: next to a worker that may take it, the job offered excludes
     the worker whose platform's baseline is not ready."""
@@ -2255,7 +2306,11 @@ def test_a_worker_says_why_it_takes_no_work(tmp_path, repo):
         rig = Rig(tmp_path, clone)
         rec = rig.worker(platform=LINUX, baseline=False)
         key = worker_pool.platform_key(LINUX)
-        out = {"no_baseline": rig.sched.unassignable(rec)}
+        out = {"no_demand": rig.sched.unassignable(rec)}
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        waiter, _ = await _queued_targeted(rig)
+        out["no_baseline"] = rig.sched.unassignable(rec)
+        waiter.cancel()
         rig.sched.baselines.request("claunch", key, platform_info=dict(LINUX), toplevel=rig.top,
                                     args=["tests"], by="test")
         rig.sched.baselines.update_run("claunch", key, state="running", job_id="b-x.1", attempts=1)
@@ -2276,6 +2331,7 @@ def test_a_worker_says_why_it_takes_no_work(tmp_path, repo):
         return out
 
     out = asyncio.run(run())
+    assert out["no_demand"] == []
     assert _codes(out["no_baseline"]) == ["baseline"] and "no baseline" in out["no_baseline"][0]["text"]
     assert out["no_baseline"][0]["workspace"] == "claunch"
     assert "is running (attempt 1)" in out["running"][0]["text"]
@@ -2296,6 +2352,10 @@ def test_the_workers_page_lists_the_reason_per_worker(tmp_path, repo):
     clone, _ = repo
     rig = Rig(tmp_path, clone)
     rec = rig.worker(platform=LINUX, baseline=False)
+    key = worker_pool.platform_key(LINUX)
+    rig.sched.baselines.request("claunch", key, platform_info=dict(LINUX), toplevel=rig.top,
+                                args=["tests"], by="test")
+    rig.sched.baselines.fail("claunch", key, "worker went away")
     rows = rig.sched.unassignable(rec)
     assert rows and set(rows[0]) == {"code", "text", "workspace"}
 

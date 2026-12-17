@@ -52,7 +52,12 @@
         Each reason carries one sentence of what to do; a failed baseline has
         the run-again button on the worker's line, a refusal is shown on that
         line, and a pair with no record has a sentence and no button. The
-        worker's process start time is shown, or said to be unknown. */
+        worker's process start time is shown, or said to be unknown;
+    15. a person removes an ended lease record; an active lease has none;
+    16. a person removes a worker record (when revoked or offline) and a baseline
+        record (when its run is settled); a running or asked-for baseline cannot
+        be removed, and a dispatch slot reason is shown in the page's own words
+        with the daemon's text on the tooltip (claunch-7h20e). */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -249,6 +254,46 @@ const server = http.createServer((req, res) => {
     if (p === "/api/pool/workers") return send({ workers: registry.workers, settings: { enabled: true } });
     if (p === "/api/pool/leases") return send({ jobs: registry.waiting, leases: registry.leases });
     if (p === "/api/pool/baselines") return send({ baselines: registry.baselines });
+    if ((m = p.match(/^\/api\/pool\/baselines\/([^/]+)\/([^/]+)$/)) && req.method === "DELETE") {
+      const ws = decodeURIComponent(m[1]);
+      const platform = decodeURIComponent(m[2]);
+      calls.push(["baseline-delete", ws, platform]);
+      const idx = registry.baselines.findIndex((x) => x.workspace === ws && x.platform === platform);
+      if (idx < 0) return send({ error: "unknown_baseline", code: "unknown_baseline" }, 404);
+      const b = registry.baselines[idx];
+      if (b.state === "running" || b.state === "requested"
+          || (b.rerun && (b.rerun.state === "running" || b.rerun.state === "requested"))) {
+        return send({ error: "a baseline is running and cannot be removed", code: "baseline_running" }, 409);
+      }
+      registry.baselines.splice(idx, 1);
+      return send({ deleted: true, workspace: ws, platform });
+    }
+    if ((m = p.match(/^\/api\/pool\/workers\/([^/]+)$/)) && req.method === "DELETE") {
+      const wid = decodeURIComponent(m[1]);
+      calls.push(["worker-remove", wid]);
+      const rec = worker(wid);
+      if (!rec) return send({ error: "no such worker", code: "unknown_worker" }, 404);
+      if (rec.status === "approved" && rec.liveness === "online") {
+        return send({ error: "the worker is online", code: "worker_online" }, 409);
+      }
+      const active = registry.leases.filter((x) => x.worker_id === wid && x.state === "active");
+      if (active.length || (rec.leases || []).length) {
+        return send({ error: "the worker has active leases", code: "worker_busy" }, 409);
+      }
+      registry.workers.splice(registry.workers.indexOf(rec), 1);
+      return send({ worker_id: wid, removed: true });
+    }
+    if ((m = p.match(/^\/api\/pool\/leases\/([^/]+)$/)) && req.method === "DELETE") {
+      const lid = decodeURIComponent(m[1]);
+      calls.push(["lease-remove", lid]);
+      const idx = registry.leases.findIndex((x) => x.lease_id === lid);
+      if (idx < 0) return send({ error: "no such lease", code: "unknown_lease" }, 404);
+      if (registry.leases[idx].state === "active") {
+        return send({ error: "the lease is active and cannot be removed", code: "lease_active" }, 409);
+      }
+      registry.leases.splice(idx, 1);
+      return send({ lease_id: lid, removed: true });
+    }
     if (p === "/api/pool/dispatch") return send(registry.dispatch);
     if ((m = p.match(/^\/api\/pool\/leases\/([^/]+)\/log$/)) && req.method === "GET") {
       const lid = decodeURIComponent(m[1]);
@@ -302,6 +347,11 @@ const server = http.createServer((req, res) => {
       const before = lease.state;
       lease.state = m[2] === "return" ? "released" : "cancelled";
       if (m[2] === "return") registry.leases.push({ ...lease, lease_id: "l-1b", state: "active", phase: "fetching", issued_at: iso(1) });
+      const owner = worker(lease.worker_id);
+      if (owner) {
+        owner.leases = m[2] === "return" ? [...(owner.leases || []), "l-1b"]
+          : (owner.leases || []).filter((id) => id !== lease.lease_id);
+      }
       return send({ action: m[2], lease: { ...lease, audit: { action: m[2], by: "user:fixture", at: iso(1), reason: null } },
         job: { job_id: "x", state: m[2] === "return" ? "queued" : "withdrawn" } });
     }
@@ -449,6 +499,17 @@ const server = http.createServer((req, res) => {
     await (await button('.window-pool .pool-ended[data-lease="l-0"] [data-pool-log="lease:l-0"]',
       "a lease that ended before the page opened its log has a log button in the finished list")).click();
     await panelHas('[data-pool-log-panel="lease:l-0"] .pool-log-text', "network unreachable");
+
+    /* 15. a person removes an ended lease record; an active lease has no remove button */
+    assert.equal(await page.locator(".window-pool .pool-lease [data-pool-lease-remove]").count(), 0,
+      "an active lease has no remove button");
+    const endedRemove = await button(
+      '.window-pool .pool-ended[data-lease="l-9"] [data-pool-lease-remove]',
+      "an ended lease has a remove button in the finished list");
+    await endedRemove.click();
+    await page.waitForFunction(() => !document.querySelector('.pool-ended[data-lease="l-9"]'));
+    assert.deepEqual(calls.filter((c) => c[0] === "lease-remove").map((c) => c[1]), ["l-9"],
+      "remove deletes that ended lease record once");
 
     /* 2. no remote edit */
     assert.equal(await row("w-a2").locator('[data-pool-action="edit"]').count(), 0,
@@ -900,6 +961,21 @@ const server = http.createServer((req, res) => {
       await page.locator(".window-pool").first().screenshot({ path: path.join(process.env.POOL_SCREENSHOT_DIR, "pool-hierarchy.png") });
     }
 
+    /* 16. a person removes a baseline record; a running or asked-for one is disabled */
+    assert.equal(await brow("gds5/linux-wsl-py3.12").locator("[data-baseline-delete]").isDisabled(), true,
+      "a running baseline cannot be removed");
+    assert.equal(await brow("other/linux-wsl-py3.12").locator("[data-baseline-delete]").isDisabled(), true,
+      "a requested baseline cannot be removed");
+    const removable = brow("third/linux-wsl-py3.12");
+    assert.equal(await removable.locator("[data-baseline-delete]").isDisabled(), false,
+      "a settled baseline can be removed");
+    await removable.locator("[data-baseline-delete]").click();
+    await page.waitForFunction(() => !document.querySelector('.pool-baseline[data-baseline="third/linux-wsl-py3.12"]'));
+    assert.deepEqual(calls.filter((c) => c[0] === "baseline-delete"), [["baseline-delete", "third", "linux-wsl-py3.12"]],
+      "remove deletes that baseline record once");
+    assert.equal(await page.locator(".window-pool .pool-baseline").count(), 8,
+      "the deleted baseline line is gone");
+
     /* 11. stopping a lease and running a waiting job here (claunch-i5bqz.22) */
     /* The lease and queued-job rows keep their action buttons off the row's
        text at a wide and a narrow width (claunch-i5bqz.25): the rectangles of
@@ -953,6 +1029,15 @@ const server = http.createServer((req, res) => {
       || ![...document.querySelectorAll(".window-pool .pool-lease")].some((r) => r.innerText.includes("l-1")));
     assert.deepEqual(calls.filter((c) => c[0] === "skip" && c[1] === "l-1").map((c) => c[1]), ["l-1"],
       "skip posts once for that lease");
+    await refresh();
+    assert.equal(await row("w-a1").locator('[data-pool-action="remove"]').count(), 1,
+      "a revoked worker without active leases has a remove button");
+    assert.equal(await row("w-a3").locator('[data-pool-action="remove"]').count(), 0,
+      "an online approved worker has no remove button");
+    await row("w-a1").locator('[data-pool-action="remove"]').click();
+    await page.waitForFunction(() => !document.querySelector('.pool-worker[data-worker="w-a1"]'));
+    assert.deepEqual(calls.filter((c) => c[0] === "worker-remove").map((c) => c[1]), ["w-a1"],
+      "remove deletes that worker record once");
     const back = await T("pool.lease.confirm.return");
     assert.ok(back.length > 10, "the confirm text is in the catalog");
     const waitingRow = page.locator(".window-pool .pool-waiting").first();
@@ -972,6 +1057,12 @@ const server = http.createServer((req, res) => {
     assert.ok(dispatchText.includes("the local window cannot grant it now")
       && dispatchText.includes("the worker has room"),
     "a placement shows why each slot was skipped or taken");
+    const slotWhy = page.locator('.pool-dispatch-slot[data-slot="w-a1"] .pool-dispatch-note[data-unassignable-code="policy"]');
+    assert.equal(await slotWhy.count(), 1, "a dispatch slot's reason is shown as a note");
+    assert.equal(await slotWhy.innerText(), await T("pool.reason.policy"),
+      "the reason is the page's own phrase");
+    assert.ok((await slotWhy.getAttribute("title")).includes("busy hours"),
+      "the daemon's own words stay on the note's tooltip");
     assert.equal(await page.locator(".pool-dispatch-taken").count(), 1, "one slot of a placement was taken");
     const dispatchWritten = () => calls.filter((c) => c[0] === "setting" && "dispatch_order" in c[1]).map((c) => c[1]);
     await page.locator('.pool-dispatch-slot[data-slot="w-a1"] [data-dispatch-action="up"]').click();

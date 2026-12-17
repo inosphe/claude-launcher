@@ -239,6 +239,20 @@ class BaselineStore:
     def ready(self, workspace: str, key: str) -> Optional[dict]:
         return (self.get(workspace, key) or {}).get("ready")
 
+    def delete(self, workspace: str, key: str) -> bool:
+        """Remove the pair's document: True when one was there. The workspace
+        directory goes too when it is left empty."""
+        path = self.path(workspace, key)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
+        return True
+
     def request(self, workspace: str, key: str, *, platform_info: dict, toplevel: str,
                 args: Iterable[str], by: str) -> Optional[dict]:
         """Open a run for the pair unless one is open: the new document, or
