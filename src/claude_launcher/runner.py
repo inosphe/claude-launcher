@@ -966,6 +966,8 @@ def harness_child_env(
     borrow: Optional[Profile] = None,
     tools: Optional[Sequence[str]] = None,
     effort: Optional[str] = None,
+    model: Optional[str] = None,
+    args: Optional[Sequence[str]] = None,
 ) -> dict:
     """Environment for a non-Claude profile harness.
 
@@ -995,7 +997,14 @@ def harness_child_env(
     env.update(lineage.effective_env(profile))
 
     finalize_harness_env(
-        profile, harness, env, borrow=borrow, tools=tools, effort=effort
+        profile,
+        harness,
+        env,
+        borrow=borrow,
+        tools=tools,
+        effort=effort,
+        model=model,
+        args=args,
     )
     return env
 
@@ -1180,6 +1189,7 @@ def harness_launch_args(
     *,
     tools: Optional[Sequence[str]] = None,
     effort: Optional[str] = None,
+    model: Optional[str] = None,
     borrow: Optional[Profile] = None,
 ) -> list[str]:
     """Prepend the harness's translated launch arguments, then its adapter.
@@ -1212,6 +1222,7 @@ def harness_launch_args(
             args_out,
             tools=tools,
             effort=effort,
+            model=model,
             borrow=borrow,
         )
     except (pi_provider.PiProviderError, dsh_provider.DshProviderError) as exc:
@@ -1226,6 +1237,8 @@ def finalize_harness_env(
     borrow: Optional[Profile] = None,
     tools: Optional[Sequence[str]] = None,
     effort: Optional[str] = None,
+    model: Optional[str] = None,
+    args: Optional[Sequence[str]] = None,
     frozen_settings: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Enforce profile auth/storage boundaries after all environment layers.
@@ -1321,7 +1334,13 @@ def finalize_harness_env(
             pi_provider.apply_tools_env(profile, harness, env, tools=tools)
         if harness.provider_adapter == dsh_provider.ADAPTER:
             dsh_provider.apply_env(
-                profile, harness, env, borrow=borrow, effort=effort
+                profile,
+                harness,
+                env,
+                borrow=borrow,
+                effort=effort,
+                model=model,
+                args=args,
             )
     except (
         pi_provider.PiProviderError,
@@ -1416,17 +1435,20 @@ def _plain_spawn(
     borrow: Optional[Profile] = None,
     tools: Optional[Sequence[str]] = None,
 ) -> int:
+    full_args = [*harness.args, *args]
     cmd = [
         *harness.launch_command(),
         *harness_launch_args(
-            profile, harness, [*harness.args, *args], tools=tools, borrow=borrow
+            profile, harness, full_args, tools=tools, borrow=borrow
         ),
     ]
     try:
         return subprocess.run(
             cmd,
             cwd=cwd,
-            env=harness_child_env(profile, harness, borrow=borrow, tools=tools),
+            env=harness_child_env(
+                profile, harness, borrow=borrow, tools=tools, args=full_args
+            ),
         ).returncode
     except FileNotFoundError as exc:
         raise RunnerError(

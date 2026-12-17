@@ -69,6 +69,7 @@ from typing import Dict, List, Optional
 
 from . import (
     auto_compact as auto_compact_mod,
+    dsh_provider,
     harness_policy,
     harnesses,
     lineage,
@@ -659,6 +660,8 @@ def _resolve_model_preset(child: dict) -> None:
     if claude and role in _CLAUDE_ROLE_ALIASES:
         child["model"] = _CLAUDE_ROLE_ALIASES[role]
         return
+    entry = harnesses.get(str(child.get("harness") or ""))
+    is_dsh = entry is not None and entry.provider_adapter == dsh_provider.ADAPTER
     selector = str(child.get("profile") or "").strip()
     declared = None
     if selector:
@@ -680,6 +683,21 @@ def _resolve_model_preset(child: dict) -> None:
                 f"model preset {role!r} could not be read from profile "
                 f"{selector!r}: {exc}"
             ) from None
+    if is_dsh:
+        # dsh saves the provider table's role word (d-model), not a backend
+        # id: the overlay projection and the ACP config option resolve it at
+        # launch.  The role still needs a model in the provider table so a
+        # typo or an undeclared role is refused here rather than at launch;
+        # ``default`` may fall back to the table's first model.
+        if declared or role == "default":
+            child["model"] = role
+            return
+        where = f"profile {selector!r}" if selector else "this session's provider"
+        raise SpawnDenied(
+            f"model preset {role!r} has no model in {where} for the "
+            f"{child.get('harness')!r} harness: declare it as models.{role} of the "
+            "profile's provider, or name the model itself"
+        )
     if declared:
         child["model"] = declared
         return
@@ -934,13 +952,19 @@ def _fork_parents_conversation(child: dict, parent: dict, request: dict) -> None
     was asked to inherit everything is the failure nobody would think to look
     for.
     """
+    parent_harness = parent.get("harness")
+    if not harnesses.supports_conversation_fork(parent_harness):
+        raise SpawnDenied(
+            f"'fork' is not supported for the {parent_harness!r} harness yet: "
+            "claunch has no way to copy its conversation; spawn without 'fork'"
+        )
     if (
-        parent.get("harness") not in ("claude", "codex")
-        or child.get("harness") != parent.get("harness")
+        parent_harness not in ("claude", "codex")
+        or child.get("harness") != parent_harness
     ):
         raise SpawnDenied(
             "'fork' requires the same claude or codex harness as the parent; "
-            f"cannot copy {parent.get('harness')!r} into {child.get('harness')!r}"
+            f"cannot copy {parent_harness!r} into {child.get('harness')!r}"
         )
     moved = [k for k in _MOVES_THE_CHILD if request.get(k)]
     if moved:

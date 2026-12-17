@@ -58,7 +58,7 @@ _READ_ERRORS = (
 
 #: The environment variables a session's harness is pointed at its profile
 #: with; :func:`profile_from_env` reads them back.
-_PROFILE_ENV = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+_PROFILE_ENV = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "DSH_HOME")
 
 
 def claude_models(spec: providers.ProviderSpec, entry: Optional[harnesses.Harness]) -> List[str]:
@@ -85,6 +85,30 @@ def declared_models(spec: providers.ProviderSpec, entry: Optional[harnesses.Harn
         ["default"] + [role for role in provider_spec.MODEL_ROLES if spec.model(role)],
         entry,
     )
+
+
+def dsh_models(spec: providers.ProviderSpec, entry: Optional[harnesses.Harness]) -> List[str]:
+    """Role words the provider table can launch for a dsh harness (d-model).
+
+    The harness declares the role vocabulary and the provider's ``models:``
+    table decides which roles it has an id for; ``default`` is always listed
+    because the projection falls back to the table's first model.
+    """
+    del entry
+    roles = ["default"]
+    for role in provider_spec.MODEL_ROLES:
+        if role == "default":
+            continue
+        if spec.model(role):
+            roles.append(role)
+    return roles
+
+
+def model_rule(harness: Optional[str], entry: Optional[harnesses.Harness]):
+    """The model-choice rule for a harness declaration (or its name)."""
+    if entry is not None and getattr(entry, "provider_adapter", "") == "dsh":
+        return dsh_models
+    return _MODEL_RULES.get(str(harness or ""), declared_models)
 
 
 def _join(presets, entry: Optional[harnesses.Harness]) -> List[str]:
@@ -166,8 +190,9 @@ class Catalog:
             spec = providers.spec_for(p, doc=self._doc)
         except _READ_ERRORS:
             return None
-        rule = _MODEL_RULES.get(name, declared_models)
-        return rule(spec, self._harnesses().get(name))
+        entry = self._harnesses().get(name)
+        rule = model_rule(name, entry)
+        return rule(spec, entry)
 
     def empty_profile(self, meaning: str) -> Optional[str]:
         return self.session_profile

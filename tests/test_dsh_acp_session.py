@@ -382,3 +382,136 @@ def test_dsh_acp_session_resumes_an_existing_conversation(tmp_path, home):
     methods = [m.get("method") for m in _log_messages(log_path) if m.get("method")]
     assert "session/resume" in methods
     assert "session/new" not in methods
+
+
+def test_acp_model_option_value_matches_grouped_route_pairs():
+    from claude_launcher.daemon.dsh_acp_session import (
+        effort_option_value,
+        model_option_value,
+    )
+
+    models = [
+        {
+            "id": "model",
+            "category": "model",
+            "type": "select",
+            "options": [
+                {
+                    "group": "deepseek-official",
+                    "name": "DeepSeek",
+                    "options": [
+                        {"value": json.dumps(["deepseek-official", "deepseek-flash"])},
+                    ],
+                },
+                {
+                    "group": "claunch-profile",
+                    "name": "claunch profile",
+                    "options": [
+                        {
+                            "value": json.dumps(
+                                ["claunch-profile", "accounts/fireworks/models/deepseek-v4p1-pro"]
+                            ),
+                            "name": "deepseek-v4p1-pro",
+                        },
+                    ],
+                },
+            ],
+        },
+        {
+            "id": "reasoning_effort",
+            "category": "thought_level",
+            "type": "select",
+            "options": [
+                {"value": "low", "name": "low"},
+                {"value": "high", "name": "high"},
+            ],
+        },
+    ]
+    value = model_option_value(
+        models, "accounts/fireworks/models/deepseek-v4p1-pro"
+    )
+    assert json.loads(value) == [
+        "claunch-profile",
+        "accounts/fireworks/models/deepseek-v4p1-pro",
+    ]
+    assert model_option_value(models, "missing-model") is None
+    assert effort_option_value(models, "high") == "high"
+    assert effort_option_value(models, "max") is None
+
+
+def test_dsh_acp_session_applies_initial_model_and_effort_selection(tmp_path, home, monkeypatch):
+    server, log_path = _server(tmp_path)
+    cwd = str(tmp_path)
+    monkeypatch.setattr(
+        dsh_acp_session.dsh_provider,
+        "model_for_role",
+        lambda sdef, role: "model-b" if role == "large" else None,
+    )
+
+    async def scenario():
+        sdef = SessionDef(
+            name="dshacp4",
+            harness="dsh-acp",
+            profile="p:dsh-acp",
+            cwd=cwd,
+            model="large",
+            effort="high",
+        )
+        session = DshAcpSession(sdef, idle_threshold=60.0, scrollback=100)
+        await session.start_async(
+            [sys.executable, str(server), str(log_path)],
+            os.environ.copy(),
+            cwd,
+        )
+        try:
+            assert session.config_options[0]["currentValue"] == "model-b"
+            assert session.config_options[1]["currentValue"] == "high"
+            assert session.selection_warnings == []
+        finally:
+            await session.shutdown(grace=1.0)
+
+    asyncio.run(scenario())
+    log = _log_messages(log_path)
+    set_calls = [
+        m for m in log if m.get("method") == "session/set_config_option"
+    ]
+    assert [c["params"]["configId"] for c in set_calls] == [
+        "model", "reasoning_effort",
+    ]
+    assert set_calls[0]["params"]["value"] == "model-b"
+    assert set_calls[1]["params"]["value"] == "high"
+
+
+def test_dsh_acp_full_auto_session_approves_the_permission_ask(tmp_path, home):
+    from claude_launcher import dsh_provider
+
+    server, log_path = _server(tmp_path)
+    cwd = str(tmp_path)
+
+    async def scenario():
+        sdef = SessionDef(
+            name="dshacp5",
+            harness="dsh-acp",
+            profile="p:dsh-acp",
+            cwd=cwd,
+            args=(dsh_provider.FULL_ACCESS_ARG,),
+        )
+        session = DshAcpSession(sdef, idle_threshold=60.0, scrollback=100)
+        assert session.permission_policy == "allow"
+        await session.start_async(
+            [sys.executable, str(server), str(log_path)],
+            os.environ.copy(),
+            cwd,
+        )
+        try:
+            assert await session.deliver("perm") is True
+            for _ in range(100):
+                if session.last_stop_reason == "end_turn":
+                    break
+                await asyncio.sleep(0.02)
+            assert "perm:selected" in session._log_path.read_text(encoding="utf-8")
+            assert session.permission_requests
+        finally:
+            await session.shutdown(grace=1.0)
+
+    asyncio.run(scenario())

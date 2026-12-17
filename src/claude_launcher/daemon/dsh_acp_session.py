@@ -32,6 +32,7 @@ import time
 from dataclasses import replace
 from typing import Any, Awaitable, Callable, Optional
 
+from .. import dsh_provider, provider_spec
 from .harness import SessionDef
 from .session import (
     STATUS_BUSY,
@@ -113,6 +114,93 @@ def format_update(update: dict) -> str:
             return f"\n[tool {status}] {body}\n"
         return f"\n[tool {status}]\n" if status else ""
     return ""
+
+
+def _option_choices(option: Optional[dict]):
+    """Yield ``(value, name)`` pairs from an ACP select config option.
+
+    dsh-acp returns grouped options (``[{group, options: [...]}]``) while
+    simple ACP agents return a flat list of ``{value, name}``; both shapes
+    and a further nested ``options`` are walked here.
+    """
+    if not isinstance(option, dict):
+        return
+    stack = list(option.get("options") or [])
+    while stack:
+        item = stack.pop(0)
+        if not isinstance(item, dict):
+            continue
+        if "value" in item:
+            yield item.get("value"), item.get("name")
+        nested = item.get("options")
+        if isinstance(nested, list):
+            stack.extend(nested)
+
+
+def model_option_value(
+    config_options: list[dict],
+    model_id: str,
+    *,
+    provider: str = dsh_provider.ROUTE_PROVIDER,
+) -> Optional[str]:
+    """The ACP model option value selecting ``model_id`` on ``provider``.
+
+    dsh-acp's option values are opaque JSON route pairs
+    (``["provider","model"]``); a simpler ACP server may use the bare model
+    id. Prefer the claunch route's pair, then any route naming the model,
+    then a bare id match.
+    """
+    option = None
+    for candidate in config_options or []:
+        if isinstance(candidate, dict) and (
+            candidate.get("id") == "model" or candidate.get("category") == "model"
+        ):
+            option = candidate
+            break
+    wanted = str(model_id or "").strip()
+    if option is None or not wanted:
+        return None
+    fallback = None
+    for value, _name in _option_choices(option):
+        if not isinstance(value, str):
+            continue
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, (list, tuple)) and len(decoded) == 2:
+            chosen_provider, chosen_model = str(decoded[0]), str(decoded[1])
+            if chosen_provider == provider and chosen_model == wanted:
+                return value
+            if fallback is None and chosen_model == wanted:
+                fallback = value
+        elif fallback is None and value == wanted:
+            fallback = value
+    return fallback
+
+
+def effort_option_value(
+    config_options: list[dict], wanted: str
+) -> Optional[str]:
+    """The ACP reasoning-effort option value for ``wanted`` (or ``None``)."""
+    wanted = str(wanted or "").strip()
+    if not wanted:
+        return None
+    option = None
+    for candidate in config_options or []:
+        if not isinstance(candidate, dict):
+            continue
+        if candidate.get("id") in ("reasoning_effort", "effort") or (
+            candidate.get("category") in ("thought_level", "effort")
+        ):
+            option = candidate
+            break
+    if option is None:
+        return None
+    for value, name in _option_choices(option):
+        if str(value) == wanted:
+            return str(value)
+    return None
 
 
 class AcpClient:
@@ -501,7 +589,13 @@ class DshAcpSession(Session):
         self.last_stop_reason: Optional[str] = None
         self.last_acp_error: Optional[str] = None
         self.permission_requests: list[dict] = []
-        self.permission_policy = "cancel"
+        # Full auto (claunch's sentinel in args) means dsh's overlay already
+        # carries danger-full-access/never; any permission ask that still
+        # reaches ACP is approved. Without it an ask is cancelled.
+        self.permission_policy = (
+            "allow" if dsh_provider.full_access(sdef.args) else "cancel"
+        )
+        self.selection_warnings: list[str] = []
 
     # -- launch ---------------------------------------------------------
     def start(self, argv: list[str], env: dict, cwd: str) -> None:
@@ -538,6 +632,7 @@ class DshAcpSession(Session):
                 session_id = str(result.get("sessionId") or "")
                 if session_id:
                     self.sdef = replace(self.sdef, conversation_id=session_id)
+            await self._apply_selection(client)
         except BaseException:
             await client.aclose()
             self._acp = None
@@ -652,6 +747,63 @@ class DshAcpSession(Session):
                 await self._acp.cancel()
             except Exception:  # noqa: BLE001
                 log.debug("dsh-acp cancel failed", exc_info=True)
+
+    async def _apply_selection(self, client: AcpClient) -> None:
+        """Apply the session's model/effort after new or resume.
+
+        The overlay already sets the launch default, but ACP exposes the
+        session's model and reasoning_effort as config options and a resumed
+        session may carry an older selection. Matching is by the provider
+        table's role word: the role becomes the backend id and then the
+        server's opaque option value. A missing option is recorded as a
+        warning rather than failing the session startup.
+        """
+        role = str(getattr(self.sdef, "model", "") or "").strip()
+        if role:
+            model_id = (
+                dsh_provider.model_for_role(self.sdef, role)
+                if role in provider_spec.MODEL_ROLES
+                else role
+            )
+            if model_id:
+                value = model_option_value(client.config_options, model_id)
+                if value is not None:
+                    try:
+                        await client.select_model(value)
+                    except Exception as exc:  # noqa: BLE001
+                        self.selection_warnings.append(
+                            f"model {role!r}: {exc}"
+                        )
+                        log.warning(
+                            "dsh-acp model selection failed for %r: %s",
+                            self.sdef.name, exc,
+                        )
+                else:
+                    self.selection_warnings.append(
+                        f"model {role!r}: option {model_id!r} is not offered"
+                    )
+            else:
+                self.selection_warnings.append(
+                    f"model {role!r}: no backend id for this role"
+                )
+        effort = str(getattr(self.sdef, "effort", "") or "").strip()
+        if effort:
+            value = effort_option_value(client.config_options, effort)
+            if value is not None:
+                try:
+                    await client.select_effort(value)
+                except Exception as exc:  # noqa: BLE001
+                    self.selection_warnings.append(
+                        f"effort {effort!r}: {exc}"
+                    )
+                    log.warning(
+                        "dsh-acp effort selection failed for %r: %s",
+                        self.sdef.name, exc,
+                    )
+            else:
+                self.selection_warnings.append(
+                    f"effort {effort!r}: not offered"
+                )
 
     async def select_model(self, value: str) -> dict:
         if self._acp is None:

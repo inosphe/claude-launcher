@@ -30,16 +30,53 @@ Supported: session prompt turns (queued one at a time), `session/cancel`,
 `session/set_config_option` (`select_model` / `select_effort`), and
 `session/request_permission` replies. Server `session/update` notifications
 are rendered as transcript text (`agent_message_chunk`, tool-call rows) and
-fed through the normal session log/screen path.
+fed through the normal session log/screen path. When the definition carries a
+model role or effort, the driver applies it after `session/new` or
+`session/resume`: the role word becomes the provider table's backend id and
+then dsh-acp's opaque option value (`["provider","model"]`).
 
 Deliberately not supported by the ACP surface, and rejected or omitted with a
 reason rather than emulated: session fork, `session/load`, transcript replay,
 slash commands, plans/terminals, streamed provider deltas, and raw
 interactive terminal typing (the ACP driver is not a PTY). Permission asks
-are answered `cancelled` unless a caller sets an allow policy; the full-access
-profile preset projection (a later follow-up) decides whether tools still
-need an ask. The `session/resume` capability is used instead of
-`session/load` because dsh-acp advertises resume and not load.
+are answered `selected` (`allow_once`) in a full-auto session and `cancelled`
+otherwise; the projected `approval.policy` is `never` for full auto so tools
+should not ask at all there. The `session/resume` capability is used instead
+of `session/load` because dsh-acp advertises resume and not load.
+
+## Model, effort and full auto
+
+The harness declaration lists the role vocabulary
+(`default, small, medium, large, xlarge, subagent`) as `models` and
+`low, medium, high` as `efforts`. A session's `model` stays a role word
+(d-model): the projection resolves it through the profile provider's
+`models:` table to the backend id, and the session log reader maps an
+observed backend id back to the first matching role. `default` falls back to
+the provider table's first model, and a role the table does not name is
+refused at spawn with `models.<role>` in the message. Model tiers and cflow
+model inputs read the same role list (`input_options.dsh_models`).
+
+The overlay ends with the `sandbox-policy` and `approval` rows, both written
+explicitly rather than left to the profile defaults:
+
+- full auto (`--claunch-full-auto` in the session's args, written by the
+  daemon's skip-permissions toggle and stripped before dsh starts):
+  `danger-full-access` + `never`;
+- otherwise the default preset: dsh-tui on Windows uses `danger-full-access`
+  + `never` (its shipped profile does, since Windows has no sandbox backend
+  yet); other cases follow a non-empty `DSH_PERMISSION_MODE` or
+  `workspace-write` + `ask`.
+
+The resolved sandbox mode is also exported as `DSH_PERMISSION_MODE` for the
+launch. The dsh-acp driver sets its ACP permission policy to allow exactly
+when the full-auto sentinel is present. The new-session form shows the same
+one-checkbox "full auto" row for both dsh harnesses (the Claude runtime
+panel's Claude-only rows are hidden for dsh).
+
+Fork is refused for both dsh harnesses for now (d-fork: add later). The
+transport capability report says `conversation_fork: false`, the ACP surface
+has no fork method, and the refusal texts say the harness does not support
+conversation fork instead of claiming only a missing transcript.
 
 ## Provider projection
 
@@ -53,8 +90,10 @@ it writes `claunch-provider.patch.yml` under the harness profile home
   the provider's model table, optional `contextWindow`, `reasoningEfforts`
   low/medium/high when an effort is projected, and `compat.thinkingFormat`
   when the provider declares `openai_reasoning_format`);
-- the `agent-default-model` row naming `claunch-profile` and the default model
-  (plus `reasoningEffort` when projected).
+- the `agent-default-model` row naming `claunch-profile` and the session's
+  resolved model id (plus `reasoningEffort` when projected);
+- the `sandbox-policy` (`mode`) and `approval` (`policy`) rows described
+  under "Model, effort and full auto".
 
 The token itself never enters the overlay: the runner puts the profile token
 (or the lender's token for `borrow`) into `DEEPSEEK_API_KEY`. A borrowing
@@ -94,23 +133,26 @@ Measured caveats (2026-12-17, dsh 0.3.0-rc.3 and dsh-tui 0.21.3):
   feed. On the development machine the profile install was still in progress
   at the time of writing (`dsh-tui --version` reported the profile as not
   installed), so the `dsh-tui` path has not yet been exercised end to end.
-- **`~/.dsh-tui` is machine-wide.** dsh-tui keeps TUI preferences such as
-  `model.json`, `effort.json`, `permission`, `settings.json`, `resume.txt`,
-  `last-used.json` and `agent-preset.json` under the OS user home
-  (`~/.dsh-tui`), outside `DSH_HOME`. Its `/model` choice outranks the
-  profile's provider/model default and is shared by every claunch session and
-  direct user run. Isolating or bounding these preferences is still open and
-  is tracked in the follow-up issues for `dsh-tui` and model selection.
+- **`~/.dsh-tui` isolation.** dsh-tui keeps TUI preferences such as
+  `model.json`, `effort.json`, `permission`, `settings.json`, `resume.txt` and
+  `last-used.json` under `node:os.homedir()/.dsh-tui`, outside `DSH_HOME`, and
+  a saved `/model` pick outranks the profile default. For `dsh-tui` launches
+  the runner redirects `HOME` and `USERPROFILE` to
+  `<DSH_HOME>/homes/<session>` and writes that session's
+  `.dsh-tui/model.json` (`{"provider": "claunch-profile", "model": <id>}`)
+  and `.dsh-tui/effort.json` (`{"effort": <level>}`) on every launch, so the
+  machine-wide file never wins and two sessions do not share a choice. The
+  redirected home is also what dsh-tui's own cache and `last-run.json` see;
+  tools it spawns inherit that `HOME`, so user-level git/ssh config outside
+  the profile is not visible to them unless copied into the session home.
 - **dsh-tui defaults on Windows.** The dsh-tui profile patch sets sandbox
   `danger-full-access` and approval `never` on win32; elsewhere it follows
-  `DSH_PERMISSION_MODE` (default `workspace-write`). claunch's full-auto
-  projection must set these explicitly rather than rely on the profile
-  default.
+  `DSH_PERMISSION_MODE` (default `workspace-write`). The projection writes
+  the resolved `sandbox-policy` and `approval` rows explicitly and exports
+  `DSH_PERMISSION_MODE`, so the result does not depend on the profile's
+  fallback expression.
 
 ## Follow-up work
 
-The ACP/TUI session drivers, session log reader (model, context size, effort),
-model selection vocabulary, fork refusal and full-auto preset projection are
-tracked in the follow-up issues of the original design record. The README
-install instructions are recorded with the integration and documentation
-issue.
+The dsh-tui PTY session driver is a follow-up issue, as are the end-to-end
+integration checks and the README install instructions.

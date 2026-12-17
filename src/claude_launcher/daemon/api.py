@@ -23344,6 +23344,13 @@ def quick_fork_blocked(origin, parent: str) -> str:
     except Exception:  # noqa: BLE001 -- a record too old or odd to describe
         pass
     if not spawn_mod.can_fork(definition):
+        harness = str(definition.get("harness") or "").strip()
+        if harness and not harness_registry.supports_conversation_fork(harness):
+            return (
+                f"session {parent!r} has no conversation to copy: harness "
+                f"{harness!r} does not support conversation fork (a fork needs "
+                "a Claude or Codex session)"
+            )
         return (
             f"session {parent!r} has no conversation to copy: quick-fork needs "
             "a Claude or Codex session whose conversation is on disk (its first turn "

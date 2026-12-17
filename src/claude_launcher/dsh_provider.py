@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 import yaml
 
@@ -39,6 +42,19 @@ ROUTE_DISPLAY_NAME = "claunch profile"
 #: Files written under the harness profile home (``DSH_HOME``).
 PROVIDER_PATCH_FILE = "claunch-provider.patch.yml"
 INSTALL_PATCH_FILE = "claunch-install.patch.yml"
+
+#: claunch-internal argv token that carries "full auto" for the dsh harnesses.
+#: dsh has no command-line permission flag, so the session's args hold this
+#: sentinel and :func:`launch_args` strips it before the process starts while
+#: the overlay gets the danger-full-access / never preset.
+FULL_ACCESS_ARG = "--claunch-full-auto"
+
+#: Harness whose TUI reads model/effort/permission prefs from ``~/.dsh-tui``
+#: outside ``DSH_HOME``; its launches redirect the home to a per-session tree.
+TUI_HARNESS = "dsh-tui"
+
+#: dsh permission preset names accepted from ``DSH_PERMISSION_MODE``.
+_PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
 
 #: MCP client row written by ``claunch install``.
 MCP_ROW_ID = "mcp-claunch"
@@ -70,6 +86,9 @@ class Projection:
     context_window: Optional[int] = None
     reasoning_effort: Optional[str] = None
     thinking_format: Optional[str] = None
+    #: The dsh permission preset: sandbox mode and approval policy.
+    sandbox_mode: str = "workspace-write"
+    approval_policy: str = "ask"
     #: Set when a profile effort could not be carried; bound at launch.
     warning: Optional[str] = None
 
@@ -107,12 +126,55 @@ def _projected_effort(
     return spec.reasoning_effort, None
 
 
+def full_access(args: Optional[Sequence[str]]) -> bool:
+    """Whether a session's args carry claunch's dsh full-auto sentinel."""
+    return any(str(arg) == FULL_ACCESS_ARG for arg in (args or ()))
+
+
+def strip_full_access(args: Sequence[str]) -> list[str]:
+    """Drop claunch's dsh-only argv sentinels before they reach the process."""
+    return [str(arg) for arg in args if str(arg) != FULL_ACCESS_ARG]
+
+
+def permission_preset(
+    *,
+    full_auto: bool = False,
+    harness_name: str = "",
+    platform: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[str, str]:
+    """``(sandbox_mode, approval_policy)`` for a dsh launch.
+
+    Full auto always projects ``danger-full-access`` + ``never``.  Without it
+    the platform/profile default applies: dsh-tui on Windows has no sandbox
+    backend and its shipped profile uses ``danger-full-access``; every other
+    case follows the non-empty ``DSH_PERMISSION_MODE`` or falls back to
+    ``workspace-write``.  ``never`` approval goes with full access, ``ask``
+    with the sandboxed modes.
+    """
+    plat = sys.platform if platform is None else platform
+    if full_auto:
+        mode = "danger-full-access"
+    elif harness_name == TUI_HARNESS and plat == "win32":
+        mode = "danger-full-access"
+    else:
+        source = os.environ if env is None else env
+        wanted = str(source.get("DSH_PERMISSION_MODE") or "").strip()
+        mode = wanted if wanted in _PERMISSION_MODES else "workspace-write"
+    approval = "never" if mode == "danger-full-access" else "ask"
+    return mode, approval
+
+
 def resolve(
     profile: Profile,
     harness,
     *,
     borrow: Optional[Profile] = None,
     effort: Optional[str] = None,
+    model: Optional[str] = None,
+    args: Optional[Sequence[str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    platform: Optional[str] = None,
 ) -> Optional[Projection]:
     """Translate the selected provider's spec into a dsh llm-pi-ai route."""
     if harness.provider_adapter != ADAPTER:
@@ -153,16 +215,40 @@ def resolve(
     thinking_format = spec.openai_reasoning_format or None
     if thinking_format not in _THINKING_FORMATS:
         thinking_format = None
+    selected_id: Optional[str] = None
+    role = str(model or "").strip()
+    if role:
+        if role in provider_spec.MODEL_ROLES:
+            selected_id = spec.model(role)
+            if not selected_id and role == "default":
+                selected_id = models[0]
+        elif role in models:
+            selected_id = role
+        if not selected_id:
+            raise DshProviderError(
+                f"model {role!r} cannot launch dsh: provider {name!r} has no "
+                f"model for it (declare providers.{name}.models.{role} or "
+                "name a declared model id)"
+            )
+    default_model = selected_id or spec.model("default") or models[0]
+    sandbox_mode, approval_policy = permission_preset(
+        full_auto=full_access(args),
+        harness_name=str(getattr(harness, "name", "") or ""),
+        platform=platform,
+        env=env,
+    )
     return Projection(
         provider_name=name,
         base_url=urls.base_url,
         api="openai-completions",
         models=tuple(models),
-        default_model=spec.model("default") or models[0],
+        default_model=default_model,
         token_env=harness.token_env,
         context_window=spec.context_window,
         reasoning_effort=reasoning_effort,
         thinking_format=thinking_format,
+        sandbox_mode=sandbox_mode,
+        approval_policy=approval_policy,
         warning=warning,
     )
 
@@ -306,7 +392,77 @@ def overlay_document(
     if projection.reasoning_effort:
         default_config["reasoningEffort"] = projection.reasoning_effort
     entries.append({"id": "agent-default-model", "config": default_config})
+    entries.append(
+        {
+            "id": "sandbox-policy",
+            "config": {"mode": projection.sandbox_mode},
+        }
+    )
+    entries.append(
+        {
+            "id": "approval",
+            "config": {"policy": projection.approval_policy},
+        }
+    )
     return entries
+
+
+def _safe_session_segment(name: str) -> str:
+    text = str(name or "").strip() or "default"
+    return re.sub(r"[^A-Za-z0-9._-]", "_", text)
+
+
+def tui_home(profile: Profile, harness, session: Optional[str] = None) -> Path:
+    """The redirected home dsh-tui sees, one directory per session.
+
+    dsh-tui keeps its preferences (``model.json``, ``effort.json``,
+    ``permission.json``, ...) under ``node:os.homedir()/.dsh-tui``, which on
+    a normal launch is the machine-wide ``~/.dsh-tui`` shared by every claunch
+    session and direct run.  Its launches get HOME/USERPROFILE pointed here,
+    and :func:`write_tui_prefs` writes this session's model and effort into
+    this home so a global file can never outrank the profile default.
+    """
+    base = harness.profile_home(profile.config_dir) / "homes"
+    if session:
+        return base / _safe_session_segment(session)
+    return base
+
+
+def write_tui_prefs(
+    profile: Profile,
+    harness,
+    env: Mapping[str, str],
+    projection: Projection,
+) -> Path:
+    """Write this session's dsh-tui model/effort prefs into its own home."""
+    session = str((env or {}).get("CLAUNCH_SESSION") or "").strip() or None
+    home = tui_home(profile, harness, session)
+    prefs = home / ".dsh-tui"
+    prefs.mkdir(parents=True, exist_ok=True)
+    (prefs / "model.json").write_text(
+        json.dumps(
+            {"provider": ROUTE_PROVIDER, "model": projection.default_model},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    effort_file = prefs / "effort.json"
+    if projection.reasoning_effort:
+        effort_file.write_text(
+            json.dumps(
+                {"effort": projection.reasoning_effort},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    elif effort_file.exists():
+        try:
+            effort_file.unlink()
+        except OSError:
+            pass
+    return home
 
 
 def write_provider_patch(
@@ -315,11 +471,21 @@ def write_provider_patch(
     *,
     borrow: Optional[Profile] = None,
     effort: Optional[str] = None,
+    model: Optional[str] = None,
+    args: Optional[Sequence[str]] = None,
     env: Optional[dict] = None,
+    platform: Optional[str] = None,
 ) -> Optional[Path]:
     """Write the provider overlay into the profile home; ``None`` if skipped."""
     projection = resolve(
-        profile, harness, borrow=borrow, effort=effort
+        profile,
+        harness,
+        borrow=borrow,
+        effort=effort,
+        model=model,
+        args=args,
+        env=env,
+        platform=platform,
     )
     if projection is None:
         return None
@@ -343,6 +509,10 @@ def write_provider_patch(
         yaml.safe_dump(doc, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
+    if harness.name == TUI_HARNESS and env is not None:
+        # The overlay and the TUI's prefs both describe this launch; keep the
+        # redirected home's model/effort in step with the session definition.
+        write_tui_prefs(profile, harness, env, projection)
     return path
 
 
@@ -353,11 +523,42 @@ def apply_env(
     *,
     borrow: Optional[Profile] = None,
     effort: Optional[str] = None,
+    model: Optional[str] = None,
+    args: Optional[Sequence[str]] = None,
+    platform: Optional[str] = None,
 ) -> None:
     """Write this launch's overlay; the token rides the declared token_env."""
-    write_provider_patch(
-        profile, harness, borrow=borrow, effort=effort, env=env
+    path = write_provider_patch(
+        profile,
+        harness,
+        borrow=borrow,
+        effort=effort,
+        model=model,
+        args=args,
+        env=env,
+        platform=platform,
     )
+    if path is None:
+        return
+    projection = resolve(
+        profile,
+        harness,
+        borrow=borrow,
+        effort=effort,
+        model=model,
+        args=args,
+        env=env,
+        platform=platform,
+    )
+    if projection is None:
+        return
+    env["DSH_PERMISSION_MODE"] = projection.sandbox_mode
+    if harness.name == TUI_HARNESS:
+        session = str((env or {}).get("CLAUNCH_SESSION") or "").strip() or None
+        home = tui_home(profile, harness, session)
+        home.mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(home)
+        env["USERPROFILE"] = str(home)
 
 
 def launch_args(
@@ -367,13 +568,21 @@ def launch_args(
     *,
     tools: Optional[Sequence[str]] = None,
     effort: Optional[str] = None,
+    model: Optional[str] = None,
     borrow: Optional[Profile] = None,
 ) -> list[str]:
     """Prepend ``--patch`` overlays for the projected provider and install."""
-    forwarded = list(args)
+    forwarded = strip_full_access(args)
     if harness.provider_adapter != ADAPTER:
         return forwarded
-    projection = resolve(profile, harness, borrow=borrow, effort=effort)
+    projection = resolve(
+        profile,
+        harness,
+        borrow=borrow,
+        effort=effort,
+        model=model,
+        args=args,
+    )
     if projection is None:
         return forwarded
     patches = [patch_path(profile, harness)]

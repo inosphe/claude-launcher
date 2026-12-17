@@ -3141,6 +3141,7 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
   border-color: #493b62; border-left-color: #a371f7; background: #171320;
 }
 #new-session .harness-runtime-claude legend { color: #d2a8ff; }
+#new-session .harness-runtime-dsh .claude-only { display: none; }
 #new-session #new-codex-runtime-hint,
 #new-session #new-claude-runtime-hint,
 #new-session #new-pi-runtime-hint {

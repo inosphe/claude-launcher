@@ -19934,8 +19934,12 @@ function renderNewPiRuntime(f, harnessName, capabilities, parent = null) {
 function renderNewClaudeRuntime(f, harnessName, capabilities, parent = null) {
   const panel = $("new-claude-runtime");
   if (!panel || !f.skip_permissions) return;
-  const claude = harnessName === "claude";
+  const dsh = !!(capabilities && capabilities.provider_adapter === "dsh");
+  const claude = harnessName === "claude" || dsh;
   panel.classList.toggle("hidden", !claude);
+  panel.classList.toggle("harness-runtime-dsh", dsh);
+  const legend = $("new-claude-runtime-legend");
+  if (legend) legend.textContent = dsh ? "dsh runtime" : "Claude runtime";
   if (!claude) return;
 
   const permissionArgs = (capabilities.skip_permissions_args || []).map(String);
@@ -19953,15 +19957,22 @@ function renderNewClaudeRuntime(f, harnessName, capabilities, parent = null) {
   }
   const hint = $("new-claude-runtime-hint");
   if (hint) {
-    const mode = f.skip_permissions.checked
-      ? `enabled${permissionArgs.length ? ` (${permissionArgs.join(" ")})` : ""}`
-      : "disabled";
+    const mode = dsh
+      ? (f.skip_permissions.checked
+        ? "enabled — full auto (no asks, full file access)"
+        : "disabled — permission asks on, workspace sandbox")
+      : (f.skip_permissions.checked
+        ? `enabled${permissionArgs.length ? ` (${permissionArgs.join(" ")})` : ""}`
+        : "disabled");
     const source = parent && f.skip_permissions.disabled
       ? (harnessName === parent.harness
         ? ` · inherited from ${parent.name} (spawn.allow_args)`
-        : " · Claude default (spawn.allow_args to override)")
+        : (dsh ? " · dsh default (spawn.allow_args to override)"
+               : " · Claude default (spawn.allow_args to override)"))
       : "";
-    hint.textContent = `permission skipping ${mode}${source}`;
+    hint.textContent = dsh
+      ? `full auto ${mode}${source}`
+      : `permission skipping ${mode}${source}`;
   }
   renderNewClaudeCompact(f, harnessName, parent);
   renderNewClaudeToolSearch(f, harnessName, parent);
@@ -20392,9 +20403,11 @@ function renderRuntimeSummary() {
   const claudePanel = $("new-claude-runtime");
   if (claudePanel && !claudePanel.classList.contains("hidden") &&
       speaks("skip_permissions") && f.skip_permissions.checked) {
-    bits.push("Claude permissions skipped");
+    bits.push(claudePanel.classList.contains("harness-runtime-dsh")
+      ? "dsh full auto" : "Claude permissions skipped");
   }
   if (claudePanel && !claudePanel.classList.contains("hidden") &&
+      !claudePanel.classList.contains("harness-runtime-dsh") &&
       speaks("auto_compact")) {
     if (!f.auto_compact.checked) bits.push("Claude auto-compact off");
     else if (newCompactWindow(f)) {
@@ -20402,11 +20415,13 @@ function renderRuntimeSummary() {
     }
   }
   if (claudePanel && !claudePanel.classList.contains("hidden") &&
+      !claudePanel.classList.contains("harness-runtime-dsh") &&
       speaks("enable_tool_search")) {
     const toolSearch = newClaudeToolSearchValue(f);
     if (toolSearch) bits.push(`tool search ${toolSearch}`);
   }
   if (claudePanel && !claudePanel.classList.contains("hidden") &&
+      !claudePanel.classList.contains("harness-runtime-dsh") &&
       f.mcp_surface && speaks("mcp_surface") &&
       typeof newClaudeMcpSurfaceValue === "function") {
     const surface = newClaudeMcpSurfaceValue(f);
@@ -22614,7 +22629,9 @@ function spawnChildFields(f, body) {
    definition to keep in step. */
 function newClaudePermissionOpen(f, harnessName) {
   const panel = $("new-claude-runtime");
-  return harnessName === "claude" && !!panel &&
+  const details = (typeof harnessDetails !== "undefined" ? harnessDetails : null) || {};
+  const dsh = !!(details[harnessName] && details[harnessName].provider_adapter === "dsh");
+  return (harnessName === "claude" || dsh) && !!panel &&
     !panel.classList.contains("hidden") &&
     !!(f.skip_permissions && !f.skip_permissions.disabled);
 }
@@ -22626,6 +22643,9 @@ function newSkipPermissionsAnswer(f, parent) {
   const harnessName = parent
     ? newProfileHarnessName(f, newProfileSelector(f))
     : (newProfileHarnessName(f, newProfileSelector(f)) || "claude");
+  // The Claude provider-billing warning below is Claude-only; a dsh full
+  // auto row is still an answer for the submit, but not this question.
+  if (harnessName !== "claude") return null;
   if (!newClaudePermissionOpen(f, harnessName)) return null;
   return !!f.skip_permissions.checked;
 }
@@ -22969,15 +22989,18 @@ $("new-session").addEventListener("submit", async (e) => {
         !!f.codex_yolo.checked,
         !!f.codex_sandbox.checked
       );
-    } else if (harnessName === "claude") {
+    } else if (harnessName === "claude" ||
+               !!(capabilities && capabilities.provider_adapter === "dsh")) {
       const permissionArgs = (capabilities.skip_permissions_args || []).map(String);
       body.args = withoutArgGroups(body.args, [permissionArgs]);
       if (f.skip_permissions.checked) body.args.push(...permissionArgs);
-      const compactEnv = newClaudeCompactEnv(f);
-      const toolSearchEnv = newClaudeToolSearchEnv(f);
-      const surfaceEnv = newClaudeMcpSurfaceEnv(f);
-      const env = { ...compactEnv, ...toolSearchEnv, ...surfaceEnv };
-      if (Object.keys(env).length) body.env = env;
+      if (harnessName === "claude") {
+        const compactEnv = newClaudeCompactEnv(f);
+        const toolSearchEnv = newClaudeToolSearchEnv(f);
+        const surfaceEnv = newClaudeMcpSurfaceEnv(f);
+        const env = { ...compactEnv, ...toolSearchEnv, ...surfaceEnv };
+        if (Object.keys(env).length) body.env = env;
+      }
     } else if (harnessName === "pi") {
       // Absent = the profile default, so the ticks travel only once they
       // differ from it — and `[]` (no builtin tools) travels as itself.

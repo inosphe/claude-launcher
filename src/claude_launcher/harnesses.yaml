@@ -147,9 +147,18 @@ harnesses:
     auth: api-key
     token_env: DEEPSEEK_API_KEY
     provider_adapter: dsh
+    # The session model is a role word of the provider's models: table
+    # (d-model); dsh_provider projects the role to the backend id in the
+    # overlay and dsh-acp selects it through the ACP model config option.
+    models: [default, small, medium, large, xlarge, subagent]
     # The session model and effort reach the dsh overlay (agent-default-model
     # and model reasoningEfforts), not the command line.
     efforts: [low, medium, high]
+    # Full auto is a claunch-internal sentinel in the session's args: the
+    # daemon's skip-permissions toggle writes it and dsh_provider strips it
+    # from argv while projecting the danger-full-access/never preset into the
+    # overlay.  dsh itself has no command-line permission flag.
+    skip_permissions_args: [--claunch-full-auto]
     description: >-
       DeepSeek Harness over its ACP (Agent Client Protocol) profile, with
       claunch's provider projection written as a dsh patch overlay.
@@ -164,7 +173,9 @@ harnesses:
     auth: api-key
     token_env: DEEPSEEK_API_KEY
     provider_adapter: dsh
+    models: [default, small, medium, large, xlarge, subagent]
     efforts: [low, medium, high]
+    skip_permissions_args: [--claunch-full-auto]
     description: >-
       DeepSeek Harness terminal UI (`@deepseek-harness-tui/dsh-tui`), with
       claunch's provider projection written as a dsh patch overlay.
