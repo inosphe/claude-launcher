@@ -69,6 +69,7 @@ new Function("document", "exports", `
   ${sliceTo("const MD_SAFE_SRC", ";")}
   ${sliceTo("const MD_URL", ";")}
   ${sliceTo("const MD_REF_KINDS = [", "\n];")}
+  ${sliceTo("const MD_THREAD_M_JOIN", ";")}
   ${sliceTo("const MD_BEADS_ID =", ";")}
   ${sliceTo("const MD_INTERNAL_ID_PREFIXES = new Set([", "]);")}
   ${sliceTo("let beadsIdPrefixes", ";")}
@@ -454,6 +455,57 @@ const inline = (s) => mdBlocks(s)[0];
   const ca = walk(caps).find((k) => k.tag === "a");
   eq(ca && ca.getAttribute("href"), "#/threads/tree/th-6b1831/m-3a240cbb",
      "…and an upper-case id is spelled lower in the address");
+}
+{
+  // A message written next to its thread id belongs to THAT thread, even when
+  // the reader is looking at another conversation (claunch-702bv): agents
+  // write `(th-fb4789 m-f0912e79)` in a message of a different thread. The
+  // link used to take the page's own thread, point at a thread that holds no
+  // such message, and the jump said the message was outside the read range.
+  const box = node("div");
+  mdInto(box, "재기동 세부안 (th-fb4789 m-f0912e79) 참고", {thread: "th-230fe2"});
+  const links = walk(box).filter((k) => k.tag === "a");
+  const th = links.find((k) => textOf(k) === "th-fb4789");
+  const tm = links.find((k) => textOf(k) === "m-f0912e79");
+  eq(th && th.getAttribute("href"), "#/threads/tree/th-fb4789",
+     "the thread id still opens its own thread");
+  eq(tm && tm.getAttribute("href"), "#/threads/tree/th-fb4789/m-f0912e79",
+     "m-… right after th-… opens that thread AT that message");
+  // The other connectors agents use: slash, opening bracket, possessive,
+  // multiple ids under one thread id.
+  const forms = [
+    ["th-636741/m-6ac93cb0", "#/threads/tree/th-636741/m-6ac93cb0"],
+    ["th-dfd89f(m-e15bdc27·m-d62050df)", "#/threads/tree/th-dfd89f/m-e15bdc27"],
+    ["th-0b77e4의 m-a0c000ef", "#/threads/tree/th-0b77e4/m-a0c000ef"],
+  ];
+  for (const [src, href] of forms) {
+    const b = node("div");
+    mdInto(b, `결정 ${src}`, {thread: "th-230fe2"});
+    const m = walk(b).find((k) => k.tag === "a" && /^m-/.test(textOf(k)));
+    eq(m && m.getAttribute("href"), href, `${src}: the message link names that thread`);
+  }
+  const list = node("div");
+  mdInto(list, "th-dfd89f(m-e15bdc27·m-d62050df)", {thread: "th-230fe2"});
+  const second = walk(list).find((k) => k.tag === "a" && textOf(k) === "m-d62050df");
+  eq(second && second.getAttribute("href"), "#/threads/tree/th-dfd89f/m-d62050df",
+     "a second id after · stays under the same thread id");
+  // A new clause is not a pair: a thread mentioned earlier in the sentence
+  // does not take over the message the conversation itself is about.
+  const clause = node("div");
+  mdInto(clause, "th-6b9999 에서 말했듯 이 스레드 m-3a240cbb 를 본다", {thread: "th-6b1831"});
+  const own = walk(clause).find((k) => k.tag === "a" && textOf(k) === "m-3a240cbb");
+  eq(own && own.getAttribute("href"), "#/threads/tree/th-6b1831/m-3a240cbb",
+     "an intervening clause keeps the conversation's own thread");
+  // Outside a thread conversation the paired thread still resolves the
+  // message; a lone m-… keeps opening the index as before.
+  const lone = node("div");
+  mdInto(lone, "th-fb4789 m-f0912e79");
+  const ltm = walk(lone).find((k) => k.tag === "a" && textOf(k) === "m-f0912e79");
+  eq(ltm && ltm.getAttribute("href"), "#/threads/tree/th-fb4789/m-f0912e79",
+     "with no conversation context the paired thread names the message");
+  const bare = inline("m-f0912e79");
+  eq(walk(bare).find((k) => k.tag === "a").getAttribute("href"), "#/threads",
+     "a lone m-… with no thread still goes to the index");
 }
 {
   // 19% of one real board's ids carry no digit (claunch-jpqat). Those only
