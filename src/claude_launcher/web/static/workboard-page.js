@@ -16,10 +16,11 @@
      that worked it (assignee, then linked sessions, then its parent issue's
      band), so many child issues handled by one session read as one smooth
      time line;
-   - edges draw the relations: the issue tree (parent-child), dependency
-     edges (blocks, related), issue-to-session work links, session spawn
-     parent to child, and session or issue to plan, thread, message, decision
-     and pin;
+   - lines show the categorized work order, not the exact directed graph: a
+     horizontal time spine between consecutive nodes of each band and one
+     entry line from the root to the first node of every non-root band.
+     Clicking a node also draws that node's exact relation edges (issue tree,
+     dependency, work link, spawn, attachment) in the orthogonal grid router;
    - a node is clicked to open the detail panel below the canvas; a session's
      detail carries the `type for this session` input;
    - a decision waiting on the user that sits on an interested (pinned) row
@@ -710,6 +711,61 @@ globalThis.WorkboardPage = (() => {
     return out;
   }
 
+  /* The default lines of a row's flow canvas: not the exact directed graph
+     but the categorized work order the eye reads.
+       - one time spine per band: a straight line between each node and the
+         next node of the band in time order (left to right), so a relation
+         to a node carries over to the nodes after it;
+       - one entry connector per non-root band, from the epic root (or the
+         root session) to the band's first node.
+     Exact relation edges are kept in layoutRow().edges and drawn only for
+     the node clicked in the detail panel. */
+  function flowGraph(layout) {
+    const laneIndex = new Map();
+    layout.bands.forEach((b, i) => laneIndex.set(b.key, i));
+    const bandCy = new Map();
+    layout.bands.forEach((b, i) => bandCy.set(b.key, AXIS_H + i * LANE_H + LANE_H / 2));
+    const nodeByKey = new Map(layout.nodes.map((n) => [n.key, n]));
+    const rootBandKey = layout.rootBand || (layout.bands[0] && layout.bands[0].key) || "";
+    let rootAnchor = layout.root;
+    if (!rootAnchor) {
+      const name = rootBandKey.startsWith("band:session:")
+        ? rootBandKey.slice("band:session:".length) : null;
+      if (name && nodeByKey.has(`session:${name}`)) rootAnchor = `session:${name}`;
+    }
+    const out = [];
+    const entries = [];
+    for (const b of layout.bands) {
+      const ns = layout.nodes
+        .filter((n) => n.band === b.key)
+        .sort((p, q) => p.col - q.col);
+      if (!ns.length) continue;
+      if (!rootAnchor && b.key === rootBandKey) rootAnchor = ns[0].key;
+      const y = bandCy.get(b.key) || 0;
+      for (let i = 1; i < ns.length; i++) {
+        const a = ns[i - 1];
+        const c = ns[i];
+        const x1 = GUTTER + a.col * COL_W + NODE_W;
+        const x2 = GUTTER + c.col * COL_W;
+        if (x2 <= x1) continue;
+        out.push({
+          from: a.key, to: c.key, type: "flow", via: null,
+          d: `M ${x1} ${y} L ${x2} ${y}`,
+          hops: [[{ x: x1, y }, { x: x2, y }]],
+        });
+      }
+      if (b.key !== rootBandKey && rootAnchor && rootAnchor !== ns[0].key) {
+        entries.push({ from: rootAnchor, to: ns[0].key, type: "entry" });
+      }
+    }
+    if (entries.length) {
+      for (const r of routeEdges({ ...layout, edges: entries })) {
+        out.push({ ...r, type: "entry" });
+      }
+    }
+    return out;
+  }
+
   /* An SVG path through orthogonal points with rounded corners of radius r. */
   function roundedPath(points, r) {
     const pts = [];
@@ -1071,16 +1127,31 @@ globalThis.WorkboardPage = (() => {
     defs.appendChild(marker);
     svg.appendChild(defs);
 
-    for (const ed of routeEdges(layout)) {
+    for (const ed of flowGraph(layout)) {
       const path = document.createElementNS(SVG, "path");
-      path.setAttribute("class", `wb-edge e-${ed.type}${ed.via ? " chain" : ""}`);
+      path.setAttribute("class", `wb-edge e-${ed.type}`);
       path.setAttribute("d", ed.d);
       path.setAttribute("marker-end", `url(#${markerId})`);
       const tip = document.createElementNS(SVG, "title");
-      const pathNodes = ed.via ? [ed.from, ...ed.via, ed.to] : [ed.from, ed.to];
-      tip.textContent = `${pathNodes.join(" → ")} (${ed.type})`;
+      tip.textContent = `${ed.from} → ${ed.to} (${ed.type})`;
       path.appendChild(tip);
       svg.appendChild(path);
+    }
+    // the selected node's exact relations, drawn only for it
+    const selKey = selected && selected.rowId === row.id ? selected.key : null;
+    if (selKey) {
+      for (const ed of routeEdges(layout)) {
+        if (ed.from !== selKey && ed.to !== selKey) continue;
+        const path = document.createElementNS(SVG, "path");
+        path.setAttribute("class", `wb-edge sel e-${ed.type}${ed.via ? " chain" : ""}`);
+        path.setAttribute("d", ed.d);
+        path.setAttribute("marker-end", `url(#${markerId})`);
+        const tip = document.createElementNS(SVG, "title");
+        const pathNodes = ed.via ? [ed.from, ...ed.via, ed.to] : [ed.from, ed.to];
+        tip.textContent = `${pathNodes.join(" → ")} (${ed.type})`;
+        path.appendChild(tip);
+        svg.appendChild(path);
+      }
     }
     inner.appendChild(svg);
 
@@ -1350,7 +1421,7 @@ globalThis.WorkboardPage = (() => {
   }
 
   return {
-    open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges,
+    open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges, flowGraph,
     nodeClass, isDecision, COL_W, NODE_W, LANE_H, GUTTER,
   };
 })();

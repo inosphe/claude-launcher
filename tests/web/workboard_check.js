@@ -308,4 +308,37 @@ const srcCorridor = page.GUTTER + page.NODE_W;
 assert.ok(sx >= srcCorridor && sx <= srcCorridor + 24 + 0.01,
   `a short edge turns next to its source (${sx})`);
 
+// ---- the default flow lines: one time spine per band + entry connectors ----
+const fg = page.flowGraph(lay);
+assert.ok(fg.every(e => e.type === 'flow' || e.type === 'entry'));
+const flowEdges = fg.filter(e => e.type === 'flow');
+const entryEdges = fg.filter(e => e.type === 'entry');
+const byKey = new Map(lay.nodes.map(n => [n.key, n]));
+// every band's nodes are chained in time order (consecutive columns of the band)
+for (const e of flowEdges) {
+  const a = byKey.get(e.from), b = byKey.get(e.to);
+  assert.strictEqual(a.band, b.band);
+  assert.ok(b.col > a.col);
+  const between = lay.nodes.filter(n => n.band === a.band && n.col > a.col && n.col < b.col);
+  assert.strictEqual(between.length, 0, `${e.from} -> ${e.to} skips a band node`);
+  assert.strictEqual(e.hops.length, 1);
+  assert.strictEqual(e.hops[0].length, 2);
+  assert.strictEqual(e.hops[0][0].y, e.hops[0][1].y);   // a straight horizontal spine
+}
+assert.strictEqual(flowEdges.length, 2 + 7);   // root band 3 nodes, s1 band 8 nodes
+// one entry connector per non-root band, from the epic root to its first node
+assert.strictEqual(entryEdges.length, lay.bands.length - 1);
+for (const band of lay.bands.slice(1)) {
+  const first = lay.nodes.filter(n => n.band === band.key).sort((p, q) => p.col - q.col)[0];
+  const e = entryEdges.find(x => x.to === first.key);
+  assert.ok(e, `no entry for ${band.key}`);
+  assert.strictEqual(e.from, 'epic:c-1');
+}
+// the default view draws no exact relation lines (parent/dep/works/...)
+assert.ok(!fg.some(e => ['parent', 'dep', 'works', 'spawn', 'thread', 'pin', 'attach'].includes(e.type)));
+// a session row's root session is the entry anchor when there is no epic node
+const sf = page.flowGraph(slay);
+assert.deepStrictEqual(Array.from(sf, e => [e.from, e.to, e.type]),
+  [['session:s9', 'gate:g9', 'flow']]);
+
 console.log('workboard_check: ok');

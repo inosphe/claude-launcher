@@ -15619,6 +15619,9 @@ a.wb-band-id:hover { text-decoration: underline; }
 .wb-band-title { font-size: 10px; color: #8b949e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wb-edges { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; }
 .wb-edge { fill: none; stroke: #30363d; stroke-width: 1.5; }
+.wb-edge.e-flow { stroke: #44526a; stroke-width: 1.5; }
+.wb-edge.e-entry { stroke: #58a6ff; stroke-width: 1.5; opacity: .75; }
+.wb-edge.sel { stroke-width: 2; opacity: 1; }
 .wb-edge.e-parent { stroke: #6e7681; stroke-width: 1.8; }
 .wb-edge.e-dep { stroke: #d29922; stroke-dasharray: 4 3; }
 .wb-edge.chain { stroke-width: 2; }
