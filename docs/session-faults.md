@@ -389,6 +389,8 @@ API 오류 뒤 클라이언트가 재시도하는 동안 그리는 스피너 줄
     고른 키가 현재 핀과 다르면 `POST /api/sessions/<name>/key-pin`으로 그 키를
     다음 실행의 핀으로만 저장한다(`SessionManager.set_key_pin`). 실행 중
     프로세스는 재시작하지 않으며, 핀은 다음 실행과 그 뒤의 복원부터 적용된다.
+    핀을 해제할 때는 `set_key(None)`과 같이 풀 전략을 먼저 실행해 토큰 파일을
+    전략의 선택으로 갱신한다(다음 복원이 방금 핀했던 키를 이어받지 않게).
   - 한 fault당 시도 횟수는 설정 키 `daemon.fault_key_switch_retries`(기본 1, 0이면
     전 기능 끔)로 제한한다. 시도 횟수는 세션 디렉터리의 `key-switch.json`에
     fault의 리셋 시각과 함께 남으므로 데몬을 재기동해도 이어진다 — pause 쪽의

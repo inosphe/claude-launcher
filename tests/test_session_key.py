@@ -506,6 +506,47 @@ def test_set_key_pin_saves_without_restarting(home, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_set_key_pin_none_runs_the_pool_strategy_without_restarting(
+    home, tmp_path, monkeypatch
+):
+    """Clearing the pin writes the strategy's pick to the token file, so the
+    next restore is not handed the spent key that was pinned (claunch-hego3)."""
+    prof, ids = _pooled_profile()
+    _register_py_harness()
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+    profile_keys.set_strategy(prof, "usage-min")
+    health_by_token = {
+        TOKENS[0]: usage.KeyHealth(peak=10.0, blocked="seven_day"),
+        TOKENS[1]: usage.KeyHealth(peak=30.0),
+    }
+    monkeypatch.setattr(
+        usage, "health_for_token", lambda prof, token: health_by_token[token]
+    )
+    credentials.save_token(prof, TOKENS[0])
+    monkeypatch.setattr(
+        SessionManager, "redefine",
+        lambda *a, **k: pytest.fail("set_key_pin must not restart the session"),
+    )
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(
+            SessionDef(
+                name="s1", harness="py", profile=prof.selector, cwd=str(tmp_path),
+                key_id=ids[0],
+            )
+        )
+        kept = mgr.set_key_pin("s1", None)
+
+        assert kept is session
+        assert session.sdef.key_id is None
+        assert not session.exited
+        assert credentials.stored_token(prof) == TOKENS[1]
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_set_key_pin_refusals_touch_nothing(home, tmp_path, monkeypatch):
     prof, ids = _pooled_profile()
     plain = profile_mod.create("plain")

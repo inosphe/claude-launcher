@@ -5289,7 +5289,16 @@ class SessionManager:
         Nothing is stopped, so the ``key_id`` validation is the same one
         :meth:`set_key` applies.
         """
-        session, old, _prof, view = self._validate_key_pin(name, key_id)
+        session, old, prof, view = self._validate_key_pin(name, key_id)
+        if key_id is None:
+            # Clearing the pin is a launch decision, like set_key(None): a
+            # restore keeps the key already in the token file, so the strategy
+            # has to pick before the pin goes, or the next restore is handed the
+            # key that was just pinned (and may be the spent one).
+            try:
+                profile_keys.select_for_launch(prof)
+            except (profile_keys.KeysError, credentials.CredentialsError) as exc:
+                raise ManagerError(str(exc)) from exc
         session.sdef = replace(session.sdef, key_id=key_id)
         self.persist()
         self.events.record(
