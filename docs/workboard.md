@@ -15,8 +15,8 @@
 - 일감 사이의 대기(`blocks` 엣지)를 대기·동기화·병목으로 드러낸다: 기다리는 일감은 「대기」
   (둘 이상을 기다리면 「동기화 N」), 둘 이상이 기다리는 일감은 「병목 N」 배지로 표시하고,
   같은 행 안의 대기는 점선 `wait` 선으로 잇는다.
-- 에이전트 세션이 만들었지만 어느 행에도 속하지 않은 열린 일감은 페이지 위의
-  「미할당 에이전트 일감」 목록에 모아 보여 준다.
+- 에이전트 세션이 만들었지만 어느 행에도 속하지 않은 열린 일감은 그 세션의 이벤트에
+  실려 흐름 그래프와 상세 카드 안에 표시한다.
 
 claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·`#/context`는 여전히 이
 페이지를 연다.
@@ -120,6 +120,14 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 - `issue` 이벤트의 `parent_issue`: 그 하위 일감의 부모 id(없으면 `null`).
 - `session` 이벤트의 `issues`: 그 세션에 연결된 일감 id 목록(정렬). 이벤트 공통 필드
   `issue`는 행의 루트 id이므로 세션 연결에는 쓰지 않는다.
+- `session` 이벤트의 `created_issues`: 그 세션이 만들었지만 어느 행에도 속하지 않은 열린
+  일감 목록(최신 생성 순). `created_by`가 에이전트 세션 이름 패턴 `^s\d+`에 맞거나 세션
+  레지스트리에 있는 세션이고, 종료 상태(`closed`·`deferred`·`done`·`cancelled`·`tombstone`)가
+  아니며, 그 루트가 어떤 행에도 속하지 않는 일감이다. 각 항목은 `{id, title, status,
+  priority, issue_type, assignee, created_by, created_at, updated_at, parent, root, board,
+  project}`이고 `project`는 만든 세션이 지금 세션 레지스트리에 있으면 그 세션의
+  프로젝트, 없으면 `default`다. 할당된 세션이 살아 있거나 진행 중인 일감은 행이 있으므로
+  들어오지 않는다. `?project=`로 행이 걸러지면 그 행의 세션 이벤트와 함께 빠진다.
 - `pin` 이벤트의 `pin_issue`: 세션이 pin을 건 일감 id.
 - 보드 응답의 `attention`과 `counts.interested_waiting`(위 「결정의 상태」 절).
 
@@ -138,18 +146,6 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
   `{id, title, status, assignee, row, waiter_count, waiters}`(많은 순).
 - `counts.waiting`(대기 중인 이슈 수), `counts.bottlenecks`, 보드 `counts.waiting_issues`·
   `counts.bottlenecks`.
-
-미할당 에이전트 일감(`unclaimed`):
-
-- 에이전트 세션이 만든(`created_by`가 세션 이름 패턴 `^s\d+`에 맞거나 세션 레지스트리에
-  있는 세션) 일감 중 종료 상태(`closed`·`deferred`·`done`·`cancelled`·`tombstone`)가
-  아니고, 그 루트가 어떤 행에도 속하지 않는 것을 최신 생성 순으로 나열한다. 할당된 세션이
-  살아 있거나 진행 중이면 행이 생기므로 여기 들어오지 않는다. 에이전트가 만든 뒤 할당이나
-  진행 없이 남은 일감이 행 흐름에서 사라지지 않게 보드 위에 남기는 목록이다.
-- 각 항목은 `{id, title, status, priority, issue_type, assignee, created_by, created_at,
-  updated_at, parent, root, board, project}`이다. `project`는 만든 세션이 지금 세션
-  레지스트리에 있으면 그 세션의 프로젝트이고, 없으면 `default`다.
-- `?project=`는 행과 같은 방식으로 이 목록에도 적용된다. 보드 `counts.unclaimed`가 수다.
 
 ## 5. interest pin
 
@@ -170,7 +166,7 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
 
 ## 6. 화면 (`web/static/workboard-page.js`)
 
-- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기·대기·병목·미할당),
+- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기·대기·병목),
   프로젝트 선택, 표시 기준 선택, 최신 기간 선택, 기준 설명, 새로 읽기 버튼, 기준 시각.
 - 행 필터(`FILTER_MODES`, 페이지 상태이며 다시 읽지 않고 즉시 적용):
   - `focus`(기본): 최신 또는 롱테일.
@@ -186,11 +182,11 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
     준다.
 - 「관심 대기」 띠: `hot` 이벤트를 종류 배지·제목·행 id·세션·경과 시간과 함께 나열한다.
   항목을 누르면 그 행의 노드로 스크롤하고 상세 패널을 연다.
-- 「미할당 에이전트 일감」 목록: `unclaimed`를 상태·id 링크·우선순위·종류·제목·담당·만든
-  세션 링크·생성 경과 시간과 함께 최신 생성 순으로 보여 준다(높이 220px 안에서 스크롤).
-- 같은 `unclaimed`를 행 목록 맨 위의 합성 행(`workboard-page.js`의 `unclaimedRow`,
-  `kind: unclaimed`, 밴드 라벨 「미할당」)으로도 그린다. 각 일감이 생성 시각(`created_at`)에
-  놓이는 `issue` 이벤트 노드가 되어 왼쪽이 오래된 것, 오른쪽이 최신이다. 노드를 누르면
+- 만든 세션의 이벤트: `session` 이벤트의 `created_issues`를 `layoutRow`가 그 자리에서
+  `issue` 이벤트 노드로 펼친다(`expandCreatedIssues`). 각 노드는 생성 시각(`created_at`)에
+  놓이고 만든 세션과 같은 밴드에 붙으며, 세션 노드에서 `attach` 엣지로 이어진다. 세션
+  노드에는 「만든 일감 N」 배지가 붙고, 세션 이벤트 카드는 「만든 미할당 일감 N」 목록
+  (상태·id 링크·우선순위·종류·제목 링크·담당·생성 경과 시간)을 보여 준다. 노드를 누르면
   상세 패널에 그 일감 카드(제목 링크, 상태·우선순위·상세, 만든 세션)가 열린다.
 - 행 머리: 일감 id 링크(또는 세션 루트 링크), `pin` 표시, 결정 수 배지, 병목 배지, 제목,
   상태·종류·우선순위·프로젝트·세션 수·대기 수·최종 활동, 하위 일감 진행 막대, 병목 일감

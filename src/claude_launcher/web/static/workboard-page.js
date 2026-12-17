@@ -287,6 +287,43 @@ globalThis.WorkboardPage = (() => {
     return cls.join(" ");
   }
 
+  /* Issues an agent session filed that belong to no row ride that session's
+     event as created_issues. Expand them into issue events so they show in
+     the creator session's band and time, inside the row that session is in. */
+  function expandCreatedIssues(events) {
+    const out = events.slice();
+    const have = new Set();
+    for (const e of events) {
+      if (e && e.kind === "issue" && e.issue_id) have.add(e.issue_id);
+    }
+    const seen = new Set();
+    for (const e of events) {
+      if (!e || e.kind !== "session" || !Array.isArray(e.created_issues)) continue;
+      const creator = e.session || "";
+      for (const it of e.created_issues) {
+        if (!it || !it.id || have.has(it.id) || seen.has(it.id)) continue;
+        seen.add(it.id);
+        const at = it.created_at != null ? it.created_at
+          : (it.updated_at != null ? it.updated_at : (e.at != null ? e.at : null));
+        out.push({
+          id: `issue:${it.id}`, kind: "issue", kind_label: "일감",
+          issue: null, issue_id: it.id, title: it.title || it.id,
+          detail: `${it.id} · 만든 세션 ${creator}`
+            + (it.assignee ? ` · 담당 ${it.assignee}` : ""),
+          at,
+          href: `#/beads/${encodeURIComponent(it.id)}`,
+          status: it.status, priority: it.priority, issue_type: it.issue_type,
+          assignee: it.assignee || "", parent_issue: it.parent || null,
+          created_by: it.created_by || creator, created_by_session: creator,
+          waits_on: [], waiters: [], waiter_count: 0,
+          waiting: false, sync: false, bottleneck: false,
+          sessions: [],
+        });
+      }
+    }
+    return out;
+  }
+
   /* Pure layout of one row's time-flow graph.
 
      Returns:
@@ -307,7 +344,7 @@ globalThis.WorkboardPage = (() => {
      session; a thread with no session follows its issue. Cyclic parent
      links do not loop. */
   function layoutRow(row) {
-    const events = stackMessageEvents((row && row.events) || []);
+    const events = stackMessageEvents(expandCreatedIssues((row && row.events) || []));
     const rowId = (row && row.id) || "";
     const rootId = (row && row.issue_id) || null;
     const rootKey = rootId ? `epic:${rootId}` : null;
@@ -422,7 +459,12 @@ globalThis.WorkboardPage = (() => {
     }
 
     function eventBand(e) {
-      if (e.kind === "issue" && e.issue_id) return issueBandOf(e.issue_id);
+      if (e.kind === "issue" && e.issue_id) {
+        if (e.created_by_session && sessionEvents.has(e.created_by_session)) {
+          return sessionBand(e.created_by_session);
+        }
+        return issueBandOf(e.issue_id);
+      }
       if (e.kind === "session") return sessionBand(e.session);
       if (e.kind === "thread") {
         if (e.session && sessionEvents.has(e.session)) return sessionBand(e.session);
@@ -556,6 +598,12 @@ globalThis.WorkboardPage = (() => {
       if (e.kind !== "issue" || !e.issue_id) continue;
       const kidKey = `issue:${e.issue_id}`;
       if (!nodeByKey.has(kidKey)) continue;
+      if (e.created_by_session) {
+        const creator = `session:${e.created_by_session}`;
+        if (nodeByKey.has(creator)) addEdge(creator, kidKey, "attach");
+        else if (rootKey) addEdge(rootKey, kidKey, "attach");
+        continue;
+      }
       const parented = edges.some((x) => x.to === kidKey && x.type === "parent");
       if (parented) continue;
       const parentKey = e.parent_issue && e.parent_issue !== e.issue_id
@@ -1127,6 +1175,31 @@ globalThis.WorkboardPage = (() => {
       if (e.role) line.appendChild(node("span", "wb-role", e.role));
       if (e.detail) line.appendChild(node("span", "wb-node-task", e.detail));
       card.appendChild(line);
+      if (Array.isArray(e.created_issues) && e.created_issues.length) {
+        const box = node("div", "wb-created-issues");
+        box.appendChild(node("div", "wb-created-head",
+          `만든 미할당 일감 ${e.created_issues.length}`));
+        for (const it of e.created_issues) {
+          const item = node("div", "wb-created-item");
+          if (it.status) item.appendChild(node("span", `wb-issue-status s-${it.status}`, it.status));
+          const id = node("a", "wb-issue-id", it.id);
+          id.href = `#/beads/${encodeURIComponent(it.id)}`;
+          item.appendChild(id);
+          if (it.priority != null) item.appendChild(node("span", "wb-priority", `P${it.priority}`));
+          if (it.issue_type) item.appendChild(node("span", "wb-type", it.issue_type));
+          const name = node("a", "wb-created-name", it.title || it.id);
+          name.href = `#/beads/${encodeURIComponent(it.id)}`;
+          item.appendChild(name);
+          if (it.assignee) item.appendChild(node("span", "wb-assignee", it.assignee));
+          if (it.created_at != null) {
+            const when = node("span", "wb-when", `생성 ${ago(it.created_at, nowS)}`);
+            when.title = new Date(it.created_at * 1000).toLocaleString();
+            item.appendChild(when);
+          }
+          box.appendChild(item);
+        }
+        card.appendChild(box);
+      }
       if (e.input) card.appendChild(inputBox(e.session));
     } else if (e.detail) {
       card.appendChild(node("div", "wb-ev-detail", e.detail));
@@ -1172,14 +1245,6 @@ globalThis.WorkboardPage = (() => {
   function epicCell(row, nowS) {
     const epic = node("div", "wb-epic");
     const head = node("div", "wb-epic-head");
-    if (row.kind === "unclaimed") {
-      head.appendChild(node("span", "wb-unclaimed-title", row.title || "미할당 에이전트 일감"));
-      head.appendChild(node("span", "wb-badge wait", `${(row.events || []).length}건`));
-      epic.appendChild(head);
-      epic.appendChild(node("div", "wb-epic-meta",
-        "에이전트 세션이 만들었지만 어느 행에도 속하지 않은 열린 일감입니다. 최신 생성 순이며 노드를 누르면 상세를 봅니다."));
-      return epic;
-    }
     if (row.issue && row.issue.id) {
       const a = node("a", "wb-issue-id", row.issue.id);
       a.href = `#/beads/${encodeURIComponent(row.issue.id)}`;
@@ -1282,6 +1347,12 @@ globalThis.WorkboardPage = (() => {
       const b = node("span", "wb-node-stack", `×${e.stack_count}`);
       b.title = `반복 메시지 ${e.stack_count}건 · 방향 ${e.directions.length} — 클릭해 상세 보기`;
       head.appendChild(b);
+    }
+    if (e && e.kind === "session" && Array.isArray(e.created_issues)
+        && e.created_issues.length) {
+      const c = node("span", "wb-node-created", `만든 일감 ${e.created_issues.length}`);
+      c.title = `이 세션이 만든 미할당 일감 ${e.created_issues.length}건`;
+      head.appendChild(c);
     }
     if (n.kind !== "epic" && isInterested(e)
         && e.needs_user && !e.parked && !e.for_parent) {
@@ -1612,71 +1683,6 @@ globalThis.WorkboardPage = (() => {
     return box;
   }
 
-  /* A synthetic flow row for the board's unclaimed list: each unclaimed
-     agent-created issue becomes an issue event node at its creation time
-     (oldest on the left, newest on the right), in one band. */
-  function unclaimedRow(items) {
-    const events = (items || []).map((it) => ({
-      id: `issue:${it.id}`, kind: "issue", kind_label: "일감",
-      issue: null, issue_id: it.id,
-      title: it.title || it.id,
-      detail: `${it.id}`
-        + (it.created_by ? ` · 만든 세션 ${it.created_by}` : "")
-        + (it.assignee ? ` · 담당 ${it.assignee}` : ""),
-      at: it.created_at != null ? it.created_at : (it.updated_at != null ? it.updated_at : null),
-      href: `#/beads/${encodeURIComponent(it.id)}`,
-      status: it.status, priority: it.priority, issue_type: it.issue_type,
-      assignee: it.assignee || "", parent_issue: it.parent || null,
-      created_by: it.created_by || "", sessions: [],
-    }));
-    return {
-      id: "unclaimed", kind: "unclaimed", issue_id: null, issue: null,
-      title: "미할당 에이전트 일감", band_label: "미할당",
-      project: "", pinned: false, needs_user: 0, parked: 0, live: 0, busy: 0,
-      sessions: 0, ended: 0,
-      progress: { total: 0, done: 0, current: 0, percent: 0 },
-      last_activity_at: null, issue_edges: [], waits: [], bottlenecks: [],
-      events,
-    };
-  }
-
-  function unclaimedBox(items, nowS) {
-    const box = node("div", "wb-unclaimed");
-    const head = node("div", "wb-unclaimed-head");
-    head.appendChild(node("span", "wb-unclaimed-title", `미할당 에이전트 일감 ${items.length}`));
-    head.appendChild(node("span", "wb-unclaimed-hint",
-      "에이전트 세션이 만들었지만 어느 행에도 속하지 않은 열린 일감입니다. 최신 생성 순."));
-    box.appendChild(head);
-    const list = node("div", "wb-unclaimed-list");
-    for (const it of items) {
-      const line = node("div", "wb-unclaimed-item");
-      if (it.status) line.appendChild(node("span", `wb-issue-status s-${it.status}`, it.status));
-      const id = node("a", "wb-issue-id", it.id);
-      id.href = `#/beads/${encodeURIComponent(it.id)}`;
-      line.appendChild(id);
-      if (it.priority != null) line.appendChild(node("span", "wb-priority", `P${it.priority}`));
-      if (it.issue_type) line.appendChild(node("span", "wb-type", it.issue_type));
-      const name = node("a", "wb-unclaimed-name", it.title || it.id);
-      name.href = `#/beads/${encodeURIComponent(it.id)}`;
-      line.appendChild(name);
-      if (it.assignee) line.appendChild(node("span", "wb-assignee", it.assignee));
-      if (it.created_by) {
-        const by = node("a", "wb-session wb-unclaimed-by", it.created_by);
-        by.href = `#/s/${encodeURIComponent(it.created_by)}`;
-        by.title = "만든 세션";
-        line.appendChild(by);
-      }
-      if (it.created_at != null) {
-        const when = node("span", "wb-when", `생성 ${ago(it.created_at, nowS)}`);
-        when.title = new Date(it.created_at * 1000).toLocaleString();
-        line.appendChild(when);
-      }
-      list.appendChild(line);
-    }
-    box.appendChild(list);
-    return box;
-  }
-
   function scrollToSelected() {
     const host = view();
     if (!host || !selected) return;
@@ -1711,7 +1717,6 @@ globalThis.WorkboardPage = (() => {
       if (c.interested_waiting) summary += ` · 관심 대기 ${c.interested_waiting}`;
       if (c.waiting_issues) summary += ` · 대기 ${c.waiting_issues}`;
       if (c.bottlenecks) summary += ` · 병목 ${c.bottlenecks}`;
-      if (c.unclaimed) summary += ` · 미할당 ${c.unclaimed}`;
       top.appendChild(node("span", "wb-summary", summary));
     }
     const pick = node("select", "wb-project-pick");
@@ -1775,9 +1780,7 @@ globalThis.WorkboardPage = (() => {
     }
     const attention = data.attention || [];
     if (attention.length) host.appendChild(attentionBox(attention, nowS));
-    const unclaimed = data.unclaimed || [];
-    if (unclaimed.length) host.appendChild(unclaimedBox(unclaimed, nowS));
-    if (!allRows.length && !unclaimed.length) {
+    if (!allRows.length) {
       host.appendChild(node("div", "wb-empty", "표시할 작업이 없습니다."));
       host.scrollTop = scroll;
       return;
@@ -1787,7 +1790,6 @@ globalThis.WorkboardPage = (() => {
         `현재 표시 기준에 맞는 행이 없습니다. 「전체」를 고르면 ${allRows.length}개 행을 모두 봅니다.`));
     }
     const list = node("div", "wb-rows");
-    if (unclaimed.length) list.appendChild(rowView(unclaimedRow(unclaimed), nowS));
     for (const row of visibleRows) list.appendChild(rowView(row, nowS));
     if (list.childNodes.length) host.appendChild(list);
     /* Restore a canvas the user already scrolled; a canvas seen for the
@@ -1862,7 +1864,6 @@ globalThis.WorkboardPage = (() => {
   return {
     open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges, flowGraph,
     nodeClass, isDecision, isRecentRow, isLongTailRow, rowMatchesFilter,
-    unclaimedRow,
     COL_W, NODE_W, LANE_H, GUTTER,
   };
 })();

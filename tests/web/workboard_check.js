@@ -453,25 +453,54 @@ assert.strictEqual(singleStack.stack_count, 2);
 assert.deepStrictEqual(Array.from(singleStack.directions), ['a → b']);
 assert.strictEqual(singleStack.title, 'a → b');
 
-// ---- unclaimed agent issues as a flow row of event nodes -------------------
-const unclaimedItems = [
-  { id: 'u-new', title: 'new lost', status: 'open', priority: 2, issue_type: 'task',
-    created_by: 's9', created_at: 200, updated_at: 250 },
-  { id: 'u-old', title: 'old lost', status: 'open', priority: 3, issue_type: 'bug',
-    created_by: 's9', created_at: 100, updated_at: 120 },
-];
-const ur = page.unclaimedRow(unclaimedItems);
-assert.strictEqual(ur.kind, 'unclaimed');
-const ul = page.layoutRow(ur);
-assert.deepStrictEqual(Array.from(ul.nodes, n => n.key), ['issue:u-old', 'issue:u-new']);
-assert.strictEqual(ul.nodes[0].at, 100);
-assert.strictEqual(ul.nodes[1].at, 200);
-assert.strictEqual(ul.bands.length, 1);
-assert.strictEqual(ul.bands[0].label, '미할당');
-assert.strictEqual(ul.bands[0].title, '미할당 에이전트 일감');
-assert.strictEqual(ul.nodes[0].event.issue_id, 'u-old');
-assert.strictEqual(ul.nodes[0].event.href, '#/beads/u-old');
-assert.ok(page.flowGraph(ul).some(e => e.type === 'flow'
-  && e.from === 'issue:u-old' && e.to === 'issue:u-new'));
+// ---- agent-created issues with no row ride the creator session event -------
+const creatorRow = {
+  id: 'epic-x', kind: 'epic', issue_id: 'epic-x',
+  issue: { id: 'epic-x', title: 'epic', status: 'open' }, title: 'epic',
+  events: [
+    { id: 'session:s9', kind: 'session', kind_label: '세션', session: 's9',
+      title: 's9', at: 50, state: 'running', status: 'busy', category: 'running',
+      live: true, busy: true, issues: [], parent: null,
+      created_issues: [
+        { id: 'u-new', title: 'new lost', status: 'open', priority: 2,
+          issue_type: 'task', assignee: '', created_by: 's9', created_at: 200,
+          updated_at: 250, parent: null, root: 'u-new' },
+        { id: 'u-old', title: 'old lost', status: 'open', priority: 3,
+          issue_type: 'bug', assignee: '', created_by: 's9', created_at: 100,
+          updated_at: 120, parent: null, root: 'u-old' },
+      ] },
+  ],
+  issue_edges: [], waits: [], bottlenecks: [],
+};
+const crLayout = page.layoutRow(creatorRow);
+assert.deepStrictEqual(Array.from(crLayout.nodes, n => n.key),
+  ['epic:epic-x', 'session:s9', 'issue:u-old', 'issue:u-new']);
+const oldNode = crLayout.nodes.find(n => n.key === 'issue:u-old');
+const newNode = crLayout.nodes.find(n => n.key === 'issue:u-new');
+const sessNode = crLayout.nodes.find(n => n.key === 'session:s9');
+assert.strictEqual(oldNode.at, 100);
+assert.strictEqual(newNode.at, 200);
+assert.strictEqual(oldNode.band, sessNode.band);
+assert.strictEqual(newNode.band, sessNode.band);
+assert.strictEqual(crLayout.bands.length, 2);
+assert.strictEqual(oldNode.event.issue_id, 'u-old');
+assert.strictEqual(oldNode.event.href, '#/beads/u-old');
+assert.strictEqual(oldNode.event.created_by_session, 's9');
+assert.ok(oldNode.event.detail.includes('만든 세션 s9'));
+assert.ok(crLayout.edges.some(e => e.from === 'session:s9' && e.to === 'issue:u-old'
+  && e.type === 'attach'));
+assert.ok(crLayout.edges.some(e => e.from === 'session:s9' && e.to === 'issue:u-new'
+  && e.type === 'attach'));
+assert.ok(!crLayout.edges.some(e => e.to === 'issue:u-old' && e.type === 'parent'));
+// an issue already present as its own event is not duplicated
+const withExisting = {
+  ...creatorRow,
+  events: creatorRow.events.concat([
+    { id: 'issue:u-old', kind: 'issue', kind_label: '일감', issue_id: 'u-old',
+      title: 'old lost', at: 100, status: 'open', assignee: '', sessions: [] },
+  ]),
+};
+const crLayout2 = page.layoutRow(withExisting);
+assert.strictEqual(crLayout2.nodes.filter(n => n.key === 'issue:u-old').length, 1);
 
 console.log('workboard_check: ok');
