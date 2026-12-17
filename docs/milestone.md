@@ -519,6 +519,9 @@ CONTRACT v1 이 정본이다.
 | `landing` | `local` 또는 `pr` | `local`. 다른 단어도 `local` 로 읽는다(Fleet 이 「local (기본값)」으로 보인다) |
 | `build_command` | 엔진 빌드 명령. 빌드 서버를 부르는 명령이어야 한다 | 빌드하지 않는다. 확인 요청이 「build not run」을 적는다 |
 | `remote` | pr 모드의 원격 | `origin` |
+| `deferred_build` | `true`면 `integrate`가 병합할 때마다 그 병합 커밋의 `build_command`를 지연 스윕 command 작업으로 넣는다. 작업 id는 `MILESTONE MERGED` 코멘트의 `- deferred build:` 줄에 적힌다 | `false`. 작업을 넣지 않는다 |
+| `hold_merges` | `true`면 통합 브랜치 HEAD의 조상 커밋에 해제되지 않은 실패한 지연 빌드가 있을 때 `integrate`가 새 병합을 거절한다. 그 실패를 고치는 병합은 `--fixes <job>`으로 들어간다. 실패 커밋의 자손이면서 HEAD에 포함된 커밋에서 같은 명령이 통과하면 해제된다. 사람은 `claunch milestone deferred-clear --job <id> --by <user> --why ...`로 해제한다 | `milestone.HOLD_MERGES_DEFAULT`(지금 `true`) |
+| `deferred_build_checkout` | 지연 빌드를 돌릴 고정 체크아웃 경로. 작업마다 그 체크아웃을 작업 커밋으로 `git checkout --detach`하고 그 상태로 둔다. 그래서 사람이 쓰는 체크아웃이나 브랜치를 가리키지 말고 지연 빌드 전용 체크아웃을 둔다. 미커밋 변경이 있으면 건드리지 않고 기다린다 | 작업마다 고정 ref의 임시 워크트리를 만든다 |
 
 묶음은 시작한 모드를 끝까지 쓴다: `worktree` 가 에픽에 `LANDING MODE` 를 처음 한 번 남기고,
 `milestone.landing_mode` 는 그 코멘트를 에픽 값보다 먼저 읽는다. 새 값은 다음 묶음부터다.

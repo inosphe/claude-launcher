@@ -613,7 +613,8 @@ class Queue:
         """Failed ``command`` jobs on ``head``'s history that nothing cleared.
 
         A failure is cleared by a ``passed`` command job of the same command
-        on a descendant of its commit, or by a person withdrawing it
+        on a descendant of its commit that ``head`` also contains (a pass on
+        another branch clears nothing here), or by a person withdrawing it
         (``cancel --failed``, which leaves it ``cancelled``). ``stuck`` and
         ``cancelled`` jobs have no failed verdict and hold nothing."""
         jobs = self.command_jobs(repo)
@@ -623,7 +624,7 @@ class Queue:
             if job["status"] != "failed" or not self.contains(repo, job["sha"], head):
                 continue
             if any(p["command"] == job["command"] and self.contains(repo, job["sha"], p["sha"])
-                   for p in passed):
+                   and self.contains(repo, p["sha"], head) for p in passed):
                 continue
             out.append(job)
         return out

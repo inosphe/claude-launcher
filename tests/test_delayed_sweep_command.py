@@ -271,3 +271,37 @@ def test_a_failure_is_cleared_by_a_later_pass_of_the_same_command(repo, q):
     # A head that does not contain the failure is not held by it.
     git(repo, "switch", "-qc", "side", "a^1")
     assert q.unresolved_failures(repo, git(repo, "rev-parse", "HEAD")) == []
+
+
+def test_a_failure_off_the_heads_history_holds_nothing(repo, q):
+    bad = q.enqueue_command(repo, merge(repo, "a"), "s1", "sched", FAIL)
+    q.finish(bad["id"], "failed", "log", "exit 3")
+    git(repo, "branch", "side")
+    git(repo, "reset", "-q", "--hard", "HEAD^1")
+    merge(repo, "b")
+    # Nothing passed anywhere: only the ancestor rule keeps master free.
+    assert q.unresolved_failures(repo, git(repo, "rev-parse", "HEAD")) == []
+    assert [j["id"] for j in q.unresolved_failures(repo, git(repo, "rev-parse", "side"))] \
+        == [bad["id"]]
+
+
+def test_a_pass_that_is_no_descendant_in_the_head_clears_nothing(repo, q):
+    early = q.enqueue_command(repo, merge(repo, "a"), "s1", "sched", FAIL)
+    q.finish(early["id"], "passed", "log")
+    bad = q.enqueue_command(repo, merge(repo, "b"), "s2", "sched", FAIL)
+    q.finish(bad["id"], "failed", "log", "exit 3")
+    # A pass of the same command before the failure does not clear it.
+    head = git(repo, "rev-parse", "HEAD")
+    assert [j["id"] for j in q.unresolved_failures(repo, head)] == [bad["id"]]
+    # A pass on a descendant that another branch holds clears only that branch.
+    git(repo, "switch", "-qc", "other")
+    git(repo, "switch", "-qc", "x")
+    (repo / "x").write_text("x")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "x")
+    git(repo, "switch", "-q", "other")
+    git(repo, "merge", "--no-ff", "-qm", "merge x", "x")
+    elsewhere = q.enqueue_command(repo, git(repo, "rev-parse", "HEAD"), "s3", "sched", FAIL)
+    q.finish(elsewhere["id"], "passed", "log")
+    assert [j["id"] for j in q.unresolved_failures(repo, head)] == [bad["id"]]
+    assert q.unresolved_failures(repo, git(repo, "rev-parse", "other")) == []
