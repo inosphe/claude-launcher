@@ -279,4 +279,4 @@ which needs package-feed access once per profile/harness home. A minimal ds4
   resume for either dsh harness, provider switch and borrow on live ds4
   sessions, MCP tool calls from a live dsh-acp session, real full-auto
   permission behavior, and a real dsh-tui TUI turn (remaining work of
-  `claunch-vhk1t.5.1`).
+  `claunch-vhk1t.5.1.1`).
