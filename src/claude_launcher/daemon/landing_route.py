@@ -577,13 +577,25 @@ class Router:
         :meth:`merger_role`.
 
         With a :attr:`route_cache` and a ``relation`` (``stacked`` /
-        ``independent``), the answer is first looked up in the record of the
-        last search for the same ``(repo, relation, mesh set)`` and used when
-        :meth:`_from_record` finds it still holds -- neither pass runs then,
-        and :attr:`from_record` says so. Otherwise both passes run and their
-        answer rewrites the record: a leader found is written, a definite
-        "nobody" (nothing ``blind``) deletes it, a blind walk leaves it
-        (claunch-9hb8z.1).
+        ``independent``), the wide pass is recorded (claunch-9hb8z.1). The
+        first pass always runs and always wins: it reads the worker's own
+        meshes only, which is cheap, and so picks among their leaders exactly
+        every time. Only when it names nobody is the record of the last wide
+        answer for the same ``(repo, relation, mesh set)`` looked up, and used
+        when :meth:`_from_record` finds it still holds -- :meth:`wide` does
+        not run then, and :attr:`from_record` says so. Otherwise the wide
+        pass runs and its answer rewrites the record: a leader found is
+        written, a definite "nobody" (nothing ``blind``) deletes it, a blind
+        walk leaves it.
+
+        Accepted limit (th-ddb806): the record is checked against the roster
+        and against its own leader, not against every other leader's queue.
+        A leader in another mesh that was activated earlier but held no live
+        queue when the record was written does not change the roster when
+        its run stands up, so the recorded leader keeps taking the request
+        until its own check fails. Leaders of one repository in several
+        meshes are rare, and that answer is still a leader of the right
+        repository.
         """
         self.from_record = False
         if self.mesh is None:
@@ -609,38 +621,6 @@ class Router:
                     blind.append(
                         f"the worker's mesh membership could not be read ({scope!r})")
                 return None, None, "the worker's mesh membership could not be read", ""
-        cache = self.route_cache if relation and repo else None
-        if cache is None:
-            return self._search(scope, chain, repo, names, tried, blind, deferred)
-        key = (str(repo), relation, tuple(names))
-        try:
-            hit = self._from_record(cache.get(key), scope, chain, repo, names, tried)
-        except Exception:  # noqa: BLE001 - a record is an optimisation
-            hit = None
-        if hit is not None:
-            self.from_record = True
-            return hit
-        own_blind: List[str] = [] if blind is None else blind
-        result = self._search(scope, chain, repo, names, tried, own_blind, deferred)
-        lead, holder, _why, found_in = result
-        try:
-            if holder is not None:
-                roster = self.roster_print(names, wide=bool(found_in))
-                if roster:
-                    cache.put(key, leader=str(lead), holder=holder,
-                              found_in=found_in, roster=roster)
-            elif not own_blind:
-                # A definite "nobody"; a blind walk (Target.undecidable) keeps it.
-                cache.drop(key)
-        except Exception:  # noqa: BLE001 - a record is an optimisation
-            pass
-        return result
-
-    def _search(self, scope: str, chain: Sequence[str], repo: Optional[str],
-                names: Sequence[str], tried: set, blind: Optional[List[str]],
-                deferred: Optional[List[str]],
-                ) -> Tuple[Optional[str], Optional[Holder], str, str]:
-        """Both passes of :meth:`leader` over the worker's meshes ``names``."""
         leaders: Dict[str, tuple] = {}
         for mname in names:
             try:
@@ -676,14 +656,33 @@ class Router:
         # no sibling-or-ancestor question to answer, so the second pass does
         # not ask it (claunch-t9rj8). Named as a fallback in the reason the
         # callers already print, next to the first pass's refusals.
-        wide, wide_refused = self.wide(scope, names, repo, tried, blind,
-                                       deferred=deferred)
         why = quiet_join(refused)
+        cache = self.route_cache if relation and repo else None
+        key = (str(repo), relation, tuple(names))
+        if cache is not None:
+            try:
+                hit = self._from_record(cache.get(key), scope, repo, names, tried)
+            except Exception:  # noqa: BLE001 - a record is an optimisation
+                hit = None
+            if hit is not None:
+                self.from_record = True
+                return hit[0], hit[1], why, hit[2]
+        wide_blind: List[str] = [] if blind is None else blind
+        wide, wide_refused = self.wide(scope, names, repo, tried, wide_blind,
+                                       deferred=deferred)
         if wide:
             by_lead = {lead: (holder, mname) for lead, holder, mname in wide}
             lead = self.first_activated(list(by_lead))
             holder, mname = by_lead[lead]
+            if cache is not None:
+                self._record(cache, key, lead, holder, mname)
             return lead, holder, why, mname
+        if cache is not None and not wide_blind:
+            # A definite "nobody"; a blind walk (Target.undecidable) keeps it.
+            try:
+                cache.drop(key)
+            except Exception:  # noqa: BLE001 - a record is an optimisation
+                pass
         if not refused and not wide_refused:
             why = (f"no leader in mesh {', '.join(repr(n) for n in names)}" if names
                    else "this session is in no mesh")
@@ -696,8 +695,6 @@ class Router:
         (``tried``), local, a session of this daemon, and a direct ancestor of
         ``scope`` or a sibling of it or of one of its ancestors.
 
-        One function for the search and for the check of a recorded answer
-        (:meth:`_from_record`), so the two cannot read the rule differently.
         """
         if lead in tried:
             return f"leader {lead!r} is a direct ancestor that cannot merge"
@@ -720,25 +717,32 @@ class Router:
                     "or of one of its ancestors")
         return ""
 
-    def roster_print(self, names: Sequence[str], *, wide: bool) -> str:
-        """A digest of every ``leader``-role member that could change the
-        answer of :meth:`leader`: ``(mesh, session, local, created_at)`` for
-        the worker's meshes ``names`` -- or, for an answer of the wide pass,
-        every mesh this daemon holds, since that pass orders all their
-        leaders. ``created_at`` is :meth:`first_activated`'s key, so a leader
-        re-created under the same name changes the print. Empty when a roster
-        could not be read: such a print matches nothing (claunch-9hb8z.1).
-        """
+    def _record(self, cache: Any, key: Any, lead: str, holder: Holder,
+                found_in: str) -> None:
+        """Write the wide pass's answer, with the roster it was found under."""
         try:
-            if wide:
-                lister = getattr(self.mesh, "list", None)
-                meshes = list(lister()) if lister is not None else []
-                if lister is None:
-                    meshes = [self.mesh.get(n) for n in names]
-            else:
-                meshes = [self.mesh.get(n) for n in names]
+            roster = self.roster_print()
+            if roster:
+                cache.put(key, leader=str(lead), holder=holder, found_in=found_in,
+                          roster=roster)
+        except Exception:  # noqa: BLE001 - a record is an optimisation
+            pass
+
+    def roster_print(self) -> str:
+        """A digest of every ``leader``-role member of every mesh this daemon
+        holds, as ``(mesh, session, local, created_at)``: what the wide pass
+        orders its candidates from. ``created_at`` is
+        :meth:`first_activated`'s key, so a leader re-created under the same
+        name changes the print. Members of other roles cannot change the
+        answer and are left out. Empty when the meshes cannot be listed or
+        read: such a print matches nothing (claunch-9hb8z.1).
+        """
+        lister = getattr(self.mesh, "list", None)
+        if lister is None:
+            return ""
+        try:
             rows = []
-            for mesh in meshes:
+            for mesh in lister():
                 mname = str(getattr(mesh, "name", "") or "")
                 for _, m in sorted(mesh.members.items()):
                     if LEADER not in m.roles:
@@ -752,59 +756,42 @@ class Router:
         return hashlib.sha1(json.dumps(rows).encode("utf-8")).hexdigest()
 
     def _from_record(self, rec: Optional[Dict[str, Any]], scope: str,
-                     chain: Sequence[str], repo: Optional[str],
-                     names: Sequence[str], tried: set,
-                     ) -> Optional[Tuple[Optional[str], Optional[Holder], str, str]]:
-        """The recorded answer of :meth:`leader`, when it still holds, else
-        None (claunch-9hb8z.1). It holds when:
+                     repo: Optional[str], names: Sequence[str], tried: set,
+                     ) -> Optional[Tuple[str, Holder, str]]:
+        """``(leader, holder, found_in)`` of the recorded wide answer, when it
+        still holds, else None (claunch-9hb8z.1). Asked only after the first
+        pass named nobody. It holds when:
 
         * the roster print it was found under is unchanged
           (:meth:`roster_print`) -- no leader added, removed, re-roled or
-          re-created in the meshes that answer reads;
-        * the leader is a ``leader``-role member of the mesh it was found in
-          (one of ``names`` for the first pass, ``found_in`` for the wide
-          one) and, for the first pass, passes :meth:`first_pass_refusal`
-          for *this* worker -- the record is shared by every worker of the
-          same mesh set;
-        * :meth:`merger` still names the recorded holder: a live session of
-          this daemon holding the role, whose run there is running or
-          waiting, declares a landing queue, and sits in ``repo``.
+          re-created in any mesh;
+        * the leader is not one the walk already asked (``tried``) and is a
+          local ``leader``-role member of ``found_in``, a mesh the worker is
+          not in -- the same candidates :meth:`wide` reads;
+        * :meth:`merger`, reading the role in ``found_in`` as the wide pass
+          does, still names the recorded holder: a live session of this
+          daemon whose run there is running or waiting, declares a landing
+          queue, and sits in ``repo``.
         """
         if not rec:
             return None
         lead = str(rec.get("leader") or "")
         found_in = str(rec.get("found_in") or "")
         held = rec.get("holder") or {}
-        if not lead or lead == scope or lead in tried:
+        if not lead or not found_in or lead == scope or lead in tried or found_in in names:
             return None
-        roster = self.roster_print(names, wide=bool(found_in))
+        roster = self.roster_print()
         if not roster or rec.get("roster") != roster:
             return None
-        if found_in:
-            if found_in in names:
-                return None
-            mesh = self.mesh.get(found_in)
-            if not any(m.session == lead and LEADER in m.roles
-                       and self.mesh.is_local_member(mesh, m)
-                       for m in mesh.members.values()):
-                return None
-        else:
-            seen = None
-            for mname in names:
-                mesh = self.mesh.get(mname)
-                for _, m in sorted(mesh.members.items()):
-                    if m.session == lead and LEADER in m.roles:
-                        seen = (mesh, m)
-                        break
-                if seen is not None:
-                    break
-            if seen is None or self.first_pass_refusal(scope, chain, tried, lead, *seen):
-                return None
-        holder, why = self.merger(lead, repo, scope, [],
-                                  role_in=found_in or None)
+        mesh = self.mesh.get(found_in)
+        if not any(m.session == lead and LEADER in m.roles
+                   and self.mesh.is_local_member(mesh, m)
+                   for m in mesh.members.values()):
+            return None
+        holder, _why = self.merger(lead, repo, scope, [], role_in=found_in)
         if holder is None or (holder.cwd, holder.run) != (held.get("cwd"), held.get("run")):
             return None
-        return lead, holder, "", found_in
+        return lead, holder, found_in
 
     def first_activated(self, leads: Sequence[str]) -> str:
         """The leader among ``leads`` that was activated first.

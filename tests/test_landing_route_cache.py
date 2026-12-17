@@ -198,21 +198,37 @@ def test_a_leader_recreated_under_the_same_name_invalidates_the_record(world):
     assert found.owner == "s29"
 
 
-def test_a_first_pass_record_is_checked_against_the_asking_worker(world):
-    """Two workers of one mesh set share the record; the sibling rule is read
-    for the one asking."""
+def test_a_first_pass_answer_is_not_recorded(world):
+    """A leader in the worker's own mesh is found by the first pass, which
+    runs every time; only the wide pass is recorded."""
     world.registry.meshes["own"].members["s29"] = _Member("s29", "leader")
     del world.registry.meshes["claunch"]
-    world.sessions["p"] = SimpleNamespace(exited=False, held_at=None, created_at="",
-                                          sdef=SimpleNamespace(parent="root"))
-    world.sessions["w2"] = SimpleNamespace(exited=False, held_at=None, created_at="",
-                                           sdef=SimpleNamespace(parent="p"))
-    world.registry.meshes["own"].members["w2"] = _Member("w2", "worker")
-    first = world.router().independent("/w", "w")
-    assert first.owner == "s29" and first.found_in == ""
-    second = world.router().independent("/w", "w2")
-    assert second.holder is None and not second.from_record
-    assert "neither a sibling nor a direct ancestor" in second.why
+    found = _ask(world)
+    assert found.owner == "s29" and found.found_in == "" and not found.from_record
+    assert world.wide_calls == 0
+    assert world.cache.keys() == []
+
+
+def test_the_first_pass_wins_over_a_wide_record(world):
+    """A sibling leader in the worker's own mesh whose queue stands up after
+    the wide answer was recorded takes the request; the roster did not
+    change, so only running the first pass first can see it."""
+    world.sessions["s7"] = SimpleNamespace(exited=False, held_at=None,
+                                           created_at="2026-02-01",
+                                           sdef=SimpleNamespace(parent=None))
+    world.registry.meshes["own"].members["s7"] = _Member("s7", "leader")
+    world.runs["s7"] = [("/lead", "s7@main", "done")]
+    first = _ask(world)
+    assert first.owner == "s29" and first.found_in == "claunch"
+    world.runs["s7"] = [("/lead", "s7@main", "running")]
+    own = _ask(world)
+    assert own.owner == "s7" and own.found_in == "" and not own.from_record
+    assert world.wide_calls == 1
+    assert len(world.cache.keys()) == 1  # the wide record stays
+    world.runs["s7"] = [("/lead", "s7@main", "done")]
+    back = _ask(world)
+    assert back.owner == "s29" and back.from_record
+    assert world.wide_calls == 1
 
 
 def test_the_record_survives_a_reload(world, tmp_path):
