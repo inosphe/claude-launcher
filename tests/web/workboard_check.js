@@ -525,4 +525,11 @@ const fallback = page.arrangeGroups(groupedRows, []);
 assert.deepStrictEqual(Array.from(fallback, s => s.kind), ['group', 'row']);
 assert.strictEqual(fallback[0].group.id, 'grp:abc');
 
+// ---- closed rows start collapsed -------------------------------------------
+assert.strictEqual(page.isClosedRow({ issue: { status: 'closed' } }), true);
+assert.strictEqual(page.isClosedRow({ issue: { status: 'open' } }), false);
+assert.strictEqual(page.isClosedRow({ issue: { status: 'in_progress' } }), false);
+assert.strictEqual(page.isClosedRow({ kind: 'session', issue: null }), false);
+assert.strictEqual(page.isClosedRow(null), false);
+
 console.log('workboard_check: ok');

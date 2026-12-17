@@ -15599,6 +15599,12 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .wb-standalone-tag { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; background: #21262d; color: #8b949e; }
 .wb-standalone-rows .wb-row:last-child { border-bottom: 0; }
 .wb-row.in-group { background: #0a0e14; }
+.wb-row-closed.collapsed { background: #0b0e13; }
+.wb-row-closed.collapsed .wb-epic { padding: 6px 10px; }
+.wb-row-closed.collapsed .wb-epic-title { color: #8b949e; }
+.wb-row-toggle { border: 1px solid #30363d; border-radius: 4px; background: #161b22; color: #8b949e; cursor: pointer; font-size: 10px; line-height: 1; padding: 2px 5px; margin-left: auto; }
+.wb-row-toggle:hover { border-color: #58a6ff; color: #58a6ff; }
+.wb-row-toggle.open { color: #c9d1d9; }
 .wb-row { border-bottom: 1px solid #21262d; }
 .wb-row:last-child { border-bottom: 0; }
 .wb-row:hover { background: #0f1520; }
