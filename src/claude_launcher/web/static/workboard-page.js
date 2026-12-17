@@ -1715,6 +1715,7 @@ globalThis.WorkboardPage = (() => {
       render();
     });
     head.appendChild(toggle);
+    head.appendChild(node("span", "wb-group-tag", "그룹"));
 
     const sessions = Array.isArray(group && group.sessions)
       ? group.sessions
@@ -1920,15 +1921,55 @@ globalThis.WorkboardPage = (() => {
       host.appendChild(node("div", "wb-empty",
         `현재 표시 기준에 맞는 행이 없습니다. 「전체」를 고르면 ${allRows.length}개 행을 모두 봅니다.`));
     }
-    const list = node("div", "wb-rows");
-    for (const section of arrangeGroups(visibleRows, (data && data.groups) || [])) {
-      if (section.kind === "group") {
-        list.appendChild(groupHead(section.group, section.rows, nowS));
-        if (collapsedGroups.has(section.group.id)) continue;
-        for (const row of section.rows) list.appendChild(rowView(row, nowS));
-      } else {
-        list.appendChild(rowView(section.row, nowS));
+    const arranged = arrangeGroups(visibleRows, (data && data.groups) || []);
+    const hasGroups = arranged.some((s) => s.kind === "group");
+    const list = node("div", "wb-rows" + (hasGroups ? " grouped" : ""));
+    if (!hasGroups) {
+      for (const part of arranged) list.appendChild(rowView(part.row, nowS));
+    } else {
+      let solo = [];
+      const flushSolo = () => {
+        if (!solo.length) return;
+        const box = node("section", "wb-standalone");
+        const sh = node("div", "wb-standalone-head");
+        sh.appendChild(node("span", "wb-standalone-tag", "단독 행"));
+        sh.appendChild(node("span", "wb-standalone-hint",
+          `그룹 없음 · ${solo.length}개`));
+        box.appendChild(sh);
+        const body = node("div", "wb-standalone-rows");
+        for (const row of solo) {
+          const el = rowView(row, nowS);
+          el.classList.add("standalone");
+          body.appendChild(el);
+        }
+        box.appendChild(body);
+        list.appendChild(box);
+        solo = [];
+      };
+      for (const part of arranged) {
+        if (part.kind === "group") {
+          flushSolo();
+          const gid = part.group && part.group.id || "";
+          const collapsed = collapsedGroups.has(gid);
+          const sec = node("section", "wb-group" + (collapsed ? " collapsed" : ""));
+          sec.dataset.group = gid;
+          sec.appendChild(groupHead(part.group, part.rows, nowS));
+          if (!collapsed) {
+            const body = node("div", "wb-group-rows");
+            for (const row of part.rows) {
+              const el = rowView(row, nowS);
+              el.classList.add("in-group");
+              el.dataset.group = gid;
+              body.appendChild(el);
+            }
+            sec.appendChild(body);
+          }
+          list.appendChild(sec);
+        } else {
+          solo.push(part.row);
+        }
       }
+      flushSolo();
     }
     if (list.childNodes.length) host.appendChild(list);
     /* Restore a canvas the user already scrolled; a canvas seen for the
