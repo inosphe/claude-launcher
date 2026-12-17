@@ -56,6 +56,7 @@ from .session import (
     STATUS_BUSY, DeadSession, Session, _utcnow, delivery_wake, lost_output_note,
     unlaunched,
 )
+from .dsh_acp_session import DshAcpSession
 
 #: Either a live session or the record left behind by one that ended.
 AnySession = Union[Session, DeadSession]
@@ -1026,8 +1027,17 @@ class SessionManager:
         if created_at is None:
             created_at = self._fresh_created_at()
         try:
-            session = Session(
-                harness_mod.normalize(sdef, restoring=restoring),
+            normalized = harness_mod.normalize(sdef, restoring=restoring)
+            entry = harness_registry.get(normalized.harness)
+            session_cls = (
+                DshAcpSession
+                if entry is not None
+                and entry.provider_adapter == dsh_provider.ADAPTER
+                and normalized.harness == "dsh-acp"
+                else Session
+            )
+            session = session_cls(
+                normalized,
                 idle_threshold=self.idle_threshold,
                 scrollback=self.scrollback,
                 created_at=created_at,

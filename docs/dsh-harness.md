@@ -8,9 +8,38 @@ share one provider projection and install path:
 - `dsh-tui` runs `dsh-tui` (`@deepseek-harness-tui/dsh-tui`), whose launcher
   delegates to `dsh --profile dsh-tui` for a terminal UI session.
 
-Both use API-key auth with `token_env: DEEPSEEK_API_KEY`. The session drivers
-are separate follow-up issues; this document covers the declaration, provider
-projection, install layout and the isolation facts measured so far.
+Both use API-key auth with `token_env: DEEPSEEK_API_KEY`. The `dsh-acp`
+session driver is implemented in `daemon/dsh_acp_session.py`; the `dsh-tui`
+PTY driver is a follow-up issue. This document covers the declaration,
+provider projection, install layout, the ACP driver and the isolation facts
+measured so far.
+
+## dsh-acp session driver
+
+`daemon/dsh_acp_session.py` runs one `dsh --profile acp` process per session
+and speaks newline-delimited JSON-RPC (Agent Client Protocol v1) over its
+stdin/stdout. The manager stages `DshAcpSession` for the `dsh-acp` harness;
+`start_async` performs `initialize`, then `session/new` (or `session/resume`
+when the definition already pins a conversation id) with the claunch stdio
+MCP server in `mcpServers`. The returned session id is stored on the
+definition as `conversation_id`, so the existing context-size reader and
+resume path find the session log.
+
+Supported: session prompt turns (queued one at a time), `session/cancel`,
+`session/close`, model and reasoning-effort selection through
+`session/set_config_option` (`select_model` / `select_effort`), and
+`session/request_permission` replies. Server `session/update` notifications
+are rendered as transcript text (`agent_message_chunk`, tool-call rows) and
+fed through the normal session log/screen path.
+
+Deliberately not supported by the ACP surface, and rejected or omitted with a
+reason rather than emulated: session fork, `session/load`, transcript replay,
+slash commands, plans/terminals, streamed provider deltas, and raw
+interactive terminal typing (the ACP driver is not a PTY). Permission asks
+are answered `cancelled` unless a caller sets an allow policy; the full-access
+profile preset projection (a later follow-up) decides whether tools still
+need an ask. The `session/resume` capability is used instead of
+`session/load` because dsh-acp advertises resume and not load.
 
 ## Provider projection
 
