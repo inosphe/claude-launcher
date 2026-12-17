@@ -27,7 +27,9 @@ macOS)에서 명령을 단발로 실행하는 기능이다. 이 문서가 프로
 | 실행 방식 | 단발 실행. 명령마다 job id를 매기고, 긴 명령은 job id로 출력을 이어 읽거나 중단한다. 대화형 셸(PTY)은 없다 |
 | Windows 기본 셸 | PowerShell. 호출마다 `shell`로 바꿀 수 있다 |
 | grant | 세션×터미널 단위. 기한은 승인할 때 고른다(1시간 / 세션 종료까지 / 무기한). 언제든 회수한다 |
-| 승인 주체 | 사용자만. 세션·워크플로가 선언한 요청의 승인·거절·회수는 403이다 |
+| 승인 주체 | 사용자만. 대시보드(웹 로그인 쿠키)에서만 승인·거절·회수한다. CLI 승인 명령은 요청을 보내지 않고 대시보드를 안내한다(d-approve-path) |
+| 슬롯 보호 | 표시만 한다(d-slot-block). 슬롯 안 cwd의 실행을 막지 않는다 |
+| grant의 주체 | 세션 이름에 묶는다(d-grant-life). 세션이 끝나면 exit hook이 「세션 종료까지」 grant와 열린 요청을 끝낸다 |
 | 헤더 줄 | 세션 터미널 패널 위 `#term-window` 바로 아래의 `#term-remote` |
 | 풀 대여 중 실행 | 허용한다. 결과와 헤더 줄에 「lease 중」을 표시한다. 기본 cwd는 슬롯 밖(원격 사용자 홈)이다 |
 | 실행 기록 | 명령·세션·터미널·종료 코드·시각과 출력 앞부분(2 KiB) |
@@ -63,7 +65,8 @@ relay 경로의 backend 이름은 `claunch-terminal-<이름>`이다(풀 워커�
 | `POST /terminal/job/{id}/output` | `data`(문자열) | `{cancel: bool}` |
 | `POST /terminal/job/{id}/done` | `exit_code`, `timed_out`, `error` | `{}` |
 
-등록은 사람이 `/api/terminals/{id}/approve`로 승인해야 끝난다(풀 워커와 같다).
+등록은 사람이 대시보드의 등록 알림 카드에서 승인해야 끝난다
+(`/api/terminals/{id}/approve`, 6절의 쿠키 규칙).
 
 ## 3. grant 상태
 
@@ -75,8 +78,13 @@ relay 경로의 backend 이름은 `claunch-terminal-<이름>`이다(풀 워커�
 - 요청은 세션×터미널마다 하나만 열린다. 같은 세션이 같은 터미널을 다시 요청하면
   열린 요청을 그대로 돌려준다. 이미 active grant가 있으면 그 grant를 돌려준다.
 - 기한: `1h`(승인 시각 + 3600초), `session`(세션이 종료되면 끝), `forever`.
+  `session`은 세션 매니저의 exit hook이 `TerminalHub.session_ended`를 불러 끝내고,
+  같은 순간 그 세션의 열린 요청을 `withdrawn`으로 바꾼다. 만료 시계도 세션이 살아
+  있는지 다시 확인한다.
 - 명령마다 데몬이 grant를 판정한다. grant가 없거나 끝났으면 403
-  `terminal_no_grant`이고 원격 PC로 보내지 않는다.
+  `terminal_no_grant`이고 원격 PC로 보내지 않는다. 원격 PC가 job을 가져가는
+  시점(`claim`)에 한 번 더 판정해서, 대기열에 있는 동안 grant가 끝난 job은
+  보내지 않고 `cancelled`로 끝낸다.
 - 회수·만료되면 그 세션이 그 터미널에 보낸 job 가운데 끝나지 않은 것을 중단한다.
 - 승인·거절·회수·만료는 요청한 세션의 터미널에 `[claunch terminal]` 블록으로 알린다.
 
@@ -99,7 +107,12 @@ timeout?, wait?}`를 보낸다.
   (`<런처 홈>/worker/slots`) 안이면 job에 `in_lease_slot: true`를 적는다. 실행은 막지
   않는다.
 - 같은 PC의 풀 워커가 대여(lease) 중이면 job과 헤더 줄에 `pool_lease_active: true`를
-  적는다. 판정은 heartbeat의 `pool_worker` 이름으로 데몬의 풀 등록부를 읽기만 한다.
+  적고, 화면과 CLI는 「pool lease in progress」(lease 중)로 표시한다. 판정은
+  heartbeat의 `pool_worker` 이름으로 데몬의 풀 등록부를 읽기만 한다. job의 값은
+  exec·claim·done 세 시점의 판정을 OR로 합친 것이다: 실행 중 한 번이라도 대여가
+  보였으면 `true`로 남는다.
+- PowerShell에는 명령을 `-EncodedCommand`(UTF-16LE의 base64)로 넘긴다. Windows
+  명령줄의 따옴표·백슬래시 규칙이 명령 내용을 바꾸지 않는다.
 
 ## 5. 출력의 비밀값 가리기
 
@@ -111,14 +124,27 @@ timeout?, wait?}`를 보낸다.
 - 원격 쪽은 자기 데몬 토큰과, 이름이 비밀값을 뜻하는 환경 변수의 값도 가린다.
 - 출력은 줄 단위로 모아 가린다(`terminal_redact.LineRedactor`). 줄 끝이 오지 않은
   나머지는 다음 조각과 합친 뒤 가리므로, 토큰이 조각 경계에 걸려도 가려진다. 줄 끝
-  없이 8 KiB가 쌓이면 그 지점까지 가려 보낸다.
+  없이 8 KiB가 쌓이면 앞부분을 가려 보내고, 마지막 256자 이상은 다음 조각을 위해
+  남긴다. 자르는 위치는 남길 부분 앞의 마지막 구분자(공백, `,;"'&`, 탭) 뒤이고,
+  `Bearer `·`Authorization: ` 같은 머리말이 값과 떨어지면 머리말 앞으로 옮긴다.
+  구분자가 없는 긴 줄(base64 덩어리 등)은 고정 위치에서 자르므로, 그 위치에 걸친
+  비밀값은 일부만 가려질 수 있다.
+- 명령 텍스트와 원격 쪽이 보낸 오류 문자열도 같은 규칙으로 가린 뒤 `state.json`,
+  감사 기록, job 응답에 남긴다. 원격 PC에는 세션이 보낸 원문을 그대로 보낸다.
 - 모든 비밀값을 잡지는 못한다. 가리기를 끄는 설정은 없다.
 
 ## 6. 사용자·세션 API
 
-사용자 라우트는 세션·워크플로를 선언한 요청을 403 `agent_refused`로 거절한다
-(`worker_pool`·`vm_api`와 같은 규칙. 선언은 증명이 아니다 — 같은 한계가 데몬 전체에
-있다, `daemon/actors.py`).
+사용자 라우트는 대시보드의 요청만 받는다(d-approve-path). 판정은
+`terminal_api.dashboard_refusal` 한 곳이다.
+
+- 웹 로그인 쿠키로 인증하지 않은 요청(공유 bearer 토큰)은 헤더와 관계없이 403
+  `dashboard_only`다. bearer 토큰은 모든 셸과 세션이 가지고 있으므로, 세션이
+  `CLAUNCH_SESSION`을 지운 셸에서 보낸 요청도 여기서 거절된다.
+- 쿠키 요청이라도 `X-Claunch-Actor`가 세션·워크플로를 선언하거나
+  `X-Claunch-Session`이 있으면 403 `agent_refused`다.
+- 그래서 `claunch terminal approve|reject|revoke|grant|deny|revoke-grant`는 데몬에
+  요청을 보내지 않고, 대시보드의 어느 자리에서 누르는지 안내한 뒤 1로 끝난다.
 
 | 누가 | 라우트 |
 |---|---|
@@ -126,7 +152,22 @@ timeout?, wait?}`를 보낸다.
 | 사용자 | `POST /api/terminals/{id}/{approve,reject,revoke}`(등록), `POST /api/terminal-requests/{id}/approve` `{expiry}`, `POST /api/terminal-requests/{id}/reject`, `POST /api/terminal-grants/{id}/revoke` |
 | 세션 | `POST /api/terminal-requests` `{session, terminal, reason}`, `POST /api/terminals/{id}/exec`, `GET /api/terminal-jobs/{id}`, `POST /api/terminal-jobs/{id}/cancel` |
 
-세션 라우트는 바디의 `session`이 선언된 세션과 같아야 한다.
+세션 라우트의 세션은 요청 헤더(`X-Claunch-Actor: agent:<이름>` 또는
+`X-Claunch-Session`)가 정한다. 바디·쿼리의 `session`은 그 값과 같은지만 확인하고
+(다르면 403 `session_mismatch`), 헤더가 없으면 바디에 이름이 있어도 403
+`session_only`다.
+
+### 남는 위험
+
+- 슬롯 보호는 표시만 한다(d-slot-block). 세션이 cwd를 풀 워커의 슬롯 안으로 주면
+  `in_lease_slot: true`가 붙을 뿐 명령은 실행되고, 측정 중인 체크아웃을 바꿀 수 있다.
+- grant는 세션 이름에 묶인다(d-grant-life). 「무기한」 grant는 세션이 끝나도 남으므로,
+  나중에 같은 이름으로 만든 세션이 그 grant를 그대로 이어받는다. 필요 없으면
+  대시보드에서 회수한다.
+- 세션 헤더도 선언이고 증명이 아니다. 세션은 자기 셸에서 다른 세션 이름을 헤더에
+  적어 보낼 수 있다(`daemon/actors.py`의 데몬 전체 한계). 승인은 쿠키를 요구하므로
+  이 한계로 grant를 새로 얻을 수는 없지만, 다른 세션이 이미 받은 grant로 명령을
+  실행할 수는 있다.
 
 ## 7. 기록
 

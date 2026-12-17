@@ -8,7 +8,10 @@ On the remote PC (no session involved):
     claunch terminal remove-daemon KEY
     claunch terminal run [--name NAME]         enrol, heartbeat, run jobs
 
-The person (refused in a managed session's shell):
+The person decides in the dashboard only (user decision d-approve-path): the
+daemon takes an enrolment verdict or a grant decision only from a request
+that carries the dashboard's login cookie. These verbs send nothing; they say
+where to click ('claunch web' opens the dashboard):
 
     claunch terminal list [--json]             terminals, requests and grants
     claunch terminal approve|reject|revoke TERMINAL_ID     a terminal's enrolment
@@ -50,13 +53,27 @@ def _client():
     return client
 
 
-def _user_only(what: str) -> bool:
-    session = os.environ.get("CLAUNCH_SESSION")
-    if not session:
-        return False
-    print(f"{what} is the user's to do, from a shell outside a session or the "
-          f"dashboard (this shell belongs to {session})", file=sys.stderr)
-    return True
+#: Where each person's verb is clicked in the dashboard.
+_DASHBOARD_PLACE = {
+    "approve": "the terminal's enrolment notice card",
+    "reject": "the terminal's enrolment notice card",
+    "revoke": "the terminals list",
+    "grant": "the requesting session's terminal line, or the notice card",
+    "deny": "the requesting session's terminal line, or the notice card",
+    "revoke-grant": "the session's terminal line",
+}
+
+
+def _dashboard_only(verb: str, target: str) -> int:
+    """A person's verb is the dashboard's (d-approve-path): say where, send nothing.
+
+    The daemon refuses these routes to every bearer request, so a shell --
+    a session's with CLAUNCH_SESSION unset included -- cannot decide them."""
+    place = _DASHBOARD_PLACE.get(verb, "the dashboard")
+    print(f"'claunch terminal {verb} {target}' is decided in the dashboard only: open it "
+          f"('claunch web') and use {place}. The daemon takes terminal approvals only "
+          f"from the dashboard's login, never from a shell.", file=sys.stderr)
+    return EXIT_REFUSED
 
 
 def _session() -> Optional[str]:
@@ -226,7 +243,7 @@ def _cmd_list(args) -> int:
         plat = t.get("platform") or {}
         flags = [t["status"], "online" if t.get("online") else "offline"]
         if t.get("pool_lease_active"):
-            flags.append("pool lease active")
+            flags.append("pool lease in progress")
         print(f"{t['terminal_id']}  {t['name']}  {plat.get('os', '?')}"
               f"{' (wsl)' if plat.get('wsl') else ''}  [{', '.join(flags)}]")
     for r in doc.get("requests") or []:
@@ -239,32 +256,20 @@ def _cmd_list(args) -> int:
     return 0
 
 
-def _person(args, verb: str, path: str, body: Optional[dict] = None) -> int:
-    if _user_only(f"claunch terminal {verb}"):
-        return EXIT_REFUSED
-    code, doc = _send("POST", path, body)
-    if doc is not None:
-        _print(doc)
-    return code
-
-
 def _cmd_terminal_verdict(args) -> int:
-    return _person(args, args.terminal_command,
-                   f"/api/terminals/{quote(args.terminal_id, safe='')}/{args.terminal_command}")
+    return _dashboard_only(args.terminal_command, args.terminal_id)
 
 
 def _cmd_grant(args) -> int:
-    return _person(args, "grant", f"/api/terminal-requests/{quote(args.request_id, safe='')}/approve",
-                   {"expiry": args.for_})
+    return _dashboard_only("grant", f"{args.request_id} --for {args.for_}")
 
 
 def _cmd_deny(args) -> int:
-    return _person(args, "deny", f"/api/terminal-requests/{quote(args.request_id, safe='')}/reject")
+    return _dashboard_only("deny", args.request_id)
 
 
 def _cmd_revoke_grant(args) -> int:
-    return _person(args, "revoke-grant",
-                   f"/api/terminal-grants/{quote(args.grant_id, safe='')}/revoke")
+    return _dashboard_only("revoke-grant", args.grant_id)
 
 
 # ---- a session ------------------------------------------------------------ #
@@ -276,7 +281,7 @@ def _show_job(job: dict) -> int:
         sys.stdout.write("\n")
     marks = []
     if job.get("pool_lease_active"):
-        marks.append("pool lease active on this PC")
+        marks.append("pool lease in progress on this PC")
     if job.get("in_lease_slot"):
         marks.append("cwd is inside a pool lease slot")
     tail = f" [{'; '.join(marks)}]" if marks else ""
@@ -374,18 +379,18 @@ def register(sub) -> None:
     ls.add_argument("--json", action="store_true")
     ls.set_defaults(func=_cmd_list)
     for verb in ("approve", "reject", "revoke"):
-        p = inner.add_parser(verb, help=f"(person) {verb} a terminal's enrolment")
+        p = inner.add_parser(verb, help=f"(person, dashboard only) {verb} a terminal's enrolment")
         p.add_argument("terminal_id")
         p.set_defaults(func=_cmd_terminal_verdict)
-    gr = inner.add_parser("grant", help="(person) approve a session's request for a terminal")
+    gr = inner.add_parser("grant", help="(person, dashboard only) approve a session's request for a terminal")
     gr.add_argument("request_id")
     gr.add_argument("--for", dest="for_", choices=EXPIRIES, required=True,
                     help="1h, until the session ends, or with no time limit")
     gr.set_defaults(func=_cmd_grant)
-    dn = inner.add_parser("deny", help="(person) reject a session's request for a terminal")
+    dn = inner.add_parser("deny", help="(person, dashboard only) reject a session's request for a terminal")
     dn.add_argument("request_id")
     dn.set_defaults(func=_cmd_deny)
-    rg = inner.add_parser("revoke-grant", help="(person) end a session's access to a terminal")
+    rg = inner.add_parser("revoke-grant", help="(person, dashboard only) end a session's access to a terminal")
     rg.add_argument("grant_id")
     rg.set_defaults(func=_cmd_revoke_grant)
 

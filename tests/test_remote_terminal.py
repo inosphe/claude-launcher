@@ -78,8 +78,10 @@ def test_line_redactor_masks_github_tokens_and_url_userinfo():
 def test_line_redactor_sends_a_long_line_without_newline():
     red = terminal_redact.LineRedactor(max_pending=100)
     assert red.feed("x" * 50) == ""
-    assert red.feed("y" * 60) == "x" * 50 + "y" * 60
-    assert red.flush() == ""
+    # Past the limit the line is sent but for a held tail (a quarter of the
+    # limit at most, KEEP_TAIL for the default one).
+    assert red.feed("y" * 60) == "x" * 50 + "y" * 35
+    assert red.flush() == "y" * 25
 
 
 def test_line_redactor_masks_given_secret_values():
@@ -296,6 +298,116 @@ def test_lease_and_slot_marks(tmp_path):
     assert rows[0]["kind"] == "grant" and rows[0]["pool_lease_active"]
 
 
+def test_claim_skips_a_job_whose_grant_ended_in_the_queue(tmp_path):
+    """Review 3: the grant is judged again when the terminal takes the job."""
+    clock = Clock()
+    hub = _hub(tmp_path, clock)
+    rec = _enrolled(hub)
+    _granted(hub, expiry="1h")
+
+    async def run():
+        jid = hub.exec("s1", "pc1", "hostname")["job_id"]
+        clock.now += 3601          # no expire() call between: claim must see it
+        return jid, await hub.claim(rec, 0)
+
+    jid, claimed = asyncio.run(run())
+    assert claimed is None
+    assert hub.jobs[jid]["state"] == "cancelled"
+
+
+def test_claim_skips_a_job_of_a_revoked_grant_left_in_the_queue(tmp_path):
+    hub = _hub(tmp_path)
+    rec = _enrolled(hub)
+    grant = _granted(hub)
+
+    async def run():
+        jid = hub.exec("s1", "pc1", "hostname")["job_id"]
+        hub.grants[grant["id"]]["state"] = "revoked"   # ended without cancelling the job
+        return jid, await hub.claim(rec, 0)
+
+    jid, claimed = asyncio.run(run())
+    assert claimed is None and hub.jobs[jid]["state"] == "cancelled"
+    assert "grant ended" in hub.jobs[jid]["error"]
+
+
+def test_command_and_remote_error_are_masked_where_kept(tmp_path):
+    """Review 6: the runner gets the command as written; the state file, the
+    audit log and the job view keep the masked text."""
+    hub = _hub(tmp_path)
+    rec = _enrolled(hub)
+    _granted(hub)
+    command = f"git push https://bot:{TOKEN}@github.com/x.git"
+
+    async def run():
+        jid = hub.exec("s1", "pc1", command)["job_id"]
+        claimed = await hub.claim(rec, 0)
+        hub.done(rec, jid, {"protocol": 1, "exit_code": None,
+                            "error": f"fatal: Authorization: Bearer {TOKEN}"})
+        return jid, claimed
+
+    jid, claimed = asyncio.run(run())
+    assert claimed["command"] == command
+    view = hub.job_view(jid)
+    assert TOKEN not in view["command"] and TOKEN not in view["error"]
+    assert TOKEN not in hub.state_path.read_text(encoding="utf-8")
+    assert TOKEN not in hub.audit_path.read_text(encoding="utf-8")
+
+
+def test_lease_mark_is_taken_again_when_the_job_runs_and_ends(tmp_path):
+    """Review 7: a lease that starts after exec still marks the job."""
+    lease = {"on": False}
+    hub = _hub(tmp_path, pool_lease=lambda name: lease["on"])
+    rec = _enrolled(hub)
+    hub.heartbeat(rec, {"protocol": 1, "pool_worker": "horde-uba-1"})
+    _granted(hub)
+
+    async def run():
+        jid = hub.exec("s1", "pc1", "x")["job_id"]
+        assert not hub.jobs[jid]["pool_lease_active"]
+        lease["on"] = True
+        await hub.claim(rec, 0)
+        assert hub.jobs[jid]["pool_lease_active"]
+        lease["on"] = False
+        hub.done(rec, jid, {"protocol": 1, "exit_code": 0})
+        return jid
+
+    jid = asyncio.run(run())
+    assert hub.jobs[jid]["pool_lease_active"] is True       # OR: once seen, kept
+
+
+def test_line_redactor_holds_a_tail_when_it_cuts_a_long_line():
+    """Review 5: a token near the forced cut is held and masked whole."""
+    red = terminal_redact.LineRedactor(max_pending=100)
+    filler = "x" * 95
+    out = red.feed(filler + " Bearer ") + red.feed(TOKEN + " more") + red.flush()
+    assert TOKEN not in out and TOKEN[:10] not in out
+    assert out.startswith(filler) and "***" in out
+
+
+def test_line_redactor_cut_keeps_the_lead_in_with_its_value():
+    red = terminal_redact.LineRedactor(max_pending=300)
+    head = "a " * 200
+    first = red.feed(head + "Authorization: Bearer ")
+    assert not first.endswith("Bearer ") and "Authorization" not in first
+    out = first + red.feed(TOKEN + "\n") + red.flush()
+    assert TOKEN not in out and out.endswith("***\n")
+
+
+def test_powershell_gets_an_encoded_command():
+    """Review 9: quotes and backslashes reach PowerShell unchanged."""
+    import base64
+
+    from claude_launcher.terminal_process import shell_argv
+
+    which = {"pwsh": None}.get
+    command = 'Write-Output "a\\"b" \'c\''
+    argv = shell_argv("powershell", command, os_name="windows", which=which)
+    assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    script = base64.b64decode(argv[4]).decode("utf-16-le")
+    assert script.endswith(command)
+    assert set(argv[4]) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+
 def test_in_slot_on_posix():
     assert terminal_hub.in_slot("/home/u/.claude-launcher/worker/slots/a", "/home/u/.claude-launcher/worker/slots", "linux")
     assert not terminal_hub.in_slot("/home/u/.claude-launcher/worker/slotsx", "/home/u/.claude-launcher/worker/slots", "linux")
@@ -363,7 +475,7 @@ def test_shell_argv_per_os():
 
     which = {"pwsh": None, "bash": "/bin/bash", "sh": "/bin/sh"}.get
     ps = shell_argv("powershell", "git lfs env", os_name="windows", which=which)
-    assert ps[0] == "powershell.exe" and ps[-1].endswith("git lfs env")
+    assert ps[0] == "powershell.exe" and ps[-2] == "-EncodedCommand"
     assert shell_argv("cmd", "ver", os_name="windows", which=which)[:4] == ["cmd.exe", "/d", "/s", "/c"]
     assert shell_argv("bash", "ls", os_name="linux", which=which) == ["/bin/bash", "-c", "ls"]
     with pytest.raises(RuntimeError):
@@ -384,8 +496,12 @@ def test_http_person_grants_and_session_runs(tmp_path):
         app = build_app(manager, "secret", started_at=time.monotonic())
         client = TestClient(TestServer(app))
         await client.start_server()
-        person = {"Authorization": "Bearer secret"}
-        agent = {**person, actors.HEADER: "agent:s1"}
+        app["cookie_sessions"].add("dash-cookie")
+        # The person decides in the dashboard only (d-approve-path): the login
+        # cookie, no actor header. The bearer token is every shell's.
+        person = {"Cookie": f"{app['cookie_name']}=dash-cookie"}
+        shell = {"Authorization": "Bearer secret"}
+        agent = {**shell, actors.HEADER: "agent:s1"}
         try:
             reg = await client.post("/terminal/register", json={
                 "protocol": 1, "name": "pc1", "platform": WIN, "version": "0.1",
@@ -393,8 +509,10 @@ def test_http_person_grants_and_session_runs(tmp_path):
             assert reg.status == 202
             tid = (await reg.json())["terminal_id"]
             resp = await client.post(f"/api/terminals/{tid}/approve", headers=agent)
-            assert resp.status == 403 and (await resp.json())["code"] == "agent_refused"
+            assert resp.status == 403 and (await resp.json())["code"] == "dashboard_only"
             assert (await client.post(f"/api/terminals/{tid}/approve")).status == 401
+            resp = await client.post(f"/api/terminals/{tid}/approve", headers=shell)
+            assert resp.status == 403 and (await resp.json())["code"] == "dashboard_only"
             assert (await client.post(f"/api/terminals/{tid}/approve", headers=person)).status == 200
             token = (await (await client.post("/terminal/register/status", json={
                 "protocol": 1, "terminal_id": tid, "enroll_secret": SECRET})).json())["token"]
@@ -407,7 +525,7 @@ def test_http_person_grants_and_session_runs(tmp_path):
                                      json={"session": "s1", "command": "hostname", "wait": 0})
             assert resp.status == 403 and (await resp.json())["code"] == "terminal_no_grant"
             # A person's shell is not a session.
-            resp = await client.post("/api/terminal-requests", headers=person, json={"terminal": "pc1"})
+            resp = await client.post("/api/terminal-requests", headers=shell, json={"terminal": "pc1"})
             assert resp.status == 403
             resp = await client.post("/api/terminal-requests", headers=agent,
                                      json={"session": "s2", "terminal": "pc1"})
@@ -416,7 +534,7 @@ def test_http_person_grants_and_session_runs(tmp_path):
                                      json={"session": "s1", "terminal": "pc1", "reason": "lfs"})
             assert resp.status == 202
             rid = (await resp.json())["request"]["id"]
-            view = await (await client.get("/api/sessions/s1/terminal", headers=person)).json()
+            view = await (await client.get("/api/sessions/s1/terminal", headers=shell)).json()
             assert [r["kind"] for r in view["rows"]] == ["request"]
             # A session never grants: not its own request, not another's.
             resp = await client.post(f"/api/terminal-requests/{rid}/approve", headers=agent,
@@ -443,7 +561,7 @@ def test_http_person_grants_and_session_runs(tmp_path):
             assert job["state"] == "done" and job["exit_code"] == 0
             assert "HOST" in job["output"] and TOKEN not in job["output"]
             # Another session cannot read it.
-            other = {**person, actors.HEADER: "agent:s2"}
+            other = {**shell, actors.HEADER: "agent:s2"}
             resp = await client.get(f"/api/terminal-jobs/{job['job_id']}?session=s2", headers=other)
             assert resp.status == 403
             # Revoked: refused again.
@@ -458,15 +576,160 @@ def test_http_person_grants_and_session_runs(tmp_path):
     asyncio.run(run())
 
 
+def test_http_only_the_dashboard_decides_and_headers_name_the_session(tmp_path):
+    """Review 1-2 (claunch-supqt): a session cannot approve its own request by
+    any header it can send, and a body ``session`` never makes a request that
+    session's."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        app["cookie_sessions"].add("dash-cookie")
+        cookie = {"Cookie": f"{app['cookie_name']}=dash-cookie"}
+        bearer = {"Authorization": "Bearer secret"}
+        hub = app["terminal_hub"]
+        try:
+            rec = _enrolled(hub)
+            rid = hub.request_access("s1", "pc1", "lfs")["request"]["id"]
+            approve = f"/api/terminal-requests/{rid}/approve"
+            refused = (
+                (bearer, "dashboard_only"),                                  # env -u CLAUNCH_SESSION
+                ({**bearer, actors.SESSION_HEADER: "s1"}, "dashboard_only"),  # session header only
+                ({**bearer, actors.HEADER: "user"}, "dashboard_only"),
+                ({**cookie, actors.SESSION_HEADER: "s1"}, "agent_refused"),
+                ({**cookie, actors.HEADER: "agent:s1"}, "agent_refused"),
+            )
+            for headers, code in refused:
+                resp = await client.post(approve, headers=headers, json={"expiry": "1h"})
+                assert resp.status == 403, headers
+                assert (await resp.json())["code"] == code, headers
+            assert hub.requests[rid]["status"] == "pending"
+            resp = await client.post(f"/api/terminals/{rec['terminal_id']}/revoke", headers=bearer)
+            assert resp.status == 403
+
+            # A body session alone is no session.
+            resp = await client.post("/api/terminal-requests", headers=bearer,
+                                     json={"session": "s1", "terminal": "pc1"})
+            assert resp.status == 403 and (await resp.json())["code"] == "session_only"
+            resp = await client.post(approve, headers=cookie, json={"expiry": "1h"})
+            assert resp.status == 200
+            resp = await client.post(f"/api/terminals/{rec['terminal_id']}/exec", headers=bearer,
+                                     json={"session": "s1", "command": "hostname", "wait": 0})
+            assert resp.status == 403 and (await resp.json())["code"] == "session_only"
+            assert hub.jobs == {}
+            # The session header names it; a body naming another is refused.
+            s1 = {**bearer, actors.SESSION_HEADER: "s1"}
+            resp = await client.post(f"/api/terminals/{rec['terminal_id']}/exec", headers=s1,
+                                     json={"command": "hostname", "wait": 0})
+            assert resp.status == 200
+            jid = (await resp.json())["job"]["job_id"]
+            resp = await client.get(f"/api/terminal-jobs/{jid}?session=s1", headers=bearer)
+            assert resp.status == 403
+            resp = await client.get(f"/api/terminal-jobs/{jid}?session=s1",
+                                    headers={**bearer, actors.SESSION_HEADER: "s2"})
+            assert resp.status == 403
+            assert (await client.get(f"/api/terminal-jobs/{jid}", headers=s1)).status == 200
+
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_http_poll_with_a_bad_wait_is_400(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        hub = app["terminal_hub"]
+        try:
+            tid = hub.register({"protocol": 1, "name": "pc1", "platform": dict(WIN),
+                                "version": "0.1", "enroll_secret": SECRET})["terminal_id"]
+            hub.approve_terminal(tid)
+            token = hub.register_status({"protocol": 1, "terminal_id": tid,
+                                         "enroll_secret": SECRET})["token"]
+            resp = await client.post("/terminal/poll", headers={"Authorization": f"Bearer {token}"},
+                                     json={"protocol": 1, "wait": "soon"})
+            assert resp.status == 400 and (await resp.json())["code"] == "bad_request"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_exit_hook_ends_session_grants_and_keeps_forever(tmp_path):
+    """Review 8 / d-grant-life: the exit hook calls session_ended -- an
+    "until the session ends" grant and a pending request end with it; a
+    "forever" grant stays bound to the name."""
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import terminal_api
+
+    told = Told()
+    hub = _hub(tmp_path, notify=told, session_alive=lambda n: True)
+    _enrolled(hub)
+    _enrolled(hub, name="pc2")
+    ending = _granted(hub, session="s1", expiry="session")
+    kept = _granted(hub, session="s1", expiry="forever", name="pc2")
+    rid = hub.request_access("s2", "pc1")["request"]["id"]
+    pending = _hub_request_pending(hub, "s1")
+    queued = hub.exec("s1", "pc1", "whoami")["job_id"]
+
+    hook = terminal_api.exit_hook({"terminal_hub": hub})
+    hook(SimpleNamespace(sdef=SimpleNamespace(name="s1")))
+    assert hub.grants[ending["id"]]["state"] == "expired"
+    assert hub.grants[ending["id"]]["ended_reason"] == "the session ended"
+    assert hub.grants[kept["id"]]["state"] == "active"
+    assert hub.jobs[queued]["state"] == "cancelled"
+    assert hub.requests[rid]["status"] == "pending"          # another session's
+    assert hub.requests[pending]["status"] == "withdrawn"
+    # A session that runs again under the name keeps the forever grant only.
+    with pytest.raises(TerminalError):
+        hub.exec("s1", "pc1", "whoami")
+    assert hub.exec("s1", "pc2", "whoami")["state"] == "queued"
+
+
+def _hub_request_pending(hub, session):
+    """A pending request of ``session`` on a terminal it has no grant on."""
+    hub.register({"protocol": 1, "name": "pc3", "platform": dict(WIN),
+                  "version": "0.1", "enroll_secret": SECRET})
+    tid = next(t for t, r in hub.terminals.items() if r["name"] == "pc3")
+    hub.approve_terminal(tid)
+    return hub.request_access(session, "pc3")["request"]["id"]
+
+
 # ---- CLI ----------------------------------------------------------------- #
 
-def test_cli_person_verbs_refused_in_a_session_shell(monkeypatch, capsys):
-    from claude_launcher import cli
+@pytest.mark.parametrize("session", ["s1", None])
+def test_cli_person_verbs_point_to_the_dashboard_and_send_nothing(monkeypatch, capsys, session):
+    """d-approve-path: no CLI verb decides -- in a session's shell or outside
+    one (``env -u CLAUNCH_SESSION``), nothing is sent to the daemon."""
+    from claude_launcher import cli, cli_terminal
 
-    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
-    assert cli.main(["terminal", "grant", "tr-1", "--for", "1h"]) == 1
-    assert "user's to do" in capsys.readouterr().err
-    assert cli.main(["terminal", "revoke-grant", "tg-1"]) == 1
+    if session:
+        monkeypatch.setenv("CLAUNCH_SESSION", session)
+    else:
+        monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    sent = []
+    monkeypatch.setattr(cli_terminal, "_send", lambda *a, **k: sent.append(a) or (0, {}))
+    for argv in (["grant", "tr-1", "--for", "1h"], ["deny", "tr-1"], ["revoke-grant", "tg-1"],
+                 ["approve", "tm-1"], ["reject", "tm-1"], ["revoke", "tm-1"]):
+        assert cli.main(["terminal", *argv]) == 1, argv
+        assert "dashboard only" in capsys.readouterr().err
+    assert sent == []
 
 
 def test_cli_add_daemon_writes_the_terminal_config(monkeypatch, capsys):

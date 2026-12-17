@@ -21,9 +21,19 @@ from .log_redact import MASK, Redactor
 
 _GITHUB = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
 
-#: An unfinished line longer than this is masked and sent as it is: a
+#: An unfinished line longer than this is masked and sent in part: a
 #: command that prints no newline must not hold its output forever.
 MAX_PENDING = 8 * 1024
+#: How much of such a line stays held for the next chunk, so a credential
+#: near the cut is masked whole once the rest of it arrives.
+KEEP_TAIL = 256
+#: Where a long line may be cut: after a separator, so a credential is not
+#: split between the part sent and the part held.
+_SEPARATORS = " \t,;\"'&"
+#: A lead-in whose value follows it (``Authorization: Bearer <token>``): a cut
+#: right after one would send the name without the value it masks.
+_LEAD_IN = re.compile(r"(?i)(?:\bauthorization\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?"
+                      r"|\b(?:bearer|basic|token)\s+)$")
 
 
 def redact(text: str, redactor: Optional[Redactor] = None) -> str:
@@ -60,10 +70,29 @@ class LineRedactor:
             if len(text) <= self._max:
                 self._pending = text
                 return ""
-            cut = len(text) - 1
+            cut = _long_cut(text, min(KEEP_TAIL, self._max // 4)) - 1
         done, self._pending = text[:cut + 1], text[cut + 1:]
         return redact(done, self._redactor)
 
     def flush(self) -> str:
         rest, self._pending = self._pending, ""
         return redact(rest, self._redactor)
+
+
+def _long_cut(text: str, keep: int = KEEP_TAIL) -> int:
+    """Where to cut a line with no line end that grew past the limit: the
+    length of the part to send now.
+
+    At least ``keep`` characters (:data:`KEEP_TAIL` for the default limit) stay held; the cut moves back to
+    the last separator before that point and then before a lead-in such as
+    ``Bearer`` that it would part from its value. A line with no separator
+    at all (a long base64 blob) is cut at the fixed point -- a credential
+    that crosses it there is masked only in part (docs/remote-terminal.md
+    section 5)."""
+    limit = max(1, len(text) - keep)
+    sep = max(text.rfind(ch, 0, limit) for ch in _SEPARATORS)
+    cut = sep + 1 if sep >= 0 else limit
+    lead = _LEAD_IN.search(text, 0, cut)
+    if lead is not None and lead.start() > 0:
+        cut = lead.start()
+    return cut

@@ -17,6 +17,7 @@ not changed.
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import logging
 import os
@@ -65,7 +66,12 @@ def shell_argv(shell: str, command: str, *, os_name: Optional[str] = None,
         exe = which("pwsh") or ("powershell.exe" if shell == "powershell" and windows else None)
         if exe is None:
             raise RuntimeError(f"{shell} is not installed on this machine")
-        return [exe, "-NoProfile", "-NonInteractive", "-Command", _PS_PRELUDE + command]
+        # -EncodedCommand (base64 of UTF-16LE) and not -Command: the script
+        # reaches PowerShell as one opaque word, so no quoting rule of the
+        # Windows command line (list2cmdline's backslash-quote, which
+        # PowerShell reads differently) can change what runs (review 9).
+        script = base64.b64encode((_PS_PRELUDE + command).encode("utf-16-le")).decode("ascii")
+        return [exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", script]
     if shell == "cmd":
         return ["cmd.exe", "/d", "/s", "/c", "chcp 65001 >nul & " + command]
     exe = which(shell)

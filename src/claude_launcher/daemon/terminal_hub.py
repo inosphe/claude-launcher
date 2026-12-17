@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from .. import atomic
-from ..terminal_redact import LineRedactor
+from ..terminal_redact import LineRedactor, redact
 
 log = logging.getLogger(__name__)
 
@@ -159,6 +159,10 @@ class TerminalHub:
         self._wake: Dict[str, asyncio.Event] = {}
         self._job_events: Dict[str, asyncio.Event] = {}
         self._redactors: Dict[str, LineRedactor] = {}
+        #: The command as the session wrote it, until the terminal takes the
+        #: job. Only the masked text is stored (state, audit, views); a
+        #: queued job does not outlive a restart, so this needs no disk.
+        self._commands: Dict[str, str] = {}
         self._load()
 
     # ---- persistence ---------------------------------------------------- #
@@ -608,7 +612,7 @@ class TerminalHub:
         cwd = str(cwd) if cwd else None
         jid = "tj-" + secrets.token_hex(5)
         now = self.clock()
-        job = {"job_id": jid, "session": session, "terminal_id": tid, "command": command,
+        job = {"job_id": jid, "session": session, "terminal_id": tid, "command": redact(command),
                "shell": shell, "cwd": cwd, "timeout": limit, "state": "queued",
                "created": now, "started": None, "ended": None, "exit_code": None,
                "error": None, "output_bytes": 0, "dropped_bytes": 0, "cancel": False,
@@ -616,6 +620,7 @@ class TerminalHub:
                "pool_lease_active": self.lease_active(rec)}
         self.jobs[jid] = job
         self._queues.setdefault(tid, []).append(jid)
+        self._commands[jid] = command
         self._redactors[jid] = LineRedactor()
         self._save()
         self._wake_for(tid).set()
@@ -628,19 +633,31 @@ class TerminalHub:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait
         while True:
+            # A grant may have ended while the job waited in the queue: the
+            # judgement made at exec time is taken again here, so nothing
+            # runs on a grant that is over (review 3).
+            self.expire()
             queue = self._queues.get(tid) or []
             while queue:
                 jid = queue.pop(0)
                 job = self.jobs.get(jid)
                 if job is None or job.get("state") != "queued":
+                    self._commands.pop(jid, None)
+                    continue
+                if self.active_grant(job["session"], tid) is None:
+                    self._finish(job, "cancelled",
+                                 error="the grant ended before the terminal took the job")
                     continue
                 job["state"] = "running"
                 job["started"] = self.clock()
+                job["pool_lease_active"] = bool(job.get("pool_lease_active")) or \
+                    self.lease_active(self.terminals.get(tid) or rec)
                 self._save()
                 self._job_event(jid).set()
                 self._job_events.pop(jid, None)
-                return {"job_id": jid, "command": job["command"], "shell": job["shell"],
-                        "cwd": job["cwd"], "timeout": job["timeout"]}
+                command = self._commands.pop(jid, None)
+                return {"job_id": jid, "command": job["command"] if command is None else command,
+                        "shell": job["shell"], "cwd": job["cwd"], "timeout": job["timeout"]}
             left = deadline - loop.time()
             if left <= 0:
                 return None
@@ -699,11 +716,15 @@ class TerminalHub:
             state = "failed"
         else:
             state = "done"
-        self._finish(job, state, exit_code=code, error=str(body.get("error") or "")[:2000] or None)
+        job["pool_lease_active"] = bool(job.get("pool_lease_active")) or \
+            self.lease_active(self.terminals.get(job["terminal_id"]) or rec)
+        self._finish(job, state, exit_code=code,
+                     error=redact(str(body.get("error") or ""))[:2000] or None)
         return {}
 
     def _finish(self, job: dict, state: str, *, exit_code: Optional[int] = None,
                 error: Optional[str] = None) -> None:
+        self._commands.pop(job["job_id"], None)
         red = self._redactors.pop(job["job_id"], None)
         if red is not None:
             self._append(job, red.flush())

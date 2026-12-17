@@ -29380,7 +29380,7 @@ function renderTermRemote(v) {
     line.appendChild(el("span", "tr-head", `terminal ${r.terminal || r.terminal_id}`));
     line.appendChild(el("span", "tr-facts", termRemoteFacts(r).join(" · ")));
     if (r.kind === "grant" && r.pool_lease_active) {
-      const lease = el("span", "tr-lease", "pool lease active");
+      const lease = el("span", "tr-lease", "pool lease in progress");
       lease.title = "this PC's pool worker is running a test lease: commands share its CPU and disk";
       line.appendChild(lease);
     }

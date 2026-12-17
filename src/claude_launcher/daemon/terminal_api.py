@@ -5,13 +5,18 @@ Three kinds of caller:
 
 * the remote PC's ``claunch terminal run`` -- ``/terminal/*``, with the
   terminal token (the two enrolment routes without it);
-* a person -- the enrolment verdicts and the grant decisions. A request that
-  declares a session or a workflow (``daemon/actors.py``) is refused 403
-  ``agent_refused``: a session never grants itself or another session a
-  terminal. The declaration is not proof, the limit every route of this
-  daemon shares (claunch-actor-declared-not-proven-vs48);
-* a session -- asking for a terminal and running commands there. The body's
-  (or query's) ``session`` must be the session the request declares.
+* a person -- the enrolment verdicts and the grant decisions. These are taken
+  only from the dashboard: a request that authenticated with the login
+  cookie and declares no actor (user decision d-approve-path). A bearer
+  request -- the shared token every shell and session holds -- is refused
+  403 ``dashboard_only`` whatever header it carries, so a session cannot
+  grant itself a terminal by dropping ``CLAUNCH_SESSION`` from its shell;
+  a cookie request that still declares a session or a workflow
+  (``daemon/actors.py``) is refused 403 ``agent_refused``;
+* a session -- asking for a terminal and running commands there. The session
+  is the one the request's headers declare (``X-Claunch-Actor`` or
+  ``X-Claunch-Session``); a body or query ``session`` only has to match it,
+  and without a declaring header the request is refused 403.
 """
 
 from __future__ import annotations
@@ -81,11 +86,51 @@ def pool_lease(app):
     return leased
 
 
+def dashboard_refusal(request, what: str) -> Optional[TerminalError]:
+    """Why a person's route refuses this request, or None (d-approve-path).
+
+    Only the dashboard decides: the request authenticated with the login
+    cookie (the auth middleware records it, ``actors.AUTH_VIA_KEY``) and
+    names no session or workflow. A bearer request is refused even when it
+    declares nothing -- the token is shared with every session's shell, and
+    a shell that unsets ``CLAUNCH_SESSION`` sends no header at all."""
+    if actors._auth_via(request) != actors.AUTH_COOKIE:
+        return TerminalError(403, "dashboard_only",
+                             f"{what} only from the dashboard: open the session's terminal "
+                             "line or the notice card there")
+    headers = getattr(request, "headers", None) or {}
+    if headers.get(actors.SESSION_HEADER) or \
+            actors.from_request(request).get("kind") in (actors.AGENT, actors.CFLOW):
+        return TerminalError(403, "agent_refused", f"{what} by a person, not by a session")
+    return None
+
+
+def declared_session(request) -> Optional[str]:
+    """The session a request's headers declare, or None.
+
+    The body is not read here: a body ``session`` names whose request it is
+    and must match, but cannot make a request that session's."""
+    actor = actors.for_request(request, None)
+    if actor.get("kind") != actors.AGENT:
+        return None
+    return actor.get("name") or None
+
+
 def exit_hook(app):
+    """End the ended session's \"until the session ends\" grants and withdraw
+    its pending requests (d-grant-life: grants stay bound to the name, so a
+    \"forever\" grant outlives the session)."""
     def hook(session) -> None:
         hub = app.get("terminal_hub")
-        if hub is not None:
+        if hub is None:
+            return
+        name = getattr(getattr(session, "sdef", None), "name", None) or getattr(session, "name", None)
+        try:
+            if name:
+                hub.session_ended(str(name))
             hub.expire()
+        except Exception:  # noqa: BLE001 -- an exit hook never fails the exit
+            log.exception("terminal hub: ending %s's grants failed", name)
     return hook
 
 
@@ -112,8 +157,9 @@ def install(app, router, *, hub: Optional[TerminalHub] = None, notify=None,
 
     def person(fn, what: str):
         async def handler(request):
-            if actors.from_request(request).get("kind") in (actors.AGENT, actors.CFLOW):
-                return _error(TerminalError(403, "agent_refused", f"{what} by a person, not by a session"))
+            refusal = dashboard_refusal(request, what)
+            if refusal is not None:
+                return _error(refusal)
             try:
                 body = await _body(request)
                 status, payload = await fn(request, body)
@@ -127,11 +173,12 @@ def install(app, router, *, hub: Optional[TerminalHub] = None, notify=None,
             try:
                 body = await _body(request) if request.method == "POST" else {}
                 named = str(body.get("session") or request.query.get("session") or "").strip()
-                actor = actors.for_request(request, {"session": named} if named else None)
-                who = actor.get("name") if actor.get("kind") == actors.AGENT else None
+                who = declared_session(request)
                 if not who:
                     raise TerminalError(403, "session_only",
-                                        "this route is a session's: send it from inside a managed session")
+                                        "this route is a session's: send it from inside a managed "
+                                        "session (the X-Claunch-Actor or X-Claunch-Session header "
+                                        "names it; a body or query session alone does not)")
                 if named and named != who:
                     raise TerminalError(403, "session_mismatch",
                                         f"the body names {named} but the request is {who}'s")
@@ -153,7 +200,11 @@ def install(app, router, *, hub: Optional[TerminalHub] = None, notify=None,
         return 200, hub.heartbeat(rec, body)
 
     async def h_poll(request, rec, body):
-        job = await hub.claim(rec, float(body.get("wait") or MAX_WAIT))
+        try:
+            wait = float(body.get("wait") or MAX_WAIT)
+        except (TypeError, ValueError):
+            raise TerminalError(400, "bad_request", "wait must be a number of seconds") from None
+        job = await hub.claim(rec, wait)
         return None if job is None else (200, {"job": job})
 
     async def h_output(request, rec, body):
