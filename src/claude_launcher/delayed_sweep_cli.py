@@ -345,6 +345,16 @@ def main(argv=None):
             p.add_argument("--command")
             p.add_argument("--tool", type=Path,
                            help="the sweep module the job runs; default: <repo>/tools/sweep.py")
+            p.add_argument("--kind", choices=("sweep", "command"), default="sweep",
+                           help="command: run --command in a checkout of the merge and take "
+                                "its exit code as the verdict (0 passed, else failed); no "
+                                "sweep script, never skipped (claunch-8nhve)")
+            p.add_argument("--timeout", type=int, default=0,
+                           help="--kind command: seconds before the command is ended and "
+                                "the job fails (default 4 h)")
+            p.add_argument("--checkout", default="",
+                           help="--kind command: a long-lived checkout to run in, detached "
+                                "at the merge (default: a temporary worktree of the merge)")
         if action in ("repair", "release"):
             p.add_argument("--job", required=True)
         if action == "release":
@@ -402,7 +412,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         queue = Queue(database)
-        if args.action == "enqueue":
+        if args.action == "enqueue" and args.kind == "command":
+            result = queue.enqueue_command(args.repo, args.merge, args.issue, args.owner or "",
+                                           args.command, timeout=args.timeout,
+                                           checkout=args.checkout)
+        elif args.action == "enqueue":
+            if args.timeout or args.checkout:
+                raise ValueError("--timeout and --checkout are for --kind command")
             result = queue.enqueue(args.repo, args.merge, args.issue, args.owner or "",
                                    sweep_tool(args.repo, args.tool), args.command)
             if result.get("tool_warning"):

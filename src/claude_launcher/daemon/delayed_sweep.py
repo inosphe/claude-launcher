@@ -7,9 +7,10 @@ import json
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 
-from ..delayed_sweep import (BATCH_SETTLE, BATCH_SIZE, NOTIFIED, Queue,
+from ..delayed_sweep import (BATCH_SETTLE, BATCH_SIZE, KIND_COMMAND, NOTIFIED, Queue,
                            auto_unbatch_policy, queue_policy)
 from .. import config, git_identity, store, test_window
 from . import instance_manifest, paths, pools
@@ -135,6 +136,34 @@ def suspect_lines(queue, job):
         text += ("merged after the failed SHA (not measured, not suspects; a revert may "
                  "have to carry them):\n" + "\n".join(later) + "\n")
     return text
+
+
+def command_notice(job):
+    """The result block of a ``command`` job (claunch-8nhve): the commit, the
+    command and its log, and how a failure is let go of. Only failed and
+    stuck command jobs are told; a pass is recorded with ``notified=1``."""
+    detail = str(job.get("detail") or "")
+    lines = [l for l in detail.splitlines() if l.strip()]
+    out = ("---\n# claunch delayed-sweep: deferred command result -- machine-generated\n"
+           f"job: {job['id']}\nkind: command\nrepo: {job['repo']}\n"
+           f"sha: {job['sha']}\nissue: {job['issue']}\nstatus: {job['status']}\n"
+           f"command: {job['command']}\nlog: {job['receipt'] or '-'}\n"
+           + (f"checkout: {job['checkout']}\n" if job.get("checkout") else "")
+           + (f"detail: {_one_line(lines[0])}\n" if lines else ""))
+    if job["status"] == "failed":
+        out += ("protocol: the deferred command failed on this merge; the board has a "
+                "DEFERRED FAILED record on the issue. Where the epic holds merges "
+                "(hold_merges), 'claunch milestone integrate' refuses new merges on this "
+                f"branch except one given '--fixes {job['id']}' until a later merge's "
+                "command passes, or a person clears it: 'claunch milestone deferred-clear "
+                f"<spec> --job {job['id']} --by <user> --why ...'. Read the log first: the "
+                "failure may be the build machine's, not the merge's.\n---")
+    else:
+        out += ("protocol: the job ran out of retries without running its command to an "
+                "end: fix what the detail names, then 'claunch delayed-sweep requeue "
+                f"--job {job['id']}', or 'cancel --job {job['id']} --reason ...'. A stuck "
+                "job holds no merge.\n---")
+    return out
 
 
 def batch_policy(cfg=None):
@@ -301,6 +330,38 @@ class Clock:
             if delivered:
                 await pools.background(queue.browser_notified_mark, job["id"])
 
+    async def notify_dirty(self, queue):
+        """Tell a command job's owner, once per wait, that its checkout has
+        had uncommitted changes for DIRTY_NOTICE_AFTER (claunch-8nhve)."""
+        origin_base = str(paths.base_home().resolve())
+        for job in await pools.background(queue.dirty_overdue):
+            try:
+                origin = json.loads(job["origin"])
+            except (TypeError, ValueError):
+                continue
+            if (origin.get("instance") != paths.instance()
+                    or origin.get("base") != origin_base):
+                continue
+            try:
+                session = self.manager.get(job["owner"])
+            except KeyError:
+                continue
+            if session.exited and not getattr(session, "held_at", None):
+                continue
+            minutes = int((time.time() - job["dirty_since"]) // 60)
+            notice = ("---\n# claunch delayed-sweep: checkout dirty -- machine-generated\n"
+                      f"job: {job['id']}\nrepo: {job['repo']}\nsha: {job['sha']}\n"
+                      f"command: {job['command']}\ncheckout: {job['checkout']}\n"
+                      f"waiting: {minutes} min\n"
+                      "protocol: the deferred command does not run while its checkout has "
+                      "uncommitted changes, and nothing here touches them. Commit, stash or "
+                      "discard them in that checkout and the job runs on its next try. "
+                      "This notice is sent once per wait.\n---")
+            with delivery_wake("notice"):
+                delivered = await session.deliver(notice)
+            if delivered:
+                await pools.background(queue.dirty_notified_mark, job["id"])
+
     @staticmethod
     def _unbatch_note(job, auto_unbatch, released):
         """The notice line about a failed batch tip's covered merges."""
@@ -378,7 +439,8 @@ class Clock:
                 session = self.manager.get(job["owner"])
                 if session.exited and not getattr(session, "held_at", None):
                     continue
-                notice = ("---\n# claunch delayed-sweep: result -- machine-generated\n"
+                notice = (command_notice(job) if job.get("kind") == KIND_COMMAND else (
+                          "---\n# claunch delayed-sweep: result -- machine-generated\n"
                           f"job: {job['id']}\nrepo: {job['repo']}\n"
                           f"sha: {job['sha']}\nstatus: {job['status']}\n"
                           f"receipt: {job['receipt']}\n"
@@ -395,7 +457,7 @@ class Clock:
                              "the detail names, then 'claunch delayed-sweep requeue "
                              "--job <id>', or 'cancel --job <id> --reason ...'. "
                              if job["status"] == "stuck" else "")
-                          + "Live deployment is separate.\n---")
+                          + "Live deployment is separate.\n---"))
                 with delivery_wake("notice"):
                     delivered = await session.deliver(notice)
                 if delivered:
@@ -403,6 +465,7 @@ class Clock:
             except KeyError:
                 pass
         await self.notify_browser(queue)
+        await self.notify_dirty(queue)
         policy = (self.policy or batch_policy(cfg)) if self.batch else None
         if policy:
             await pools.background(queue.dispatch, *policy)
