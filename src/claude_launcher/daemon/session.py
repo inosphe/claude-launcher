@@ -2717,6 +2717,8 @@ class Session(_StateNotified):
         the composer guard of :meth:`_deliver`, and it refuses (False) rather
         than waits when a line is being typed: the caller tries again later.
         """
+        if not text.startswith("/") or "\n" in text or "\r" in text:
+            raise ValueError("expected a single-line slash command")
         if self.exited or getattr(self, "held_at", None):
             return False
         await _wait_for_opening(self)

@@ -422,3 +422,14 @@ def test_restart_route_sets_and_drops_the_range(home, tmp_path, monkeypatch):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_deliver_command_refuses_anything_but_one_slash_line():
+    import asyncio
+
+    from claude_launcher.daemon.session import Session
+
+    fake = _NS(exited=False, held_at=None)
+    for bad in ("compact", "/compact\nmore", "/compact\r"):
+        with pytest.raises(ValueError):
+            asyncio.run(Session.deliver_command(fake, bad))
