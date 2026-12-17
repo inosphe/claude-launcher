@@ -79,8 +79,8 @@ def push_mismatch(repo: str, remote: str, push) -> Optional[str]:
     if pool_ref.repo_key(mine) == pool_ref.repo_key(pushed):
         return None
     return (f"the daemon pushed to {where}, but this worker fetches from {remote} = {mine}: "
-            f"another repository (set the daemon's pool_push_remotes for this workspace, "
-            f"or this worker's workspace remote)")
+            f"another repository (make the daemon's push remote for this workspace and "
+            f"this worker's workspace remote name one repository)")
 
 KINDS = ("sweep", "shard", "targeted")
 

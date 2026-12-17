@@ -1876,13 +1876,17 @@
       en: "A job no worker takes within this time goes back to its place in the queue. Range 1-86400.",
       ko: "이 시간 안에 어떤 worker도 가져가지 않은 작업은 큐의 원래 자리로 돌아갑니다. 범위 1-86400.",
     },
-    "pool.setting.push-remote": {
-      en: "Remote to push to",
+    "pool.setting.remotes": {
+      en: "Remotes to push to",
       ko: "push 대상 remote",
     },
-    "pool.setting.push-remote-detail": {
-      en: "A commit on no remote is pushed here under its branch name before a worker fetches it. One word.",
-      ko: "어느 remote에도 없는 커밋은 worker가 가져가기 전에 브랜치 이름으로 이 remote에 push합니다. 공백 없는 한 단어.",
+    "pool.setting.remotes-detail": {
+      en: "Per workspace, the remote a job's commit is pushed to before a worker fetches it: workspace=remote pairs separated by commas, * for every other workspace (e.g. claude-launcher=github.ncsoft.com, *=origin). A workspace with no entry and no * uses origin. The worker's clone must fetch from the same repository.",
+      ko: "worker가 가져가기 전에 작업의 커밋을 push할 remote를 workspace마다 정합니다. 쉼표로 구분한 workspace=remote 쌍이고, *는 나머지 모든 workspace입니다(예: claude-launcher=github.ncsoft.com, *=origin). 항목도 *도 없는 workspace는 origin을 씁니다. worker clone은 같은 저장소에서 fetch해야 합니다.",
+    },
+    "pool.setting.remotes-empty": {
+      en: "origin for every workspace",
+      ko: "모든 workspace에 origin",
     },
     "pool.setting.push-protected": {
       en: "Baseline branches",

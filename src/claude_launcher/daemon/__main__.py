@@ -810,6 +810,14 @@ async def _serve(
             log.info("beads allow_boards inbox migration: %s", outcome)
     except Exception:  # an unwritable config must not stop the daemon
         log.exception("beads: allow_boards inbox migration did not run")
+    # pool_push_remote -> pool_remotes["*"] (claunch-r1u0c), here for the same
+    # reason: a migration does not write the operator's config from a harness.
+    try:
+        moved = store.migrate_pool_remotes()
+        if moved["ran"]:
+            log.info("pool_remotes migration: %s", moved)
+    except Exception:  # an unwritable config must not stop the daemon
+        log.exception("pool_remotes migration did not run")
     relay_state["uplink"] = relay_settings.pool
     app["relay_settings"] = relay_settings
     p2p_hub = _start_p2p(cfg, actual_port, token)

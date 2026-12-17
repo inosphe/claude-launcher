@@ -2841,12 +2841,12 @@ def _second_remote(tmp_path, clone, name="ncsoft") -> Path:
     return other
 
 
-def test_pool_push_remotes_sends_a_workspace_to_its_own_remote(tmp_path, repo):
+def test_pool_remotes_sends_a_workspace_to_its_own_remote(tmp_path, repo):
     clone, bare = repo
     other = _second_remote(tmp_path, clone)
 
     async def run():
-        rig = Rig(tmp_path, clone, push_remotes={"claunch": "ncsoft"})
+        rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft"})
         rec = rig.worker()
         answer = await _sweep(rig)
         await rig.sched.run_once()
@@ -2861,12 +2861,12 @@ def test_pool_push_remotes_sends_a_workspace_to_its_own_remote(tmp_path, repo):
     assert _pool_refs(other) == []  # deleted from where it was pushed
 
 
-def test_a_workspace_without_an_entry_keeps_pool_push_remote(tmp_path, repo):
+def test_a_workspace_without_an_entry_takes_origin(tmp_path, repo):
     clone, bare = repo
     other = _second_remote(tmp_path, clone)
 
     async def run():
-        rig = Rig(tmp_path, clone, push_remotes={"elsewhere": "ncsoft"})
+        rig = Rig(tmp_path, clone, remotes={"elsewhere": "ncsoft"})
         rec = rig.worker()
         await _sweep(rig)
         await rig.sched.run_once()
@@ -2882,7 +2882,7 @@ def test_the_orphan_sweep_reads_each_workspace_at_its_remote(tmp_path, repo):
     other = _second_remote(tmp_path, clone)
     head = _git(clone, "rev-parse", "HEAD")
     _git(clone, "push", "-q", "ncsoft", f"{head}:refs/claunch/pool/stray.1")
-    rig = Rig(tmp_path, clone, push_remotes={"claunch": "ncsoft"})
+    rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft"})
     rig.sched._candidate_tops = lambda: [(str(clone), "claunch")]
     rows = asyncio.run(rig.sched.refs_state())["refs"]
     remote_rows = [r for r in rows if r["where"] == "remote" and r["ref"]]
@@ -2917,9 +2917,10 @@ def test_the_push_log_line_says_no_credential(tmp_path, repo, caplog):
     assert "ghp_tok" not in caplog.text
 
 
-def test_an_unknown_pool_push_remotes_key_is_warned_about_once(tmp_path, repo, caplog):
+def test_an_unknown_pool_remotes_key_is_warned_about_once(tmp_path, repo, caplog):
     clone, _ = repo
-    rig = Rig(tmp_path, clone, push_remotes={"claunch": "ncsoft", "claude_launcher": "ncsoft"})
+    rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft", "claude_launcher": "ncsoft",
+                                        "*": "origin"})
     with caplog.at_level(logging.WARNING, logger=pool_scheduler.log.name):
         assert rig.sched.warn_unknown_remote_keys({"claunch", "shelter"}) == ["claude_launcher"]
         assert rig.sched.warn_unknown_remote_keys({"claunch", "shelter"}) == []
@@ -2927,7 +2928,34 @@ def test_an_unknown_pool_push_remotes_key_is_warned_about_once(tmp_path, repo, c
     assert len(warned) == 1 and "'claude_launcher'" in warned[0] and "claunch, shelter" in warned[0]
 
 
-def test_pool_push_remotes_reads_only_text_pairs():
+def test_pool_remotes_reads_only_text_pairs():
     assert pool_scheduler._remotes({"a": "r", "b": "", "": "r", "c": 3, " d ": " s "}) \
         == {"a": "r", "d": "s"}
     assert pool_scheduler._remotes(["a"]) == {} and pool_scheduler._remotes(None) == {}
+
+
+def test_a_workspace_entry_wins_over_star_and_star_over_origin(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone, remotes={"claunch": "ncsoft", "*": "upstream"})
+    assert rig.sched.remote_for("claunch") == "ncsoft"
+    assert rig.sched.remote_for("shelter") == "upstream"
+    rig.cfg["remotes"] = {"claunch": "ncsoft"}
+    assert rig.sched.remote_for("shelter") == "origin"
+    rig.cfg["remotes"] = {}
+    assert rig.sched.remote_for("claunch") == "origin"
+
+
+def test_a_star_entry_sends_an_unnamed_workspace_there(tmp_path, repo):
+    clone, bare = repo
+    other = _second_remote(tmp_path, clone)
+
+    async def run():
+        rig = Rig(tmp_path, clone, remotes={"elsewhere": "origin", "*": "ncsoft"})
+        rec = rig.worker()
+        await _sweep(rig)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert _pool_refs(other) == [job["ref"]] and _pool_refs(bare) == []
+    assert job["push"] == {"remote": "ncsoft", "url": str(other)}

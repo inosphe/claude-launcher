@@ -84,6 +84,10 @@ def repo_key(url: str) -> str:
     if not url:
         return ""
     scheme, sep, rest = url.partition("://")
+    if sep and scheme.lower() == "file":
+        # file:///C:/x and file:///srv/x name the paths C:/x and /srv/x
+        rest = rest[1:] if len(rest) > 2 and rest[0] == "/" and rest[2] == ":" else rest
+        sep, url = "", rest
     if sep:
         host, _, path = rest.partition("/")
         if scheme.lower() in ("ssh", "git+ssh", "ssh+git", "git"):

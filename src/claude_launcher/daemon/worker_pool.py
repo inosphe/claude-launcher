@@ -138,7 +138,8 @@ POOL_SETTING_KEYS = {
     "max_attempts": ("pool_max_attempts", "int", 1, 20),
     "baseline_retry_interval": ("pool_baseline_retry_interval", "number", 1, 86400),
     "claim_timeout": ("pool_claim_timeout", "number", 1, 86400),
-    "push_remote": ("pool_push_remote", "text", 1, 255),
+    # {workspace name or "*": remote name} (claunch-r1u0c)
+    "remotes": ("pool_remotes", "remotes", 1, 255),
     "push_protected": ("pool_push_protected", "list", 0, 50),
     "push_timeout": ("pool_push_timeout", "number", 1, 3600),
     "ref_grace": ("pool_ref_grace", "number", 1, 604800),
@@ -247,6 +248,12 @@ def _check_setting(field: str, kind: str, lo, hi, value) -> None:
         if not _word(value, lo, hi):
             raise PoolError(400, "bad_request",
                             f"{field} must be one word of {lo} to {hi} characters or null")
+    elif kind == "remotes":
+        if not isinstance(value, dict) or len(value) > 200 \
+                or not all(_word(k, 1, 64) and _word(v, lo, hi) for k, v in value.items()):
+            raise PoolError(400, "bad_request",
+                            f"{field} must map workspace names (or '*') to one-word remote "
+                            f"names, or be null")
     elif kind == "list":
         if not isinstance(value, list) or not lo <= len(value) <= hi \
                 or not all(_word(v, 1, 255) for v in value):

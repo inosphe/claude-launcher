@@ -140,6 +140,8 @@ def test_public_url_takes_the_userinfo_off_a_scheme_url(url, public):
     ("https://u:t@github.example/o/r.git/", "git@github.example:o/r"),
     ("ssh://git@github.example:22/o/r", "https://github.example/o/r.git"),
     ("C:\\works\\r", "c:/works/r/"),
+    ("file:///C:/works/r.git", "C:\\works\\r"),
+    ("file:///srv/git/r", "/srv/git/r.git"),
 ])
 def test_repo_key_is_one_for_one_repository(a, b):
     assert pool_ref.repo_key(a) == pool_ref.repo_key(b) != ""

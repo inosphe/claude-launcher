@@ -6673,8 +6673,8 @@ lease (`audit`) and listed by `claunch window pool leases --json`. Docs:
 - Worker → git remote to fetch the measuring ref, and → the package index for
   `uv sync`. The worker fetches from its own clone's remote (the workspace's
   `remote` setting, default `origin`); the daemon pushes to its checkout's
-  `pool_push_remote` (default `origin`), or per workspace to
-  `pool_push_remotes: {<workspace>: <remote name>}`. The two must name one
+  remote named by `pool_remotes: {<workspace>: <remote name>, "*": <the rest>}`
+  (no entry and no `*`: `origin`). The two must name one
   repository: when they do not, the worker's release reason names both URLs
   (claunch-r1u0c).
 - Daemon: inbound on the daemon port from the workers' network. A daemon inside

@@ -32,8 +32,9 @@ What is owed before a worker may fetch it: the commit must be on the remote.
 Only when a worker is to run the request, its measuring commit is pushed under
 ``refs/claunch/pool/<job id>`` -- ``<commit>:<that ref>``, never forced, with
 ``GIT_TERMINAL_PROMPT=0`` and a time limit; no branch of the user's is pushed.
-The remote is the workspace's ``pool_push_remotes`` entry, else
-``pool_push_remote`` (claunch-r1u0c), and the job carries the remote's name
+The remote is ``pool_remotes`` {workspace: remote, "*": the rest}: the
+workspace's entry, else ``"*"``, else ``origin`` (claunch-r1u0c), and the
+job carries the remote's name
 and URL (``push``, userinfo off) so a worker whose own remote is another
 repository says both URLs when it cannot fetch the commit.
 A refused or timed-out push: the request runs here, and why is kept on its
@@ -105,8 +106,7 @@ DEFAULTS = {
     "max_attempts": 2,
     "baseline_retry_interval": 300.0,
     "claim_timeout": 120.0,
-    "push_remote": "origin",
-    "push_remotes": {},
+    "remotes": {},
     "push_protected": ["master", "main"],
     "push_timeout": 60.0,
     "require_platform": {},
@@ -135,14 +135,26 @@ def _order(value) -> List[str]:
     return out
 
 
+#: the ``pool_remotes`` key of every workspace the mapping does not name
+ANY_WORKSPACE = "*"
+#: the remote of a workspace ``pool_remotes`` names neither itself nor by ``"*"``
+FALLBACK_REMOTE = "origin"
+
+
 def _remotes(value) -> Dict[str, str]:
-    """``pool_push_remotes`` as saved: workspace name -> remote name, the
-    pairs whose both sides are non-empty text; a value that is no mapping
+    """``pool_remotes`` as saved: workspace name (or ``"*"``) -> remote name,
+    the pairs whose both sides are non-empty text; a value that is no mapping
     reads as empty."""
     if not isinstance(value, dict):
         return {}
-    return {str(k).strip(): str(v).strip() for k, v in value.items()
+    return {k.strip(): v.strip() for k, v in value.items()
             if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()}
+
+
+def remote_of(remotes: Dict[str, str], workspace: Optional[str]) -> str:
+    """The remote of ``workspace`` in a ``pool_remotes`` mapping: its own
+    entry, else ``"*"``, else ``origin`` (claunch-r1u0c)."""
+    return remotes.get(workspace or "") or remotes.get(ANY_WORKSPACE) or FALLBACK_REMOTE
 
 
 def settings(doc: Optional[dict] = None) -> dict:
@@ -160,8 +172,7 @@ def settings(doc: Optional[dict] = None) -> dict:
         "baseline_retry_interval": _num(cfg.get("pool_baseline_retry_interval"),
                                         DEFAULTS["baseline_retry_interval"], floor=1),
         "claim_timeout": _num(cfg.get("pool_claim_timeout"), DEFAULTS["claim_timeout"], floor=1),
-        "push_remote": str(cfg.get("pool_push_remote") or DEFAULTS["push_remote"]),
-        "push_remotes": _remotes(cfg.get("pool_push_remotes")),
+        "remotes": _remotes(cfg.get("pool_remotes")),
         "push_protected": [str(b) for b in protected] if isinstance(protected, list) else [],
         "push_timeout": _num(cfg.get("pool_push_timeout"), DEFAULTS["push_timeout"], floor=1),
         "require_platform": dict(required) if isinstance(required, dict) else {},
@@ -340,7 +351,7 @@ class PoolScheduler:
         #: accounting for it; sweep_refs deletes it after ``pool_ref_grace``
         self._orphans: Dict[tuple, float] = {}
         self._swept_at = 0.0
-        #: ``pool_push_remotes`` keys already warned about as no workspace's name
+        #: ``pool_remotes`` keys already warned about as no workspace's name
         self._warned_remote_keys: set = set()
         self._wake: Optional[asyncio.Event] = None
         self._busy: Optional[asyncio.Lock] = None
@@ -944,17 +955,17 @@ class PoolScheduler:
 
     def remote_for(self, workspace: Optional[str]) -> str:
         """The remote a workspace's measuring commits are pushed to (and its
-        pool refs deleted from, its baselines read at): ``pool_push_remotes``
-        for that workspace name, else ``pool_push_remote`` (claunch-r1u0c)."""
-        cfg = self.config()
-        return (cfg.get("push_remotes") or {}).get(workspace or "") or cfg["push_remote"]
+        pool refs deleted from, its baselines read at): ``pool_remotes`` for
+        that workspace name, else its ``"*"``, else ``origin`` (claunch-r1u0c)."""
+        return remote_of(self.config().get("remotes") or {}, workspace)
 
     def warn_unknown_remote_keys(self, known: Optional["set"] = None) -> List[str]:
-        """Log a warning, once per key, for a ``pool_push_remotes`` key that
-        is no registered workspace's name: such a key never matches, and the
-        workspace it was meant for pushes to ``pool_push_remote``. Returns
-        the keys warned about now."""
-        keys = set((self.config().get("push_remotes") or {}).keys()) - self._warned_remote_keys
+        """Log a warning, once per key, for a ``pool_remotes`` key (other than
+        ``"*"``) that is no registered workspace's name: such a key never
+        matches, and the workspace it was meant for pushes to the ``"*"``
+        remote. Returns the keys warned about now."""
+        keys = set((self.config().get("remotes") or {}).keys()) \
+            - self._warned_remote_keys - {ANY_WORKSPACE}
         if not keys:
             return []
         if known is None:
@@ -964,9 +975,11 @@ class PoolScheduler:
                 return []
         unknown = sorted(keys - set(known))
         for key in unknown:
-            log.warning("pool scheduler: pool_push_remotes names %r, which is no workspace "
-                        "(known: %s); its pushes go to pool_push_remote %r",
-                        key, ", ".join(sorted(known)) or "none", self.config()["push_remote"])
+            log.warning("pool scheduler: pool_remotes names %r, which is no workspace "
+                        "(known: %s); no push goes by that entry, the workspace it was "
+                        "meant for pushes to %r",
+                        key, ", ".join(sorted(known)) or "none",
+                        remote_of(self.config().get("remotes") or {}, None))
         self._warned_remote_keys |= keys
         return unknown
 
@@ -1133,7 +1146,7 @@ class PoolScheduler:
         timeout = self.config()["push_timeout"]
         finished = []
         for item in list(self.garbage):
-            remote = item.get("remote") or self.config()["push_remote"]
+            remote = item.get("remote") or self.remote_for(self.workspace_of(item["top"]))
             done = await asyncio.to_thread(self._delete_remote, item["top"], remote,
                                            item["ref"], timeout)
             item["tries"] = int(item.get("tries") or 0) + 1
@@ -1186,7 +1199,8 @@ class PoolScheduler:
         """Everything a scan reads of the scheduler, copied. Loop only."""
         cfg = self.config()
         live_local, live_remote = self._live_refs()
-        return {"remote": cfg["push_remote"], "remotes": dict(cfg.get("push_remotes") or {}),
+        remotes = dict(cfg.get("remotes") or {})
+        return {"remote": remote_of(remotes, None), "remotes": remotes,
                 "timeout": cfg["push_timeout"],
                 "grace": cfg["ref_grace"], "now": self.clock(),
                 "live_local": live_local, "live_remote": live_remote,
@@ -1210,7 +1224,7 @@ class PoolScheduler:
             tops.append((top, workspace))
         rows: List[dict] = []
         for top, workspace in tops:
-            remote = (plan.get("remotes") or {}).get(workspace or "") or plan["remote"]
+            remote = remote_of(plan.get("remotes") or {}, workspace)
             for name in pool_ref.list_local(top):
                 rows.append({"where": "local", "top": top, "workspace": workspace, "ref": name,
                              "state": "live" if name in plan["live_local"] else "orphan"})

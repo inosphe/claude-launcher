@@ -797,7 +797,7 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 키와 10절의 스케줄러 키 여덟 개를 쓴다. 허용 범위: `pool_heartbeat` 1–3600,
 `pool_lease_timeout`·`pool_worker_timeout`·`pool_claim_timeout` 1–86400, `pool_lease_limit` 60–604800,
 `pool_dispatch_order` 서로 다른 단어 50개까지의 목록(`local`과 worker id, 빈 목록 허용), `pool_max_attempts` 1–20(정수), `pool_push_timeout`
-1–3600, `pool_ref_grace` 1–604800, `pool_ref_sweep` 1–86400, `pool_snapshot_untracked` 불리언, `pool_push_remote` 1–255자 문자열, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
+1–3600, `pool_ref_grace` 1–604800, `pool_ref_sweep` 1–86400, `pool_snapshot_untracked` 불리언, `pool_remotes` {workspace 이름 또는 `*`: 1–255자 remote 이름} 매핑, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
 `pool_require_platform` `{os?, wsl?, python?}`(빈 객체는 모든 플랫폼),
 `pool_log_lease_bytes` 65536–67108864, `pool_log_phase_bytes` 16384–16777216,
 `pool_log_worker_bytes` 16384–67108864, `pool_log_keep_days` 0.04–365,
@@ -1030,14 +1030,14 @@ worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클
   `pool_snapshot_untracked`를 끄면 untracked가 든 스냅샷은 worker에 넘기지 않고 로컬에서
   돈다(자격 증명이 든 파일이 remote로 나가지 않게 하는 설정).
 - worker에 넘기기로 확정된 뒤(용량 있는 worker가 있고 window의 borrow가 성립한 뒤), offer
-  직전에 그 커밋을 `git push <pool_push_remote> <commit>:refs/claunch/pool/<job id>`로
+  직전에 그 커밋을 `git push <그 workspace의 remote> <commit>:refs/claunch/pool/<job id>`로
   보낸다. 강제 push는 하지 않는다. `GIT_TERMINAL_PROMPT=0`과 `pool_push_timeout`을 건다.
   로컬에서 끝나는 요청은 push하지 않는다. 사용자의 작업 브랜치는 어떤 경우에도 push하지
   않는다(.18까지의 브랜치 push·detached ref 선택·protected 판정은 이 경로로 대체되어
   없어졌다). worker는 job의 `ref`(`refs/claunch/pool/<job id>`)를 fetch해 커밋을
   체크아웃하고 트리 해시를 lease의 `tree`와 대조한다(`worker_lease.py`, 11.3).
-- push할 remote는 요청 체크아웃의 workspace에 대한 `pool_push_remotes` 값, 없으면
-  `pool_push_remote`다. worker는 자기 clone의 remote(workspace 설정 `remote`, 기본 `origin`)에서
+- push할 remote는 `pool_remotes`에서 요청 체크아웃의 workspace 항목, 없으면 `*` 항목, 그것도
+  없으면 `origin`이다. worker는 자기 clone의 remote(workspace 설정 `remote`, 기본 `origin`)에서
   fetch하므로, 이름이 같아도 두 쪽이 다른 저장소를 가리킬 수 있다(claunch-r1u0c: 보내는 쪽
   `origin`은 github.com, worker clone의 `origin`은 github.ncsoft.com이었다). 그래서 job은
   push한 remote의 이름과 URL을 `push: {remote, url}`로 싣고(URL의 userinfo는 뗀다,
@@ -1167,8 +1167,7 @@ lease와 job만 옮기고, 창 요청의 처분은 스케줄러 훅이 한다 �
 | `pool_dispatch_order` | `[]` | 요청이 가는 자리의 순서(`local`과 worker id). 빈 목록은 local 먼저, 이어서 등록 순서의 worker. 10.1a |
 | `pool_max_attempts` | `2` | 요청 하나를 worker에 넘기는 최대 횟수 |
 | `pool_claim_timeout` | `120` | offer한 job을 아무도 가져가지 않으면 돌려받는 시간(초) |
-| `pool_push_remote` | `"origin"` | 측정 ref를 push할 remote |
-| `pool_push_remotes` | `{}` | workspace마다 `pool_push_remote` 대신 쓸 remote 이름 `{<workspace 이름>: <remote 이름>}`(claunch-r1u0c). 키는 `claunch workspace list`가 보여 주는 이름이고, worker 로그의 `targeted job <id> of <workspace>`에 찍히는 값과 같다. 값은 그 workspace 체크아웃의 remote 이름(`git remote -v`)이고 URL이 아니다. 어느 workspace 이름도 아닌 키는 데몬 로그에 경고로 한 번 남는다. 이 remote는 push, ref 삭제, 기준 실행의 기본 브랜치 조회에 모두 쓰인다 |
+| `pool_remotes` | `{}` | 측정 ref를 push할 remote. `{<workspace 이름>: <remote 이름>, "*": <나머지 workspace>}` 매핑이고, 항목도 `*`도 없는 workspace는 `origin`을 쓴다(claunch-r1u0c). 옛 키 `pool_push_remote`(문자열)는 데몬이 시작할 때 `store.migrate_pool_remotes`가 `*`로 옮기고 지운다. 이미 `*`가 있으면 그 값을 유지하고 옛 값은 버린다. 코드는 옛 키를 읽지 않는다. 웹 설정 칸은 `claude-launcher=github.ncsoft.com, *=origin` 형식의 한 줄로 읽고 쓴다. 키는 `claunch workspace list`가 보여 주는 이름이고, worker 로그의 `targeted job <id> of <workspace>`에 찍히는 값과 같다. 값은 그 workspace 체크아웃의 remote 이름(`git remote -v`)이고 URL이 아니다. 어느 workspace 이름도 아닌 키는 데몬 로그에 경고로 한 번 남는다. 이 remote는 push, ref 삭제, 기준 실행의 기본 브랜치 조회에 모두 쓰인다 |
 | `pool_push_protected` | `["master", "main"]` | remote에 HEAD가 없을 때 기준 실행(10.6)이 측정하는 브랜치 후보. 요청의 push에는 쓰지 않는다 |
 | `pool_push_timeout` | `60` | push·삭제 시간 상한(초) |
 | `pool_ref_grace` | `900` | 어느 요청·job도 가리키지 않는 ref를 지우기 전 유예(초) |
@@ -1206,7 +1205,7 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
 - 체크아웃: git을 부르는 자리는 workspace의 등록 경로(`workspaces.get`)이고, 없으면
   계기가 된 요청의 체크아웃(문서의 `toplevel`)이다. 요청자는 대개 세션 워크트리라
   세션이 끝나면 지워지므로 등록 경로를 먼저 쓴다. 둘 다 없으면 `failed`.
-- 커밋: 그 체크아웃의 `refs/remotes/<pool_push_remote>/HEAD`가 가리키는
+- 커밋: 그 체크아웃의 `refs/remotes/<그 workspace의 remote>/HEAD`가 가리키는
   브랜치, 없으면 `pool_push_protected` 순서로 처음 있는 원격 브랜치의 tip. 어느 것도
   없으면 `failed`. fetch는 하지 않는다 — 기준 커밋은 로컬 remote-tracking ref의
   값이므로, fetch가 오래된 저장소에서는 오래된 tip이 기준이 된다. `behind`도 같은
