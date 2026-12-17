@@ -532,4 +532,45 @@ assert.strictEqual(page.isClosedRow({ issue: { status: 'in_progress' } }), false
 assert.strictEqual(page.isClosedRow({ kind: 'session', issue: null }), false);
 assert.strictEqual(page.isClosedRow(null), false);
 
+// ---- selected node relations carry concrete evidence events ----------------
+const relRow = {
+  id: 'e', kind: 'epic', issue_id: 'e',
+  issue: { id: 'e', title: 'epic e', status: 'open' }, title: 'epic e',
+  events: [
+    { id: 'issue:c1', kind: 'issue', kind_label: '일감', issue_id: 'c1',
+      title: 'child issue', at: 30, parent_issue: 'e', status: 'open',
+      assignee: 's1', sessions: ['s1'] },
+    { id: 'session:p1', kind: 'session', kind_label: '세션', session: 'p1',
+      title: 'p1', at: 10, parent: null, issues: [], created_issues: [] },
+    { id: 'session:s1', kind: 'session', kind_label: '세션', session: 's1',
+      title: 's1', at: 20, parent: 'p1', issues: ['c1'], created_issues: [] },
+    { id: 'thread:t1', kind: 'thread', kind_label: '스레드', title: 'talk',
+      at: 40, session: 's1', issues: ['c1'] },
+  ],
+  issue_edges: [], waits: [], bottlenecks: [],
+};
+const relLayout = page.layoutRow(relRow);
+const parentEdge = relLayout.edges.find(e => e.type === 'parent' && e.to === 'issue:c1');
+assert.ok(parentEdge && Array.isArray(parentEdge.evidence));
+assert.ok(parentEdge.evidence.some(ev => ev.eventId === 'issue:c1'));
+const spawnEdge = relLayout.edges.find(e => e.type === 'spawn'
+  && e.from === 'session:p1' && e.to === 'session:s1');
+assert.ok(spawnEdge && spawnEdge.evidence.some(ev => ev.eventId === 'session:s1'));
+const rels = page.relatedRelations(relLayout, 'session:s1');
+const works = rels.find(r => r.type === 'works' && r.peerKey === 'issue:c1');
+assert.ok(works && works.direction === 'in');
+assert.ok(works.evidence.some(ev => ev.eventId === 'session:s1'));
+const spawn = rels.find(r => r.type === 'spawn' && r.peerKey === 'session:p1');
+assert.ok(spawn && spawn.direction === 'in');
+assert.ok(spawn.evidence.some(ev => ev.eventId === 'session:s1'));
+const attach = rels.find(r => r.type === 'attach' && r.peerKey === 'thread:t1');
+assert.ok(attach && attach.direction === 'out');
+assert.ok(attach.evidence.some(ev => ev.eventId === 'thread:t1'));
+assert.ok(rels.some(r => r.type === 'flow' && r.evidence.length >= 2));
+const rootRels = page.relatedRelations(relLayout, 'epic:e');
+const rootParent = rootRels.find(r => r.type === 'parent' && r.peerKey === 'issue:c1');
+assert.ok(rootParent && rootParent.direction === 'out');
+assert.ok(rootParent.evidence.some(ev => ev.eventId === 'issue:c1'));
+assert.ok(page.relatedRelations(relLayout, 'missing-node').length === 0);
+
 console.log('workboard_check: ok');

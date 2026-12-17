@@ -15744,6 +15744,27 @@ a.wb-band-id:hover { text-decoration: underline; }
 .wb-detail { border-top: 1px solid #21262d; padding: 7px 10px 9px; background: #0f141b; }
 .wb-detail-hint { color: #6e7681; font-size: 12px; }
 .wb-detail .wb-ev { max-width: 720px; }
+.wb-related { margin-top: 8px; max-width: 980px; border-top: 1px solid #21262d; padding-top: 6px; }
+.wb-related-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-bottom: 4px; }
+.wb-related-title { font-weight: 600; color: #e6edf3; font-size: 12px; }
+.wb-related-hint { color: #6e7681; font-size: 11px; }
+.wb-related-item { border: 1px solid #21262d; border-radius: 6px; padding: 5px 7px; margin-top: 5px; background: #0d1117; }
+.wb-related-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
+.wb-rel-type { font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 8px; background: #21262d; color: #79c0ff; }
+.wb-rel-type.t-wait { background: #4a1f0d; color: #ffa657; }
+.wb-rel-type.t-flow, .wb-rel-type.t-entry { background: #1f3a5f; color: #79c0ff; }
+.wb-rel-type.t-spawn { background: #2d2140; color: #d2a8ff; }
+.wb-rel-dir { color: #8b949e; }
+.wb-rel-peer { border: 0; background: transparent; color: #d2a8ff; cursor: pointer; font-weight: 600; padding: 0; font-size: 12px; }
+.wb-rel-peer:hover:not(:disabled) { text-decoration: underline; }
+.wb-rel-peer:disabled { color: #8b949e; cursor: default; }
+.wb-rel-evs { margin-top: 4px; display: flex; flex-direction: column; gap: 3px; border-top: 1px solid #161b22; padding-top: 3px; }
+.wb-rel-ev { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; font-size: 11px; }
+.wb-rel-ev-kind { font-size: 9px; padding: 0 4px; border-radius: 4px; background: #161b22; color: #8b949e; }
+.wb-rel-ev-title { color: #c9d1d9; word-break: break-word; }
+.wb-rel-ev-title.link { border: 0; background: transparent; color: #c9d1d9; cursor: pointer; padding: 0; font-size: 11px; font-weight: 600; }
+.wb-rel-ev-title.link:hover { color: #58a6ff; text-decoration: underline; }
+.wb-rel-ev-detail { color: #8b949e; word-break: break-word; }
 .wb-ev {
   border: 1px solid #30363d; border-radius: 6px; padding: 5px 7px;
   background: #161b22; font-size: 12px; min-width: 0;
