@@ -20,7 +20,8 @@ these tests pin:
   ``waits`` (with ``to_in_row`` for the canvas) and ``bottlenecks``;
 * an open issue an agent session created (``created_by`` names a session)
   that belongs to no row -- unassigned, not in progress, not under a row --
-  is listed in the board's ``unclaimed`` list so lost issues stay visible;
+  rides the creating session's event as ``created_issues`` so it shows in
+  that session's flow and detail card;
 * decisions (gates, requests, QA, asks, nudges), plans, threads, mesh
   messages and sessions all become events of the common shape;
 * a live session's decision counts on the row's ``needs_user``; a session
@@ -198,10 +199,11 @@ def test_waits_sync_and_bottlenecks_from_blocks_edges():
     assert board["counts"]["bottlenecks"] == 2
 
 
-def test_unclaimed_agent_created_issues_are_listed_outside_rows():
+def test_agent_created_issues_belong_to_no_row_ride_creator_session_event():
     board = workboard.build(
-        [S("s1", status="busy")], [],
+        [S("s9", issue="row-1", status="busy"), S("s1", status="busy")], [],
         issues=[
+            ISSUE("row-1", title="kept row", status="in_progress", assignee="s9"),
             ISSUE("lost-1", title="lost one", created_by="s9", created_at=NOW - 500),
             ISSUE("epic-1", title="lost epic", issue_type="epic",
                   created_by="s9", created_at=NOW - 400),
@@ -221,21 +223,34 @@ def test_unclaimed_agent_created_issues_are_listed_outside_rows():
     row_ids = {r["id"] for r in board["rows"]}
     assert "lost-assigned" in row_ids and "lost-progress" in row_ids
     assert "lost-1" not in row_ids
-    assert [i["id"] for i in board["unclaimed"]] == ["child-1", "epic-1", "lost-1"]
-    assert board["counts"]["unclaimed"] == 3
-    first = board["unclaimed"][0]
+    row = next(r for r in board["rows"] if r["id"] == "row-1")
+    sev = next(e for e in row["events"]
+               if e["kind"] == "session" and e["session"] == "s9")
+    refs = sev["created_issues"]
+    # newest filing first; issues assigned to a session, in progress or closed
+    # and human filings are not in the list
+    assert [i["id"] for i in refs] == ["child-1", "epic-1", "lost-1"]
+    first = refs[0]
     assert first["created_by"] == "s9"
     assert first["root"] == "epic-1" and first["status"] == "open"
+    assert first["parent"] == "epic-1"
     assert first["created_at"] < NOW and first["assignee"] == ""
-    # a human filing is not an agent issue; active assignees are not listed
-    assert all(i["id"] not in ("lost-user", "lost-closed", "lost-assigned",
-                               "lost-progress") for i in board["unclaimed"])
-    # project filter applies to the unclaimed list as it does to rows
+    assert first["title"] == "lost child" and first["issue_type"] == "task"
+    assert "unclaimed" not in board and "unclaimed" not in board["counts"]
+    # the creator session without created issues carries an empty list
+    s1rows = [e for r in board["rows"] for e in r["events"]
+              if e["kind"] == "session" and e["session"] == "s1"]
+    assert s1rows and all(e["created_issues"] == [] for e in s1rows)
+    # project filter keeps only that project's rows, so another project's
+    # session event never shows s9's default-project issues
     other = workboard.build(
-        [S("s1", status="busy")], [],
-        issues=[ISSUE("lost-1", title="lost one", created_by="s9")],
+        [S("s2", issue="row-other", status="busy", project="other")], [],
+        issues=[ISSUE("row-other", status="in_progress", assignee="s2"),
+                ISSUE("lost-1", title="lost one", created_by="s9")],
         now=NOW, project="other")
-    assert other["unclaimed"] == [] and other["counts"]["unclaimed"] == 0
+    assert [r["id"] for r in other["rows"]] == ["row-other"]
+    assert all(e.get("created_issues") in (None, [])
+               for r in other["rows"] for e in r["events"])
 
 
 def test_row_activity_metrics_cover_span_and_active_days():
