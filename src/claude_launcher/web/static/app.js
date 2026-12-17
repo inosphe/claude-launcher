@@ -29252,9 +29252,11 @@ function renderTermWindow(v) {
     }
     box.appendChild(line);
   }
-  if (kwRow) box.appendChild(keepwarmLine(kwRow, currentName, Date.now() / 1000));
+  // The window block stays together: rows, its error, the machine load. The
+  // keep-warm row is a section of its own and goes below it.
   if (termWindowError) box.appendChild(el("div", "tw-error", termWindowError));
   if (rows.length) box.appendChild(el("div", "tw-load", termWindowLoad(v)));
+  if (kwRow) box.appendChild(keepwarmLine(kwRow, currentName, Date.now() / 1000));
   box.classList.remove("hidden");
   if (!termWindowTick) {
     termWindowTick = setInterval(() => renderTermWindow(termWindowView), 1000);
