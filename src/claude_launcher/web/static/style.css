@@ -15609,6 +15609,23 @@ details.wb-section > summary { cursor: pointer; }
 .perm-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .perm-error { color: #f85149; }
 
+/* Keep-warm (claunch-uz50d). The rail card's left edge carries the
+   cache-expiry risk as a colour gradation: green just after the last model
+   activity, through yellow and orange to red at the TTL, grey once past it
+   (app.js applyRailCacheRisk sets the colour on every live row). */
+#session-list li[data-cache-risk] { box-shadow: inset 3px 0 0 var(--cache-risk-color, transparent); }
+#session-list .quiet-keepwarm { color: #f0883e; border-color: #5a3a1e; }
+#session-list .quiet-keepwarm.stopped { color: #8b949e; border-color: #3d434d; }
+/* The strip's keep-warm row and its timer bar. */
+#term-window .tw-keepwarm { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#term-window .tw-kw-stopped .tw-facts { color: #8b949e; }
+#term-window .tw-kw-bar {
+  display: inline-block; width: 120px; height: 6px; border-radius: 3px;
+  background: #30363d; overflow: hidden; vertical-align: middle;
+}
+#term-window .tw-kw-fill { display: block; height: 100%; background: #f0883e; }
+.term-keepwarm { max-width: 6.5em; }
+
 /* Everything below this line is owned by tools/mirror_header_css.py: from the
    marker down it rewrites the block from the id rules above, and --check
    exits 3 on a rule it would not write there. Put new rules ABOVE this line
@@ -15709,20 +15726,3 @@ details.wb-section > summary { cursor: pointer; }
 .term-header.landingq-open [data-sh="term-landingq"] {position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
   max-width: none; height: var(--lq-row); align-items: center;}
 .term-header.landingq-open [data-sh="term-details"] {top: calc(50% - (var(--lq-row) + 8px) / 2);}
-
-/* Keep-warm (claunch-uz50d). The rail card's left edge carries the
-   cache-expiry risk as a colour gradation: green just after the last model
-   activity, through yellow and orange to red at the TTL, grey once past it
-   (app.js applyRailCacheRisk sets the colour on every live row). */
-#session-list li[data-cache-risk] { box-shadow: inset 3px 0 0 var(--cache-risk-color, transparent); }
-#session-list .quiet-keepwarm { color: #f0883e; border-color: #5a3a1e; }
-#session-list .quiet-keepwarm.stopped { color: #8b949e; border-color: #3d434d; }
-/* The strip's keep-warm row and its timer bar. */
-#term-window .tw-keepwarm { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-#term-window .tw-kw-stopped .tw-facts { color: #8b949e; }
-#term-window .tw-kw-bar {
-  display: inline-block; width: 120px; height: 6px; border-radius: 3px;
-  background: #30363d; overflow: hidden; vertical-align: middle;
-}
-#term-window .tw-kw-fill { display: block; height: 100%; background: #f0883e; }
-.term-keepwarm { max-width: 6.5em; }
