@@ -1295,11 +1295,49 @@ def build_app(
 
     _beads_relay.SERVE_TIMEOUT_HOOK = _relay_serve_timed_out
 
+    # Idle stop and on-demand start for the daemon's own serves
+    # (claunch-k0cs6.1). A local read touches the serve it goes through and
+    # asks for a stopped serve to start again; a peer relay call on the host
+    # does the same, and its readiness probe answers "ready" for a serve the
+    # idle clock stopped without waking it.
+    def _serve_used_url(url):
+        _beads_serve_manager(app).touch_url(url)
+
+    def _serve_ensure_ref(ref):
+        # Called from ``asyncio.to_thread`` (a reader's worker thread): only
+        # the manager, never a cached view whose ``refresh`` schedules on the
+        # event loop. A stale connection view recomputes on its own.
+        return _beads_serve_manager(app).ensure(ref.name, ref)
+
+    def _relay_serve_ensure(route):
+        ref = beads_db.BoardRef(
+            name=route.board, db=str(route.db),
+            root=str(route.workspace))
+        _beads_serve_manager(app).ensure(route.board, ref)
+
+    def _relay_serve_used(board):
+        _beads_serve_manager(app).touch(board)
+
+    def _relay_serve_idle(board):
+        return _beads_serve_manager(app).idle_stopped(board)
+
+    board._serve_used = _serve_used_url
+    board._serve_ensure = _serve_ensure_ref
+    _beads_relay.SERVE_ENSURE_HOOK = _relay_serve_ensure
+    _beads_relay.SERVE_USED_HOOK = _relay_serve_used
+    _beads_relay.SERVE_IDLE_HOOK = _relay_serve_idle
+
     async def _drop_relay_hook(app_) -> None:
-        # The hook is module-wide; an app that is torn down (a test's, a
+        # The hooks are module-wide; an app that is torn down (a test's, a
         # restart's) must not leave a later relay call restarting through it.
         if _beads_relay.SERVE_TIMEOUT_HOOK is _relay_serve_timed_out:
             _beads_relay.SERVE_TIMEOUT_HOOK = None
+        if _beads_relay.SERVE_ENSURE_HOOK is _relay_serve_ensure:
+            _beads_relay.SERVE_ENSURE_HOOK = None
+        if _beads_relay.SERVE_USED_HOOK is _relay_serve_used:
+            _beads_relay.SERVE_USED_HOOK = None
+        if _beads_relay.SERVE_IDLE_HOOK is _relay_serve_idle:
+            _beads_relay.SERVE_IDLE_HOOK = None
 
     app.on_cleanup.append(_drop_relay_hook)
     # Boards another daemon hosts (claunch-mfovj). The link lives on the mesh
@@ -27696,6 +27734,7 @@ async def h_beads_serve_set(request: web.Request) -> web.Response:
                     f"nothing answers at {address} — a bd serve that is not "
                     f"answering is not an address this daemon can use",
                 )
+            manager.set_disabled(name, False)
             try:
                 await asyncio.to_thread(beads_db.set_bd_serve, name, address)
             except store.StoreError as exc:
@@ -27703,6 +27742,7 @@ async def h_beads_serve_set(request: web.Request) -> web.Response:
             _beads_views_changed(request.app)
             return json_response({"board": name, "serve": state.to_dict()})
         state = await asyncio.to_thread(manager.stop, name, ref)
+        manager.set_disabled(name, True)
         _beads_views_changed(request.app)
         return json_response({"board": name, "serve": state.to_dict()})
 
@@ -27710,6 +27750,7 @@ async def h_beads_serve_set(request: web.Request) -> web.Response:
     if not isinstance(enabled, bool):
         return json_error(400, "'enabled' must be true or false")
     if enabled:
+        manager.set_disabled(name, False)
         state = await asyncio.to_thread(manager.start, name, ref)
         if state.state == "running":
             try:
@@ -27718,6 +27759,7 @@ async def h_beads_serve_set(request: web.Request) -> web.Response:
             except store.StoreError as exc:
                 return json_error(500, str(exc))
     else:
+        manager.set_disabled(name, True)
         state = await asyncio.to_thread(manager.stop, name, ref)
     # ``serve.boards`` is part of the cached connection answer, so a toggle
     # changes what that answer shows (claunch-z0lu6).
@@ -27748,6 +27790,7 @@ async def h_beads_serve_restart(request: web.Request) -> web.Response:
         )
     manager = _beads_serve_manager(request.app)
     ref = _beads_row_ref(row)
+    manager.set_disabled(name, False)
     state = await asyncio.to_thread(manager.restart, name, ref)
     _beads_views_changed(request.app)
     return json_response({"board": name, "serve": state.to_dict()})

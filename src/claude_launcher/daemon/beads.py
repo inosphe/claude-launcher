@@ -2378,6 +2378,11 @@ class LocalBackend:
         #: stuck. :class:`Board` sets it so the daemon can restart that serve.
         #: Called from the reading thread, so it must return at once.
         self.on_serve_wedged: Optional[Callable[[Path, str], None]] = None
+        #: ``(url) -> None``, called before a serve read goes out, so the
+        #: daemon's idle clock knows this board's serve is in use
+        #: (claunch-k0cs6.1). :class:`Board` sets it. Called from the reading
+        #: thread, so it must return at once.
+        self.on_serve_used: Optional[Callable[[str], None]] = None
 
     async def run(self, argv: List[str], cwd: str) -> Tuple[int, str, str]:
         """Run ``argv`` and answer ``(code, stdout, stderr)``, or raise
@@ -2521,6 +2526,12 @@ class LocalBackend:
         deadline = min(self._deadline, SERVE_LONG_WAIT)
 
         def fetch():
+            used = self.on_serve_used
+            if used is not None:
+                try:
+                    used(url)
+                except Exception:  # noqa: BLE001 -- a reader must not fail on it
+                    log.exception("beads: the serve-use hook failed for %s", url)
             req = urllib.request.Request(full, headers={"Accept": "application/json"})
             try:
                 with urllib.request.urlopen(req, timeout=deadline) as resp:
@@ -3587,9 +3598,18 @@ class Board:
         #: daemon's restart of a stuck serve (:meth:`ServeManager.recover_wedged`).
         #: Without it a stuck serve is only read around, never restarted.
         self._serve_recover: Optional[Callable[[beads_db.BoardRef, str], None]] = None
+        #: ``(url) -> None``, set by ``api.build_app`` to the serve manager's
+        #: ``touch_url``: a local read through a serve is a use of it
+        #: (claunch-k0cs6.1).
+        self._serve_used: Optional[Callable[[str], None]] = None
+        #: ``(BoardRef) -> object``, set by ``api.build_app`` to the serve
+        #: manager's on-demand ``ensure``: a local read of a board whose serve
+        #: the idle clock stopped starts it again.
+        self._serve_ensure: Optional[Callable[[beads_db.BoardRef], object]] = None
         if isinstance(self._backend, LocalBackend):
             self._backend.serve_url_for = self._serve_url_of
             self._backend.on_serve_wedged = self._on_serve_wedged
+            self._backend.on_serve_used = self._serve_url_used
         #: ``board name -> the relay machine hosting it``, or ``None`` when
         #: this daemon hosts every board it knows. A board with no entry is
         #: LOCAL: that is what every board was before remote access existed,
@@ -5260,6 +5280,7 @@ class Board:
         if from_rows is not None:
             cache[key] = (now, from_rows)
             return from_rows
+        await self._ensure_serve(root)
         bulk = self._local_bulk_read(root, "dependencies")
         if bulk is not None:
             out, complete = await self._bulk_edges(key, root, rows, bulk)
@@ -5397,6 +5418,35 @@ class Board:
         if recover is not None and ref is not None:
             recover(ref, url)
 
+    def _serve_url_used(self, url: str) -> None:
+        """A local read is going out through ``url``: mark it in use."""
+        used = self._serve_used
+        if used is not None:
+            used(url)
+
+    async def _ensure_serve(self, root: Path) -> None:
+        """Start ``root``'s serve again when the idle clock stopped it.
+
+        Called before the first bulk read of a request. A board that never
+        had a serve is left on the ``br`` path (``ServeManager.ensure``
+        answers a stopped state without starting anything unless the idle
+        clock is the one that stopped it); a board whose serve is running
+        already has its URL and costs no call here.
+        """
+        ensure = self._serve_ensure
+        if ensure is None:
+            return
+        ref = self.ref_for(root)
+        if ref is None or self._remote_for(ref.name):
+            return
+        if self._bd_serve_for(ref.name):
+            return
+        try:
+            await asyncio.to_thread(ensure, ref)
+        except Exception as exc:  # noqa: BLE001 -- the reader falls back to br
+            log.warning("beads: starting the idle-stopped serve for %s "
+                        "failed, reading through br: %s", ref.name, exc)
+
     def _local_bulk_read(self, root: Path, name: str) -> Optional[Callable]:
         """The backend's bulk read ``name`` for ``root``, or ``None``.
 
@@ -5517,6 +5567,7 @@ class Board:
         ``parent-child`` filter below is what keeps a ``related`` or
         ``blocks`` neighbour out of the family.
         """
+        await self._ensure_serve(root)
         family_row = self._local_bulk_read(root, "family_row")
         if family_row is not None:
             try:

@@ -40,6 +40,7 @@ written anywhere: ``bd serve`` re-picks its dolt endpoint while starting
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -58,7 +59,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
-from .. import beads_db, cli_beads
+from .. import beads_db, cli_beads, store
 
 log = logging.getLogger(__name__)
 
@@ -821,6 +822,22 @@ class ServeManager:
         #: names that dead serve's group, which a stop must not signal: the
         #: number may belong to something else by now.
         self._released: set = set()
+        #: board -> monotonic time of its last real use: a local read through
+        #: the serve (``touch_url``) or a peer relay call the host answered
+        #: through it (``touch``). Set when a serve starts, so a serve nobody
+        #: ever read is idle from its start.
+        self._last_used: Dict[str, float] = {}
+        #: board -> the lock serialising start/ensure for that board. Two
+        #: readers that find a serve stopped at the same moment start one
+        #: process between them, not two.
+        self._board_locks: Dict[str, threading.RLock] = {}
+        #: boards the operator stopped from the Settings toggle. ``ensure``
+        #: does not start them; ``enabled: true`` clears the mark.
+        self._disabled: set = set()
+        #: boards stopped by the idle clock (not by an operator or pause), so
+        #: the readiness probe can tell "servable, starts on demand" from an
+        #: operator's stop.
+        self._idle_stopped: set = set()
         self._lock = threading.Lock()
 
     # -- reading ---------------------------------------------------------- #
@@ -840,6 +857,202 @@ class ServeManager:
         with self._lock:
             return {name: ServeState(**st.__dict__)
                     for name, st in self._states.items()}
+
+    # -- use and on-demand start (claunch-k0cs6.1) ------------------------ #
+    def _board_lock(self, board: str) -> threading.RLock:
+        with self._lock:
+            lock = self._board_locks.get(board)
+            if lock is None:
+                lock = threading.RLock()
+                self._board_locks[board] = lock
+            return lock
+
+    def touch(self, board: str) -> None:
+        """Record a use of ``board``'s serve (a peer relay call named it).
+
+        An alias name counts for the serve it shares, so the idle clock
+        watches the primary that owns the process.
+        """
+        with self._lock:
+            name = self._aliases.get(board, board)
+            held = set(self._procs) | self._adopted | set(self._external)
+            if name in held:
+                self._last_used[name] = self._clock()
+            elif board in held:
+                self._last_used[board] = self._clock()
+            else:
+                st = self._states.get(name) or self._states.get(board)
+                if st is not None and st.state == "running":
+                    self._last_used[name] = self._clock()
+
+    def touch_url(self, url: str) -> None:
+        """Record a use of whichever serve answers at ``url`` (a local read).
+
+        Matched on the address because the reader holds a root and a URL, not
+        the registry name; a shared serve's alias rows carry the same URL.
+        """
+        key = str(url or "").strip().rstrip("/")
+        if not key:
+            return
+        now = self._clock()
+        with self._lock:
+            for name, st in self._states.items():
+                if (st.state == "running" and st.url
+                        and st.url.strip().rstrip("/") == key):
+                    self._last_used[self._aliases.get(name, name)] = now
+                    self._last_used[name] = now
+
+    def last_used(self, board: str) -> Optional[float]:
+        with self._lock:
+            return self._last_used.get(self._aliases.get(board, board),
+                                       self._last_used.get(board))
+
+    def set_disabled(self, board: str, disabled: bool = True) -> None:
+        """Mark ``board`` as explicitly stopped by the operator (or clear it)."""
+        with self._lock:
+            if disabled:
+                self._disabled.add(board)
+            else:
+                self._disabled.discard(board)
+
+    def idle_stopped(self, board: str) -> bool:
+        """Whether ``board`` was stopped by the idle clock and would start on demand."""
+        with self._lock:
+            if board not in self._idle_stopped:
+                return False
+            if (board in self._disabled or board in self._paused
+                    or board in self._external):
+                return False
+            st = self._states.get(board)
+            # A failed restart stays in ``_idle_stopped`` so ``ensure`` tries
+            # again on the next read, but it is not "idle stopped and ready
+            # to wake": the readiness probe must not answer ready for it.
+            return st is None or st.state == "stopped"
+
+    def ensure(self, board: str, ref: Optional[beads_db.BoardRef] = None) -> ServeState:
+        """Start ``board``'s serve on demand if it is not running.
+
+        The idle clock stops an unused serve and drops its address; the next
+        reader (a local graph read, or a peer relay call on the host daemon)
+        comes here. A running serve is only touched. A board paused for an
+        init window, or explicitly stopped by the operator, is left alone —
+        the caller falls back to what it did before serves existed.
+
+        Serialised per board, so concurrent readers start one process.
+        """
+        with self._board_lock(board):
+            with self._lock:
+                if board in self._paused:
+                    paused = self._states.get(board)
+                    if paused is not None and paused.state not in ("stopped", "failed"):
+                        return ServeState(**paused.__dict__)
+                    return ServeState(board=board, state="stopped",
+                                      detail="paused for an init window")
+                if board in self._disabled:
+                    off = self._states.get(board)
+                    if off is not None and off.state not in ("stopped", "failed"):
+                        return ServeState(**off.__dict__)
+                    return ServeState(board=board, state="stopped",
+                                      detail="stopped by the operator")
+                existing = self._states.get(board)
+                external = board in self._external
+                running = bool(existing is not None and existing.state == "running"
+                               and existing.url and not external)
+                if not running and board not in self._idle_stopped:
+                    # Not a board the idle clock stopped: a board with no
+                    # serve configured at all stays on the ``br`` path. Only
+                    # a serve this daemon already had and gave up for idleness
+                    # comes back on demand.
+                    return (ServeState(**existing.__dict__) if existing is not None
+                            else ServeState(
+                                board=board, state="stopped",
+                                detail="no bd serve configured for this board"))
+            if running:
+                self.touch(board)
+                return ServeState(**existing.__dict__)
+            if ref is None:
+                beads_dir = self._dirs.get(board)
+                if beads_dir is not None:
+                    ref = beads_db.BoardRef(
+                        name=board, db=str(Path(beads_dir) / "beads.db"),
+                        root=str(Path(beads_dir).parent))
+                else:
+                    with contextlib.suppress(Exception):
+                        for row in beads_db.listing():
+                            if row.get("board") == board and row.get("db"):
+                                ref = beads_db.BoardRef(
+                                    name=board, db=row["db"],
+                                    root=row.get("root") or "",
+                                    workspace=row.get("workspace") or "",
+                                    configured=bool(row.get("configured")))
+                                break
+            if ref is None:
+                return ServeState(board=board, state="failed",
+                                  detail="no board directory known for this board")
+            state = self.start(board, ref)
+            if state.state == "running" and state.url:
+                with self._lock:
+                    self._idle_stopped.discard(board)
+                with contextlib.suppress(Exception):
+                    beads_db.set_bd_serve(board, state.url)
+            return state
+
+    def idle_sweep(self, idle_seconds: float,
+                   now: Optional[float] = None) -> list:
+        """Stop serves this daemon owns that nothing has used for ``idle_seconds``.
+
+        Only a serve this daemon owns (spawned or adopted) is stopped; an
+        operator's own serve (``_external``) and a board paused for an init
+        window are left alone. Returns the names stopped.
+        """
+        if idle_seconds <= 0:
+            return []
+        now = self._clock() if now is None else now
+        with self._lock:
+            owned = sorted(
+                (set(self._procs) | set(self._adopted))
+                - set(self._external) - set(self._paused))
+            due = [b for b in owned
+                   if now - self._last_used.get(b, now) >= idle_seconds]
+        stopped = []
+        for board in due:
+            with self._board_lock(board):
+                with self._lock:
+                    if board not in self._procs and board not in self._adopted:
+                        continue
+                    if board in self._external or board in self._paused:
+                        continue
+                    if now - self._last_used.get(board, now) < idle_seconds:
+                        continue
+                    beads_dir = self._dirs.get(board)
+                    if beads_dir is not None and is_real_board(beads_dir):
+                        # A board a test marked real belongs to the REAL
+                        # daemon; stop_all and pause_all skip it for the same
+                        # reason (claunch-k4trz).
+                        log.info("bd serve: not stopping real board %s", board)
+                        continue
+                    dependants = [a for a, p in self._aliases.items() if p == board]
+                try:
+                    self._stop(board, None, keep_setting=False)
+                except Exception as exc:            # noqa: BLE001
+                    log.warning("bd serve: stopping idle board %s failed: %s",
+                                board, exc)
+                    continue
+                with self._lock:
+                    self._idle_stopped.add(board)
+                    self._idle_stopped.update(dependants)
+                self._remember(ServeState(
+                    board=board, state="stopped",
+                    detail="stopped after idle; starts on demand"))
+                for alias in dependants:
+                    self._remember(ServeState(
+                        board=alias, state="stopped",
+                        detail=f"board {board}'s serve, which it shared, was "
+                               f"stopped after idle; starts on demand"))
+                stopped.append(board)
+        if stopped:
+            log.info("bd serve: stopped idle boards: %s", ", ".join(stopped))
+        return stopped
 
     # -- lifecycle -------------------------------------------------------- #
     def start(self, board: str, ref: beads_db.BoardRef) -> ServeState:
@@ -863,6 +1076,12 @@ class ServeManager:
         A failure at any step stops whatever was spawned and answers a
         ``failed`` state whose ``detail`` is upstream's own sentence.
         """
+        with self._board_lock(board):
+            with self._lock:
+                self._disabled.discard(board)
+            return self._start(board, ref)
+
+    def _start(self, board: str, ref: beads_db.BoardRef) -> ServeState:
         workspace = Path(ref.db).parent.parent
         beads_dir = Path(ref.db).parent
         with self._lock:
@@ -870,6 +1089,8 @@ class ServeManager:
             external = board in self._external
             if (existing is not None and existing.state == "running"
                     and not external):
+                self._last_used[board] = self._clock()
+                self._idle_stopped.discard(board)
                 return ServeState(**existing.__dict__)
         if external:
             settled = self._recheck_external(board)
@@ -901,6 +1122,8 @@ class ServeManager:
                 self._adopted.add(board)
                 self._external.pop(board, None)
                 self._released.discard(board)
+                self._last_used[board] = self._clock()
+                self._idle_stopped.discard(board)
             self._remember(state)
             return state
         if not beads_dir.is_dir():
@@ -953,6 +1176,8 @@ class ServeManager:
             self._procs[board] = proc
             self._dirs[board] = beads_dir
             self._released.discard(board)
+            self._last_used[board] = self._clock()
+            self._idle_stopped.discard(board)
         state = ServeState(
             board=board, state="running", url=url, pid=proc.pid,
             pgid=int(record["pgid"]), detail="",
@@ -1000,6 +1225,10 @@ class ServeManager:
             with self._lock:
                 self._aliases[board] = other
                 self._dirs[board] = beads_dir
+                now = self._clock()
+                self._last_used[board] = now
+                self._last_used[other] = now
+                self._idle_stopped.discard(board)
             self._remember(shared)
             log.info("bd serve: board %s shares board %s's serve at %s "
                      "(both name %s)", board, other, state.url, here)
@@ -1064,6 +1293,8 @@ class ServeManager:
               *, keep_setting: bool) -> ServeState:
         with self._lock:
             primary = self._aliases.pop(board, None)
+            self._last_used.pop(board, None)
+            self._idle_stopped.discard(board)
             if primary is not None:
                 # An alias owns no process: stopping it must not kill the
                 # serve its primary board is still using.
@@ -1095,6 +1326,8 @@ class ServeManager:
             proc = self._procs.pop(board, None)
             self._adopted.discard(board)
             beads_dir = self._dirs.pop(board, None)
+            self._last_used.pop(board, None)
+            self._idle_stopped.discard(board)
             # The aliases sharing this serve lose it with this stop. They are
             # settled here, once, so a later stop of the alias finds nothing
             # to kill (stop_all walks every name it knew at the start).
@@ -1102,6 +1335,8 @@ class ServeManager:
             for alias in dependants:
                 self._aliases.pop(alias, None)
                 self._dirs.pop(alias, None)
+                self._last_used.pop(alias, None)
+                self._idle_stopped.discard(alias)
         for alias in dependants:
             self._remember(ServeState(
                 board=alias, state="stopped",
@@ -1445,6 +1680,8 @@ class ServeManager:
             with self._lock:
                 if board not in self._procs and board not in self._adopted:
                     self._external[board] = "address given in the setting"
+                self._last_used[board] = self._clock()
+                self._idle_stopped.discard(board)
         else:
             state = ServeState(
                 board=board, state="failed", url=target,
@@ -1526,6 +1763,8 @@ class ServeManager:
                 self._external.pop(board, None)
                 self._released.discard(board)
                 self._adopted.add(board)
+                self._last_used[board] = self._clock()
+                self._idle_stopped.discard(board)
             self._remember(adopted)
             log.info("bd serve: board %s: the serve at %s now passes the "
                      "identity check; adopted", board, url)
@@ -1702,6 +1941,64 @@ class ServeManager:
         self._remember(state)
         log.warning("bd serve: board %s failed: %s", board, detail)
         return state
+
+
+#: Seconds between idle passes for the bd serve idle clock.
+IDLE_INTERVAL = 60.0
+
+
+def idle_threshold_seconds(cfg: Optional[dict] = None) -> float:
+    """The configured idle threshold for bd serves in seconds; 0 means off."""
+    cfg = store.daemon_config() if cfg is None else cfg
+    try:
+        minutes = float(cfg.get("bd_serve_idle_minutes") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, minutes * 60.0)
+
+
+class IdleClock:
+    """Runs :meth:`ServeManager.idle_sweep` every :data:`IDLE_INTERVAL` seconds.
+
+    The threshold is read from ``daemon.bd_serve_idle_minutes`` on every
+    pass, like :class:`daemon.hold.HoldClock`, so an operator's change applies
+    without a restart; 0 turns the idle stop off.
+    """
+
+    def __init__(
+        self,
+        manager: ServeManager,
+        *,
+        interval: float = IDLE_INTERVAL,
+        config: Callable[[], dict] = store.daemon_config,
+    ) -> None:
+        self.manager = manager
+        self.interval = interval
+        self.config = config
+        self._task: Optional[asyncio.Task] = None
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.ensure_future(self._run())
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _run(self) -> None:
+        while True:
+            await asyncio.sleep(self.interval)
+            try:
+                threshold = idle_threshold_seconds(self.config())
+                if threshold <= 0:
+                    continue
+                await asyncio.to_thread(
+                    self.manager.idle_sweep, threshold, time.monotonic())
+            except Exception:  # noqa: BLE001 -- the clock outlives a bad pass
+                log.exception("bd serve idle pass failed")
 
 
 def kill_process_group(
@@ -2913,9 +3210,10 @@ def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
 
 __all__ = [
     "ADDR_FILE", "LOCK_FILE", "READY_PATH", "REAL_BOARDS_ENV", "REQUIRED_KEYS",
-    "ServeError",
+    "IDLE_INTERVAL", "IdleClock", "ServeError",
     "ServeManager", "ServePauser", "ServeState", "addr_path", "bootstrap",
-    "clear_record", "dial_ready", "is_real_board", "kill_process_group",
+    "clear_record", "dial_ready", "idle_threshold_seconds", "is_real_board",
+    "kill_process_group",
     "probe", "read_record", "reap_orphans", "real_board_dirs",
     "servable", "serve_if_servable", "status_rows", "warn_unrecorded_serves",
     "write_record",

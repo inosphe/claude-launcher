@@ -93,6 +93,20 @@ CALL_TIMEOUT = 20.0
 #: Called from the relay's worker thread, so it must return at once.
 SERVE_TIMEOUT_HOOK = None
 
+#: Idle stop and on-demand start on the board host (claunch-k0cs6.1).
+#:
+#: ``SERVE_ENSURE_HOOK(route) -> None`` starts the board's serve again when
+#: the idle clock stopped it, before a peer call is sent to it. ``SERVE_USED_HOOK
+#: (board) -> None`` marks the board's serve as in use; the readiness probe
+#: (``ready``) does not mark it, so polling never keeps a serve alive.
+#: ``SERVE_IDLE_HOOK(board) -> bool`` answers whether the board's serve was
+#: stopped by the idle clock and would start on demand; the readiness probe
+#: then answers success without waking it. ``api.build_app`` sets all three;
+#: ``None`` keeps the plain "send to the address" behaviour.
+SERVE_ENSURE_HOOK = None
+SERVE_USED_HOOK = None
+SERVE_IDLE_HOOK = None
+
 #: Readiness probe. ``/healthz`` is LIVENESS only -- it answers from the
 #: process and never touches the database, so it stays green while the board
 #: is unreachable. This is the operation that answers "is the board readable".
@@ -778,6 +792,27 @@ class BoardRoute:
         return True
 
     def _send(self, operation: str, payload: dict) -> dict:
+        if operation == "ready":
+            # A probe of a serve the idle clock stopped answers "ready": the
+            # serve is servable and starts on the next real call. Waking it
+            # for a probe would defeat the idle stop.
+            idle = SERVE_IDLE_HOOK
+            if idle is not None:
+                try:
+                    if idle(self.board):
+                        return {}
+                except Exception:  # noqa: BLE001 -- the probe still dials
+                    log.exception("beads relay: the serve-idle hook failed for %s",
+                                  self.board)
+        else:
+            # A real call marks the board's serve as in use.
+            used = SERVE_USED_HOOK
+            if used is not None:
+                try:
+                    used(self.board)
+                except Exception:  # noqa: BLE001 -- the call still goes out
+                    log.exception("beads relay: the serve-use hook failed for %s",
+                                  self.board)
         # ``_compose`` returns the body, not just the route: it is the thing
         # that takes ``id`` out of the payload for the path, so the body it
         # hands back is the one to write. Serializing ``payload`` here instead
@@ -987,7 +1022,22 @@ async def call(route: BoardRoute, operation: str,
 
     ``actor`` rides through to :meth:`BoardRoute.request`, which stamps it on
     a write.
+
+    A call the host answers through its ``bd serve`` (anything but a
+    :data:`CLI_OPERATIONS` call and the ``ready`` probe) asks the host's
+    on-demand hook to start the serve again first when the idle clock stopped
+    it (claunch-k0cs6.1). A failed ensure is logged and the call goes out
+    anyway, so the caller reads the relay's own reason.
     """
+    if (operation not in CLI_OPERATIONS and operation != "ready"
+            and cli_beads.call_policy_operation_reason(operation) is None):
+        ensure = SERVE_ENSURE_HOOK
+        if ensure is not None:
+            try:
+                await asyncio.to_thread(ensure, route)
+            except Exception:  # noqa: BLE001 -- the call reports its own failure
+                log.exception("beads relay: starting board %s's serve on demand "
+                              "failed", route.board)
     return await asyncio.to_thread(route.request, operation, payload, actor)
 
 
