@@ -25,7 +25,7 @@ import weakref
 from dataclasses import dataclass, field, replace
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
-from .. import borrowing, harnesses as harness_registry, pytest_basetemp, session_env, window_enforce
+from .. import borrowing, compact_range, harnesses as harness_registry, pytest_basetemp, session_env, window_enforce
 from .. import (
     credentials, lineage, pi_provider, profile as profile_mod, profile_keys,
     projects, providers, routing, runner,
@@ -1775,6 +1775,10 @@ def build_command(
     # itself is created by ``Session.__init__``, like the scratch above.
     env["CLAUNCH_TEST_DIR"] = str(pytest_basetemp.session_test_dir(sdef.name))
     env.update(sdef.env)
+    # A compaction range (claunch-iod34) moves claude's own threshold to the
+    # range's max, over a window the session or its profile pinned; auto
+    # compact switched off wins and leaves the env as it is.
+    compact_range.apply(env, claude=str(sdef.harness or CLAUDE_HARNESS) == CLAUDE_HARNESS)
     # Test runners refuse to start without a window grant (window_enforce):
     # node through NODE_OPTIONS, pytest through PYTEST_PLUGINS. After the
     # session's own env, so a NODE_OPTIONS or PYTHONPATH it sets is kept.

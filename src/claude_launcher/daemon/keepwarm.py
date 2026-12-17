@@ -348,6 +348,49 @@ def evaluate(
     return view
 
 
+COMPACT_TEXT = "/compact"
+
+
+def compact_decision(
+    view: dict,
+    *,
+    rng: Optional[Tuple[int, int]],
+    tokens: Optional[int],
+    idle: bool,
+    last_compact: Optional[float],
+    now: float,
+) -> Optional[str]:
+    """Why ``/compact`` should be typed into this session now, or ``None``.
+
+    A pure function over the keep-warm ``view`` (claunch-iod34). The session
+    must have a compaction range (auto compact on), a context at or past the
+    range's ``min``, and sit idle with its cache still warm but due to expire
+    — the point a keep-warm ping would go. While keep-warm keeps the cache
+    warm (a mode is active) the ping goes instead: compacting then would throw
+    away the cache keep-warm is paying to hold. A session typed ``/compact``
+    once is left alone until model activity follows it.
+    """
+    if rng is None or tokens is None or not idle:
+        return None
+    if tokens < rng[0]:
+        return None
+    if view.get("modes"):
+        return None
+    last = view.get("last_activity")
+    age = view.get("age")
+    if last is None or age is None:
+        return None
+    ttl_s = float(view.get("ttl_seconds") or TTL_SECONDS[DEFAULT_TTL])
+    if age >= ttl_s:
+        return None  # already cold: compacting now pays the full prefill
+    if age < ping_interval(ttl_s):
+        return None
+    if last_compact is not None and last_compact >= last:
+        return None
+    return (f"context {tokens} >= range min {rng[0]}, idle {int(age)}s of "
+            f"a {int(ttl_s)}s cache")
+
+
 # --------------------------------------------------------------------------- #
 # the clock
 # --------------------------------------------------------------------------- #
@@ -382,6 +425,8 @@ class KeepWarmClock:
         self.reader = TranscriptReader()
         self._armed: Dict[str, float] = {}
         self._pinged: Dict[str, float] = {}
+        # When the clock last typed /compact into each session (claunch-iod34).
+        self._compacted: Dict[str, float] = {}
         self._views: Dict[str, dict] = {}
         # The last tick's transcript reads, {name: (last_activity, ttl)}, so a
         # settings write can re-evaluate one session without touching disk.
@@ -454,14 +499,20 @@ class KeepWarmClock:
         self._reads = dict(reads)
         views: Dict[str, dict] = {}
         due = []
+        compact = []
         for session in sessions:
             name = session.sdef.name
             view = self._evaluate_one(session, stamp, episodes, limit, arm=True)
             views[name] = view
             if view["due"]:
                 due.append(session)
+                continue
+            why = self._compact_reason(session, view, stamp)
+            if why:
+                view["compact_due"] = why
+                compact.append(session)
         self._views = views
-        for book in (self._armed, self._pinged):
+        for book in (self._armed, self._pinged, self._compacted):
             for name in list(book):
                 if name not in views:
                     del book[name]
@@ -469,7 +520,59 @@ class KeepWarmClock:
         for session in due:
             if await self._ping(session, stamp):
                 sent.append(session.sdef.name)
+        for session in compact:
+            if await self._compact(session, stamp):
+                sent.append(session.sdef.name)
         return sent
+
+    def _compact_reason(self, session, view: dict, stamp: float) -> Optional[str]:
+        """Why the range wants ``/compact`` in this idle session now."""
+        from . import ctxsize
+
+        sdef = session.sdef
+        try:
+            rng = ctxsize.compact_range_of(sdef)
+            if rng is None:
+                return None
+            reading = ctxsize.for_session(sdef) or {}
+            idle = session.status() == "idle" and not getattr(session, "held_at", None)
+        except Exception:
+            log.exception("keep-warm: reading %r for the compaction range failed", sdef.name)
+            return None
+        view["compact_range"] = list(rng)
+        return compact_decision(
+            view,
+            rng=rng,
+            tokens=reading.get("tokens"),
+            idle=idle,
+            last_compact=self._compacted.get(sdef.name),
+            now=stamp,
+        )
+
+    async def _compact(self, session, stamp: float) -> bool:
+        from .session import delivery_wake
+
+        name = session.sdef.name
+        # Look again right before typing: a turn may have started since the
+        # tick read the status, and /compact must not land in one.
+        try:
+            if session.status() != "idle":
+                return False
+        except Exception:
+            return False
+        try:
+            with delivery_wake("notice"):
+                delivered = await session.deliver(COMPACT_TEXT)
+        except Exception:
+            log.exception("compaction-range /compact to %r failed", name)
+            return False
+        if delivered:
+            self._compacted[name] = stamp
+            view = self._views.get(name)
+            if view is not None:
+                view["last_compact"] = stamp
+            log.info("compaction range: /compact delivered to %r", name)
+        return bool(delivered)
 
     def _evaluate_one(self, session, stamp, episodes, limit, *, arm: bool) -> dict:
         sdef = session.sdef

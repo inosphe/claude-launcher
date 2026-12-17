@@ -57,6 +57,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .. import harnesses as harness_registry
 from .. import auto_compact as auto_compact_mod
+from .. import compact_range as compact_range_mod
 from .. import lineage, providers, transcripts
 from .. import profile as profile_mod
 from . import codex_sessions
@@ -930,7 +931,15 @@ def compact_window_of(sdef) -> Optional[int]:
         # Nothing compacts this session automatically, so there is no
         # threshold to draw; the gauge falls back to the model's window.
         return None
-    if COMPACT_WINDOW_ENV in own:
+    claude = getattr(sdef, "harness", None) in (None, "", CLAUDE_HARNESS)
+    if claude and compact_range_mod.RANGE_ENV in own:
+        # The session's own range: its max is what the spawn wrote
+        # (compact_range.apply), over any window (claunch-iod34).
+        rng = compact_range_mod.of_env(own)
+        if rng is not None:
+            return rng[1]
+    if COMPACT_WINDOW_ENV in own and not (
+            claude and compact_range_mod.RANGE_ENV in lineage_env_of(sdef)):
         return _window_value(own[COMPACT_WINDOW_ENV])
     key = (str(getattr(sdef, "profile", "") or ""),
            str(getattr(sdef, "borrow", "") or ""),
@@ -953,7 +962,13 @@ def compact_window_of(sdef) -> Optional[int]:
             declared = providers.spec_for(
                 prof, providers.resolve_name(auth)
             ).auto_compact_at
-        raw = lineage.effective_env(prof).get(COMPACT_WINDOW_ENV, raw)
+        chain = lineage.effective_env(prof)
+        raw = chain.get(COMPACT_WINDOW_ENV, raw)
+        if getattr(sdef, "harness", None) in (None, "", CLAUDE_HARNESS):
+            rng = compact_range_mod.of_env({**chain, **own})
+            if rng is not None:
+                _windows[key] = (rng[1], now)
+                return rng[1]
     except Exception:
         pass
     if getattr(sdef, "harness", None) != CLAUDE_HARNESS:
@@ -967,6 +982,20 @@ def compact_window_of(sdef) -> Optional[int]:
             value = declared
     _windows[key] = (value, now)
     return value
+
+
+def compact_range_of(sdef) -> Optional[Tuple[int, int]]:
+    """This claude session's compaction range ``(min, max)``, or ``None``.
+
+    The session's own env over its profile chain's env, as the spawn layers
+    them; auto compact switched off in the session's own env wins
+    (claunch-iod34). Other harnesses have no range."""
+    if getattr(sdef, "harness", None) not in (None, "", CLAUDE_HARNESS):
+        return None
+    own = getattr(sdef, "env", None) or {}
+    merged = dict(lineage_env_of(sdef)) if compact_range_mod.RANGE_ENV not in own else {}
+    merged.update(own)
+    return compact_range_mod.of_env(merged)
 
 
 def lineage_env_of(sdef) -> dict:
