@@ -21,6 +21,7 @@ only ever overwrites in place and the wheel has nothing to scroll.
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
@@ -34,6 +35,8 @@ from typing import Callable, Deque, List, Optional, Set, Tuple
 log = logging.getLogger(__name__)
 
 import pyte
+from pyte.screens import Margins as _PyteMargins
+from pyte.screens import Screen as _PyteScreen
 
 from . import periodic_stats
 
@@ -87,6 +90,263 @@ def _sgr(char) -> str:
     params += _color_params(char.fg, 30)
     params += _color_params(char.bg, 40)
     return ";".join(params)
+
+
+# --------------------------------------------------------------------------- #
+# compressed scrollback rows (claunch-k0cs6.3)
+# --------------------------------------------------------------------------- #
+#: Marks a wide-glyph continuation cell (pyte stores ``data == ""`` there) in a
+#: compressed row's per-column text. NUL cannot be drawn as cell text: pyte's
+#: ``draw`` stops on an unprintable character, so a real cell never holds it.
+_STUB = "\x00"
+
+
+class _CompressedRow:
+    """One scrollback row kept as text plus style runs instead of pyte cells.
+
+    pyte's ``HistoryScreen.index`` moves the whole ``StaticDefaultDict`` row
+    into ``history.top`` unchanged, so every scrolled-off line keeps one
+    ``Char`` namedtuple per written cell (measured at 1.4 GB of ``Char`` plus
+    0.5 GB of row dicts across 42 sessions on this machine). A compressed row
+    stores what the two renderers read -- each column's glyph text, each
+    column's SGR parameter string, and the row's default cell -- as flat
+    immutable tuples.
+
+    ``width`` is the number of columns stored from column 0; columns past it
+    render as the default cell, exactly as a missing key in pyte's sparse row
+    did. ``text`` holds one character per column with :data:`_STUB` standing in
+    for an empty continuation cell; only rows whose cells hold multi-character
+    text (a combining sequence pyte normalized) fall back to ``columns``.
+    ``run_starts``/``run_sgrs`` are the SGR transitions over ``0..width-1``.
+    """
+
+    __slots__ = (
+        "width",
+        "text",
+        "columns",
+        "run_starts",
+        "run_sgrs",
+        "default_data",
+        "default_sgr",
+    )
+
+    def __init__(
+        self,
+        width: int,
+        text: Optional[str],
+        columns: Optional[Tuple[str, ...]],
+        run_starts: Tuple[int, ...],
+        run_sgrs: Tuple[str, ...],
+        default_data: str,
+        default_sgr: str,
+    ) -> None:
+        self.width = width
+        self.text = text
+        self.columns = columns
+        self.run_starts = run_starts
+        self.run_sgrs = run_sgrs
+        self.default_data = default_data
+        self.default_sgr = default_sgr
+
+
+def _char_attrs(char) -> Tuple:
+    """The cell fields :func:`_sgr` reads, usable as a cache key."""
+    return (
+        char.fg, char.bg, char.bold, char.italics,
+        char.underscore, char.blink, char.reverse, char.strikethrough,
+    )
+
+
+#: A blank row with the ordinary default cell (space, SGR "0"). One instance
+#: is shared by every such scrollback row: blank lines are common in scrollback
+#: and the row carries no data, so a whole screen of them costs one object.
+_EMPTY_COMPRESSED_ROW = _CompressedRow(0, "", None, (), (), " ", "0")
+
+
+def _compress_row(row) -> _CompressedRow:
+    """Turn one pyte row (a sparse column -> Char mapping) into a compressed row.
+
+    The representation is exact for both renderers: :meth:`ScreenState._row_text`
+    reads only ``data`` per column, and :meth:`ScreenState._row_with_attrs`
+    reads ``data`` and ``_sgr(char)`` per column, so those two values per column
+    plus the row's default cell reproduce every output. A stored cell equal to
+    the default is dropped, and trailing default columns are not stored --
+    both render identically to a missing key.
+    """
+    default = getattr(row, "default", None)
+    if default is not None:
+        default_data = default.data
+        sgr_cache = {}
+        default_sgr = _sgr(default)
+        sgr_cache[_char_attrs(default)] = default_sgr
+    else:
+        default_data = " "
+        default_sgr = "0"
+        sgr_cache = {}
+
+    cells = {}
+    max_x = -1
+    for x, cell in row.items():
+        if not isinstance(x, int) or x < 0:
+            continue
+        data = cell.data
+        try:
+            key = _char_attrs(cell)
+        except AttributeError:
+            sgr = _sgr(cell)
+        else:
+            sgr = sgr_cache.get(key)
+            if sgr is None:
+                sgr = _sgr(cell)
+                sgr_cache[key] = sgr
+        if data == default_data and sgr == default_sgr:
+            continue
+        cells[x] = (data, sgr)
+        if x > max_x:
+            max_x = x
+
+    width = max_x + 1
+    if width == 0:
+        if default_data == " " and default_sgr == "0":
+            return _EMPTY_COMPRESSED_ROW
+        return _CompressedRow(
+            0, "", None, (), (), default_data, default_sgr
+        )
+
+    col_data = [default_data] * width
+    col_sgr = [default_sgr] * width
+    for x, (data, sgr) in cells.items():
+        col_data[x] = data
+        col_sgr[x] = sgr
+
+    simple = default_data != _STUB
+    if simple:
+        for data in col_data:
+            if len(data) == 0:
+                continue
+            if len(data) == 1 and data != _STUB:
+                continue
+            simple = False
+            break
+    if simple:
+        text = "".join(_STUB if data == "" else data for data in col_data)
+        columns = None
+    else:
+        text = None
+        columns = tuple(col_data)
+
+    run_starts = [0]
+    run_sgrs = [col_sgr[0]]
+    for x in range(1, width):
+        sgr = col_sgr[x]
+        if sgr != run_sgrs[-1]:
+            run_starts.append(x)
+            run_sgrs.append(sgr)
+
+    return _CompressedRow(
+        width,
+        text,
+        columns,
+        tuple(run_starts),
+        tuple(run_sgrs),
+        default_data,
+        default_sgr,
+    )
+
+
+def _compress_for_history(row, columns: int):
+    """Compress a row on its way into scrollback; never raise into the feed.
+
+    The feed path must not fail on any cell combination (claunch-k0cs6.3): if
+    compression cannot handle an unexpected row shape, keep the raw pyte row --
+    the renderers still read it -- rather than losing the feed slice.
+    """
+    del columns  # rendered width is applied at read time, as it always was
+    try:
+        return _compress_row(row)
+    except Exception:  # noqa: BLE001 -- see docstring
+        log.debug("scrollback row compression failed; keeping raw row", exc_info=True)
+        return row
+
+
+def _compressed_data(row: _CompressedRow, x: int) -> str:
+    if row.text is not None:
+        ch = row.text[x]
+        return "" if ch == _STUB else ch
+    return row.columns[x]
+
+
+def _compressed_sgr(row: _CompressedRow, x: int) -> str:
+    return row.run_sgrs[bisect_right(row.run_starts, x) - 1]
+
+
+def _compressed_row_text(row: _CompressedRow, cols: int) -> str:
+    """The text :meth:`ScreenState._row_text` would give for a compressed row."""
+    limit = min(cols, row.width)
+    if row.text is not None:
+        body = row.text[:limit]
+        if _STUB in body:
+            body = body.replace(_STUB, "")
+    else:
+        body = "".join(row.columns[:limit])
+    pad = cols - row.width
+    if pad > 0:
+        body += row.default_data * pad
+    return body.rstrip()
+
+
+def _compressed_row_attrs(row: _CompressedRow, cols: int) -> str:
+    """The ANSI row :meth:`ScreenState._row_with_attrs` would give."""
+    width = row.width
+    default_data = row.default_data
+    default_sgr = row.default_sgr
+    end = cols
+    if end > width:
+        # Columns past the stored width share the default cell; if it is a
+        # trimmable blank, skip the whole default tail in one step.
+        if default_data in ("", " ") and default_sgr == "0":
+            end = width
+    while end and end <= width:
+        if (_compressed_data(row, end - 1) in ("", " ")
+                and _compressed_sgr(row, end - 1) == "0"):
+            end -= 1
+        else:
+            break
+
+    out: List[str] = []
+    current = None
+    stored = min(end, width)
+    if stored:
+        starts = row.run_starts
+        sgrs = row.run_sgrs
+        text = row.text
+        columns = row.columns
+        ri = 0
+        n_runs = len(starts)
+        for x in range(stored):
+            while ri + 1 < n_runs and starts[ri + 1] <= x:
+                ri += 1
+            if text is not None:
+                ch = text[x]
+                data = "" if ch == _STUB else ch
+            else:
+                data = columns[x]
+            if not data:
+                continue
+            sgr = sgrs[ri]
+            if sgr != current:
+                out.append("\x1b[" + sgr + "m")
+                current = sgr
+            out.append(data)
+    if end > width and default_data:
+        sgr = default_sgr
+        if sgr != current:
+            out.append("\x1b[" + sgr + "m")
+            current = sgr
+        out.append(default_data * (end - width))
+    if current not in (None, "0"):
+        out.append("\x1b[0m")
+    return "".join(out)
 
 #: Bytes kept from the previous chunk so a mode sequence split across two
 #: chunks is still recognised.
@@ -176,6 +436,60 @@ for _event in sorted(pyte.HistoryScreen._wrapped):
     if callable(getattr(pyte.HistoryScreen, _event, None)):
         setattr(_HistoryScreen, _event, _wrapped_event(_event))
 del _event
+
+
+def _history_index(self) -> None:
+    """``index`` with the row appended to top history stored compressed.
+
+    pyte's ``HistoryScreen.index`` appends the ``buffer[top]`` row mapping
+    itself, which keeps one ``Char`` per cell alive for as long as the line is
+    in scrollback (claunch-k0cs6.3). Everything else -- the event hooks and
+    the line shift -- is pyte's.
+    """
+    self.before_event("index")
+    top, bottom = self.margins or _PyteMargins(0, self.lines - 1)
+    if self.cursor.y == bottom:
+        self.history.top.append(
+            _compress_for_history(self.buffer[top], self.columns)
+        )
+    _PyteScreen.index(self)
+    self.after_event("index")
+
+
+def _history_reverse_index(self) -> None:
+    """``reverse_index`` with the row appended to bottom history compressed."""
+    self.before_event("reverse_index")
+    top, bottom = self.margins or _PyteMargins(0, self.lines - 1)
+    if self.cursor.y == top:
+        self.history.bottom.append(
+            _compress_for_history(self.buffer[bottom], self.columns)
+        )
+    _PyteScreen.reverse_index(self)
+    self.after_event("reverse_index")
+
+
+def _history_paging_unsupported(self) -> None:
+    """History paging cannot move compressed rows back onto the pyte grid.
+
+    ``prev_page``/``next_page`` move raw ``buffer`` row mappings between the
+    grid and ``history``; the rows here are :class:`_CompressedRow` and pyte
+    does not know how to put them back onto ``buffer``. claunch never pages
+    history (virtual scroll reads ``history_sequence``/``repaint_sequence``),
+    so raising is the safe boundary: a caller that tries gets a clear error
+    instead of a grid holding compressed rows. ``ScreenState`` keeps the
+    history ``position`` at ``size``, so pyte's ``before_event`` never calls
+    this internally.
+    """
+    raise NotImplementedError(
+        "scrollback rows are compressed; pyte history paging "
+        "(prev_page/next_page) is not supported"
+    )
+
+
+_HistoryScreen.index = _history_index
+_HistoryScreen.reverse_index = _history_reverse_index
+_HistoryScreen.prev_page = _history_paging_unsupported
+_HistoryScreen.next_page = _history_paging_unsupported
 
 
 # --------------------------------------------------------------------------- #
@@ -565,6 +879,8 @@ class ScreenState:
         never stored keeps the default character.
         """
         cols = self._screen.columns
+        if isinstance(line, _CompressedRow):
+            return _compressed_row_text(line, cols)
         default = getattr(line, "default", None)
         chars = [(default.data if default is not None else " ")] * cols
         for x, cell in line.items():
@@ -827,6 +1143,8 @@ class ScreenState:
 
     def _row_with_attrs(self, row) -> str:
         cols = self._screen.columns
+        if isinstance(row, _CompressedRow):
+            return _compressed_row_attrs(row, cols)
         # ``row`` is pyte's StaticDefaultDict — a mapping keyed by column, so
         # ``len(row)`` is the number of cells ever written, NOT the row's
         # width. A row drawn sparsely (a cursor jump past untouched cells to a

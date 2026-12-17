@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from claude_launcher.daemon.screen import ScreenState
 
 
@@ -1005,16 +1007,26 @@ def test_the_fast_screen_draws_what_pytes_history_screen_draws():
     assert (fast.cursor.x, fast.cursor.y) == (plain.cursor.x, plain.cursor.y)
     assert [dict(fast.buffer[y]) for y in range(fast.lines)] == \
         [dict(plain.buffer[y]) for y in range(plain.lines)]
-    assert [dict(line) for line in fast.history.top] == \
-        [dict(line) for line in plain.history.top]
+    # Scrollback rows are stored compressed on the fast screen; both
+    # renderers must produce what pyte's raw rows produce.
+    renderer = ScreenState(plain.columns, plain.lines)
     assert len(fast.history.top) > 0
+    assert len(fast.history.top) == len(plain.history.top)
+    assert [renderer._row_text(line) for line in fast.history.top] == \
+        [renderer._row_text(line) for line in plain.history.top]
+    assert [renderer._row_with_attrs(line) for line in fast.history.top] == \
+        [renderer._row_with_attrs(line) for line in plain.history.top]
 
-    for scr in (plain, fast):  # paging is one of the wrapped events
-        scr.prev_page()
-    assert fast.display == plain.display
-    assert fast.history.position == plain.history.position
+    # Paging moves raw rows back onto the grid; compressed rows cannot go
+    # there, so the fast screen refuses page turns instead of corrupting it.
+    with pytest.raises(NotImplementedError):
+        fast.prev_page()
+    with pytest.raises(NotImplementedError):
+        fast.next_page()
+    assert fast.history.position == fast.history.size
+
     for scr in (plain, fast):
-        scr.draw("x")  # before_event snaps back to the bottom first
+        scr.draw("x")
     assert fast.display == plain.display
     assert fast.history.position == plain.history.position == plain.history.size
 
