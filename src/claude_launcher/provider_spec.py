@@ -164,6 +164,8 @@ HARNESS_OPTION_CHANNELS: Dict[str, Tuple[str, ...]] = {
     "claude": ("env", "model_tag"),
     "codex": ("env", "config"),
     "pi": ("env", "settings", "tools"),
+    "dsh-acp": ("env",),
+    "dsh-tui": ("env",),
 }
 
 #: Provider/profile fields that make up the spec (besides ``harness_options``).

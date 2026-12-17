@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from .. import borrowing, credentials, harnesses as harness_registry
+from .. import dsh_provider
 from .. import profile as profile_mod
 from .. import profile_keys
 from .. import projects
@@ -55,6 +56,9 @@ from .session import (
     STATUS_BUSY, DeadSession, Session, _utcnow, delivery_wake, lost_output_note,
     unlaunched,
 )
+from . import dsh_tui_session
+from .dsh_acp_session import DshAcpSession
+from .dsh_tui_session import DshTuiSession
 
 #: Either a live session or the record left behind by one that ended.
 AnySession = Union[Session, DeadSession]
@@ -900,6 +904,7 @@ class SessionManager:
         #: cannot be confused by a cwd-wide "latest" lookup.
         self._codex_switch_tasks: Dict[str, asyncio.Task] = {}
         self._codex_launch_tasks: Dict[str, asyncio.Task] = {}
+        self._dsh_tui_launch_tasks: Dict[str, asyncio.Task] = {}
         #: Background flushes of operator lines queued while a session was
         #: exited (see :meth:`flush_queued_input`); held so none is collected.
         self._input_flush_tasks: Set[asyncio.Task] = set()
@@ -1025,8 +1030,24 @@ class SessionManager:
         if created_at is None:
             created_at = self._fresh_created_at()
         try:
-            session = Session(
-                harness_mod.normalize(sdef, restoring=restoring),
+            normalized = harness_mod.normalize(sdef, restoring=restoring)
+            entry = harness_registry.get(normalized.harness)
+            if (
+                entry is not None
+                and entry.provider_adapter == dsh_provider.ADAPTER
+                and normalized.harness == "dsh-acp"
+            ):
+                session_cls = DshAcpSession
+            elif (
+                entry is not None
+                and entry.provider_adapter == dsh_provider.ADAPTER
+                and normalized.harness == dsh_provider.TUI_HARNESS
+            ):
+                session_cls = DshTuiSession
+            else:
+                session_cls = Session
+            session = session_cls(
+                normalized,
                 idle_threshold=self.idle_threshold,
                 scrollback=self.scrollback,
                 created_at=created_at,
@@ -1715,6 +1736,20 @@ class SessionManager:
                         )
                     else:
                         known_codex_sessions = codex_sessions.snapshot(codex_home)
+        if (
+            session.sdef.harness == dsh_provider.TUI_HARNESS
+            and not session.sdef.conversation_id
+            and not harness_mod.steers_conversation(session.sdef.args)
+        ):
+            # dsh-tui records its active session in the isolated home; take
+            # the pre-launch snapshot before the process can replace it, so
+            # the manager can claim only the session this launch creates.
+            tui_home = dsh_tui_session.home_for(session.sdef)
+            if tui_home is not None:
+                session._dsh_tui_claim = (
+                    tui_home,
+                    dsh_tui_session.snapshot(tui_home),
+                )
         if session.sdef.harness == harness_mod.CLAUDE_HARNESS:
             # Claude Code reads its MCP entries when it starts: set the
             # claunch entry to daemon.mcp_transport first (claunch-2tt2r.2).
@@ -1910,6 +1945,34 @@ class SessionManager:
                 task.add_done_callback(
                     functools.partial(self._codex_launch_finished, session.sdef.name)
                 )
+        tui_claim = getattr(session, "_dsh_tui_claim", None)
+        if tui_claim is not None:
+            session._dsh_tui_claim = None
+            tui_home, known_tui = tui_claim
+            self._arm_claim(
+                session,
+                what="dsh-tui launch",
+                cwd=cwd,
+                claim=lambda timeout: dsh_tui_session.claim_new(
+                    tui_home, known_tui, timeout=timeout
+                ),
+                previous=None,
+                give_up=self._CODEX_CLAIM_GIVE_UP,
+            )
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                task = loop.create_task(
+                    self._claim_in_thread(session, timeout=5.0)
+                )
+                self._dsh_tui_launch_tasks[session.sdef.name] = task
+                task.add_done_callback(
+                    functools.partial(
+                        self._dsh_tui_launch_finished, session.sdef.name
+                    )
+                )
         self.flush_queued_input(session)
         self._run_launch_hooks(session)
         if restoring and not self._loading:
@@ -2052,6 +2115,10 @@ class SessionManager:
     def _codex_launch_finished(self, name: str, task: asyncio.Task) -> None:
         if self._codex_launch_tasks.get(name) is task:
             self._codex_launch_tasks.pop(name, None)
+
+    def _dsh_tui_launch_finished(self, name: str, task: asyncio.Task) -> None:
+        if self._dsh_tui_launch_tasks.get(name) is task:
+            self._dsh_tui_launch_tasks.pop(name, None)
 
     def _pinned_conversations(self, *, except_for: str = "") -> Set[str]:
         """Every conversation id another session definition already holds.
@@ -4387,11 +4454,26 @@ class SessionManager:
         chosen = str(model or "").strip()
         if chosen:
             entry = harness_registry.get(sdef.harness)
-            if entry is None or not entry.models:
+            if entry is not None and entry.provider_adapter == dsh_provider.ADAPTER:
+                # dsh model choices are the provider table's role words, so
+                # the vocabulary follows the session's provider, not a fixed
+                # list on the harness declaration.
+                roles = dsh_provider.roles_for_session(sdef)
+                if not roles:
+                    raise harness_mod.HarnessError(
+                        f"harness {sdef.harness!r} has no provider model roles "
+                        f"for profile {sdef.profile!r}"
+                    )
+                if chosen not in roles:
+                    raise harness_mod.HarnessError(
+                        f"unknown model {chosen!r} for harness {sdef.harness!r} "
+                        f"(known: {', '.join(roles)})"
+                    )
+            elif entry is None or not entry.models:
                 raise harness_mod.HarnessError(
                     f"harness {sdef.harness!r} does not declare selectable models"
                 )
-            if chosen not in entry.models:
+            elif chosen not in entry.models:
                 raise harness_mod.HarnessError(
                     f"unknown model {chosen!r} for harness {sdef.harness!r} "
                     f"(known: {', '.join(entry.models)})"
@@ -5784,7 +5866,10 @@ class SessionManager:
                 continue
             sdef = session.sdef
             entry = harness_registry.get(sdef.harness)
-            if entry is None or not entry.models:
+            if entry is None:
+                continue
+            is_dsh = entry.provider_adapter == dsh_provider.ADAPTER
+            if not is_dsh and not entry.models:
                 continue
             try:
                 reading = ctxsize.for_session(sdef)
@@ -5793,18 +5878,27 @@ class SessionManager:
             observed = (reading or {}).get("model")
             if not observed:
                 continue
-            alias = harness_mod.alias_for_model_id(entry, observed)
+            if is_dsh:
+                # dsh reports the backend id from the provider table; the
+                # saved choice is the table's role word (d-model).
+                alias = dsh_provider.role_for_session(sdef, observed)
+            else:
+                alias = harness_mod.alias_for_model_id(entry, observed)
             if alias is None:
                 # Not an error: a harness may answer on something this
                 # registry does not name. Remember it for the session's meta
                 # so a person can set the model explicitly, and say so once.
                 if getattr(session, "unmapped_model_id", None) != observed:
                     session.unmapped_model_id = observed
+                    known = (
+                        ", ".join(dsh_provider.roles_for_session(sdef))
+                        if is_dsh else ", ".join(entry.models)
+                    ) or "no role table"
                     log.info(
                         "session %r reports model id %r, which harness %r does "
                         "not map to any of %s; leaving its saved model %r alone",
                         sdef.name, observed, sdef.harness,
-                        ", ".join(entry.models), sdef.model,
+                        known, sdef.model,
                     )
                 continue
             session.unmapped_model_id = None

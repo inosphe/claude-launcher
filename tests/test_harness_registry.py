@@ -405,7 +405,16 @@ def test_packaged_document_is_proven_by_the_same_parser():
     """The default is YAML read through the parser every user entry goes
     through, so it cannot drift into a shape the parser would reject."""
     parsed = harnesses.parse(harnesses.DEFAULT_YAML)
-    assert set(parsed) == {"claude", "codex", "pi", "kimi", "agent", "devin"}
+    assert set(parsed) == {
+        "claude",
+        "codex",
+        "pi",
+        "dsh-acp",
+        "dsh-tui",
+        "kimi",
+        "agent",
+        "devin",
+    }
     packaged = resources.files("claude_launcher").joinpath(
         harnesses.DEFAULT_RESOURCE
     )

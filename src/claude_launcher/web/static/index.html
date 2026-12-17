@@ -1751,7 +1751,7 @@
                  exactly the panel belonging to the selected harness. -->
             <fieldset id="new-claude-runtime"
                       class="harness-runtime harness-runtime-claude hidden">
-              <legend>Claude runtime</legend>
+              <legend id="new-claude-runtime-legend">Claude runtime</legend>
               <label class="check">
                 <input type="checkbox" name="skip_permissions">
                 <span><strong>Skip permissions</strong> — run without permission prompts</span>
@@ -1761,25 +1761,25 @@
                    (DISABLE_AUTO_COMPACT, CLAUDE_CODE_AUTO_COMPACT_WINDOW),
                    which claude reads at launch. An empty threshold keeps
                    the profile's auto_compact_at. -->
-              <label class="check">
+              <label class="check claude-only">
                 <input type="checkbox" name="auto_compact" checked>
                 <span><strong>Auto compact</strong> — compact the conversation when it reaches the threshold</span>
               </label>
-              <label>Auto-compact at (tokens)
+              <label class="claude-only">Auto-compact at (tokens)
                 <input type="number" name="auto_compact_window" min="1" step="1000"
                        inputmode="numeric" placeholder="profile default"></label>
               <!-- The compaction range (CLAUNCH_COMPACT_RANGE): its max wins
                    over the threshold; past min the daemon types /compact
                    before the prompt cache expires (claunch-iod34). -->
-              <label>Compact range (min,max)
+              <label class="claude-only">Compact range (min,max)
                 <input type="text" name="auto_compact_range"
                        placeholder="profile default, e.g. 400000,600000"></label>
-              <p id="new-claude-compact-hint" class="wf-note"></p>
+              <p id="new-claude-compact-hint" class="wf-note claude-only"></p>
               <!-- ENABLE_TOOL_SEARCH decides how Claude Code loads MCP tool
                    definitions (tool search deferred vs inline) and therefore
                    which claunch MCP surface answers the session. An empty
                    value inherits the profile's env. -->
-              <label>ENABLE_TOOL_SEARCH
+              <label class="claude-only">ENABLE_TOOL_SEARCH
                 <select name="enable_tool_search">
                   <option value="">Profile default</option>
                   <option value="true">true</option>
@@ -1789,13 +1789,13 @@
                    surface (legacy or eco), winning over ENABLE_TOOL_SEARCH.
                    An empty value inherits the profile's env and then the
                    default rule derived from ENABLE_TOOL_SEARCH. -->
-              <label>CLAUNCH_MCP_SURFACE
+              <label class="claude-only">CLAUNCH_MCP_SURFACE
                 <select name="mcp_surface">
                   <option value="">Profile default</option>
                   <option value="legacy">legacy</option>
                   <option value="eco">eco</option>
                 </select></label>
-              <p id="new-claude-toolsearch-hint" class="wf-note"></p>
+              <p id="new-claude-toolsearch-hint" class="wf-note claude-only"></p>
             </fieldset>
             <fieldset id="new-codex-runtime" class="harness-runtime hidden">
               <legend>Codex runtime</legend>

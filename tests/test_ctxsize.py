@@ -1364,3 +1364,302 @@ def test_the_file_is_read_outside_the_cache_lock(home, tmp_path, monkeypatch):
     monkeypatch.setattr(ctxsize, "_tool_read_appended", probing_append)
     assert ctxsize.tool_calls_for_session(sdef, now=now) == 3
     assert held[-1] is False
+
+
+# --------------------------------------------------------------------------- #
+# the dsh reading: zstd JSONL events, disjoint token counts, request config
+# --------------------------------------------------------------------------- #
+DSH_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+DSH_CID = "dae63a13-e138-4d3b-9d20-934046195ff0"
+
+
+def dsh_turn(*, fresh=0, read=0, write=0, out=0, model=DSH_MODEL,
+             at_ms=1797506674101, source_model=True, usage=True):
+    """One dsh ``assistant/message`` event as the v4 log writes it."""
+    message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "OK"}],
+        "id": "85ca5dac-3f2a-4971-a60d-d03e2e5bb006",
+    }
+    if source_model:
+        message["source"] = {
+            "kind": "model",
+            "provider": "claunch-profile",
+            "model": model,
+        }
+    data = {"turn": 1, "step": 1, "message": message}
+    if usage:
+        token_usage = {
+            "inputTokens": fresh,
+            "outputTokens": out,
+            "totalTokens": fresh + read + write + out,
+        }
+        if read:
+            token_usage["cacheReadTokens"] = read
+        if write:
+            token_usage["cacheWriteTokens"] = write
+        data["usage"] = token_usage
+    return json.dumps({
+        "type": "assistant/message",
+        "seq": 17,
+        "time": at_ms,
+        "data": data,
+    })
+
+
+def dsh_header(model=DSH_MODEL, effort=None, at_ms=1797506672506):
+    """One dsh ``request/header`` event for the next request."""
+    config = {"provider": "claunch-profile", "model": model}
+    if effort:
+        config["reasoningEffort"] = effort
+    return json.dumps({
+        "type": "request/header",
+        "seq": 12,
+        "time": at_ms,
+        "data": {
+            "header": {"config": config},
+            "reason": "initial",
+        },
+    })
+
+
+def dsh_selection(model=DSH_MODEL, effort=None, at_ms=1797506672500):
+    """One dsh ``model/selection`` event."""
+    data = {"provider": "claunch-profile", "model": model}
+    if effort:
+        data["reasoningEffort"] = effort
+    return json.dumps({
+        "type": "model/selection",
+        "seq": 11,
+        "time": at_ms,
+        "data": data,
+    })
+
+
+def dsh_session_header(cwd, cid=DSH_CID):
+    return json.dumps({
+        "type": "session",
+        "version": 4,
+        "id": cid,
+        "createdAt": 1797506672388,
+        "cwd": str(cwd),
+        "isSeeded": False,
+        "delegationDepth": 0,
+    })
+
+
+def write_dsh_log(path, *lines):
+    import compression.zstd as zstd
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(zstd.compress(("\n".join(lines) + "\n").encode("utf-8")))
+    return path
+
+
+def _dsh_session(tmp_path, *lines, name="dsh-context", harness="dsh-acp",
+                 cid=DSH_CID):
+    """A dsh session whose log sits where DSH_HOME keeps it.
+
+    The cwd is the drive root for the same reason the pi helper uses it: the
+    project directory name encodes the whole cwd, so a tmp_path-based one
+    would eat the Windows path limit. Nothing is written into the cwd.
+    """
+    cwd = pathlib.Path(tmp_path.drive + os.sep)
+    prof = profile_mod.create(name)
+    entry = harnesses.get(harness)
+    assert entry is not None
+    home = entry.profile_home(prof.config_dir)
+    path = ctxsize.dsh_session_file(home, str(cwd), cid)
+    write_dsh_log(path, dsh_session_header(cwd, cid), *lines)
+    return SessionDef(
+        name="dsh1",
+        profile=f"{name}:{harness}",
+        harness=harness,
+        cwd=str(cwd),
+        conversation_id=cid,
+    )
+
+
+def test_dsh_context_is_the_whole_input_side_however_it_was_billed():
+    """input + cacheRead + cacheWrite are disjoint and add up; reasoning is
+    already part of output and must not be counted again."""
+    entry = json.loads(dsh_turn(fresh=1_988, read=12_160, write=128, out=210))
+    entry["data"]["usage"]["reasoningTokens"] = 17
+    got = ctxsize.dsh_usage_of(entry)
+    assert got["tokens"] == 14_276
+    assert (got["input"], got["cache_read"], got["cache_write"]) == (
+        1_988, 12_160, 128,
+    )
+    assert got["output"] == 210
+    assert got["model"] == DSH_MODEL
+    assert got["at"] == "2026-12-17T11:24:34.101Z"
+    assert "model_context_window" not in got
+
+
+@pytest.mark.parametrize("entry", [
+    {"type": "user/message", "data": {"content": []}},
+    {"type": "assistant/message", "data": {"message": {"role": "assistant"}}},
+    {"type": "assistant/message", "data": {"usage": "not a dict"}},
+    {"type": "assistant/message", "data": {"usage": {"inputTokens": 0}}},
+    {"type": "model/selection", "data": {"model": DSH_MODEL}},
+])
+def test_dsh_entries_that_hold_no_reading(entry):
+    assert ctxsize.dsh_usage_of(entry) is None
+
+
+def test_dsh_newest_turn_wins_and_output_is_read_from_zstd(tmp_path):
+    path = write_dsh_log(
+        tmp_path / "session.v4.jsonl.zstd",
+        dsh_session_header("C:\\work"),
+        dsh_header(effort="low"),
+        dsh_turn(read=5_000, fresh=100, out=10),
+        dsh_header(effort="high"),
+        dsh_turn(read=12_160, fresh=1_988, write=128, out=29),
+    )
+    got = ctxsize.read_dsh_tail(path)
+    assert got["tokens"] == 14_276
+    assert got["output"] == 29
+    assert got["model"] == DSH_MODEL
+    assert got["effort"] == "high"
+
+
+def test_dsh_model_and_effort_come_from_the_request_header(tmp_path):
+    """The reading itself may carry only a message source; the header owns
+    the model and reasoning effort of the request it produced."""
+    path = write_dsh_log(
+        tmp_path / "session.v4.jsonl.zstd",
+        dsh_header(f"other-model", effort="medium"),
+        dsh_turn(read=9_000, fresh=1_000, source_model=False),
+    )
+    got = ctxsize.read_dsh_tail(path)
+    assert got["model"] == "other-model"
+    assert got["effort"] == "medium"
+
+
+def test_dsh_model_selection_is_the_fallback_without_a_header(tmp_path):
+    path = write_dsh_log(
+        tmp_path / "session.v4.jsonl.zstd",
+        dsh_selection("selected-model", effort="low"),
+        dsh_turn(read=7_000, fresh=500),
+    )
+    got = ctxsize.read_dsh_tail(path)
+    assert got["model"] == "selected-model"
+    assert got["effort"] == "low"
+
+
+def test_a_newer_header_after_the_reading_is_not_paired_with_it(tmp_path):
+    path = write_dsh_log(
+        tmp_path / "session.v4.jsonl.zstd",
+        dsh_header("turn-one-model", effort="low"),
+        dsh_turn(read=4_000, fresh=100),
+        dsh_header("next-turn-model", effort="high"),
+    )
+    got = ctxsize.read_dsh_tail(path)
+    assert got["model"] == "turn-one-model"
+    assert got["effort"] == "low"
+
+
+def test_a_dsh_header_without_effort_reports_no_effort(tmp_path):
+    """dsh omits an effort its adapter defaulted; absence stays absence."""
+    path = write_dsh_log(
+        tmp_path / "session.v4.jsonl.zstd",
+        dsh_header(effort=None),
+        dsh_turn(read=4_000, fresh=100),
+    )
+    got = ctxsize.read_dsh_tail(path)
+    assert got["model"] == DSH_MODEL
+    assert "effort" not in got
+
+
+def test_a_dsh_session_is_read_through_its_profile_session_log(home, tmp_path):
+    sdef = _dsh_session(
+        tmp_path,
+        dsh_header(effort="high"),
+        dsh_turn(read=12_160, fresh=1_988, write=128, out=29),
+    )
+
+    got = ctxsize.for_session(sdef)
+
+    assert got["tokens"] == 14_276
+    assert got["model"] == DSH_MODEL
+    assert got["effort"] == "high"
+    assert ctxsize.transcript_of(sdef) is not None
+
+
+def test_a_dsh_session_in_another_cwd_is_not_confused(home, tmp_path):
+    sdef = _dsh_session(tmp_path, dsh_turn(read=10, fresh=90))
+    elsewhere = SessionDef(
+        name="dsh2",
+        profile=sdef.profile,
+        harness=sdef.harness,
+        cwd=str(tmp_path / "elsewhere"),
+        conversation_id=sdef.conversation_id,
+    )
+    assert ctxsize.for_session(elsewhere) is None
+
+
+def test_a_dsh_session_without_a_log_yet_reads_as_not_known(home, tmp_path):
+    cwd = pathlib.Path(tmp_path.drive + os.sep)
+    prof = profile_mod.create("dsh-missing")
+    sdef = SessionDef(
+        name="dsh-missing",
+        profile="dsh-missing:dsh-acp",
+        harness="dsh-acp",
+        cwd=str(cwd),
+        conversation_id=DSH_CID,
+    )
+    assert prof.config_dir.is_dir()
+    assert ctxsize.for_session(sdef) is None
+
+
+def test_dsh_project_key_and_session_segment_match_dsh_encoding():
+    assert ctxsize.dsh_project_key(
+        r"F:\works\claude-launcher\.claude\worktrees\s1463-20261217-175611"
+    ) == "--F-works-claude-launcher-.claude-worktrees-s1463-20261217-175611--"
+    assert ctxsize.dsh_project_key("C:\\work\\a b") == "--C-work-a~0020b--"
+    assert ctxsize.dsh_encode_segment(DSH_CID) == DSH_CID
+    assert ctxsize.dsh_encode_segment("a/b") == "a~002Fb"
+
+
+def test_dsh_corrupt_or_truncated_log_reads_as_none(tmp_path):
+    path = tmp_path / "session.v4.jsonl.zstd"
+    path.write_bytes(b"not a zstd frame")
+    assert ctxsize.read_dsh_tail(path) is None
+
+    path2 = tmp_path / "plain.jsonl.zstd"
+    import compression.zstd as zstd
+
+    raw = dsh_session_header("C:\\work") + "\n" + dsh_turn(read=100, fresh=10)
+    packed = zstd.compress(raw.encode("utf-8"))
+    path2.write_bytes(packed[: max(1, len(packed) // 2)])
+    assert ctxsize.read_dsh_tail(path2) is None
+
+
+def test_dsh_tool_calls_are_unknown_not_zero(home, tmp_path):
+    sdef = _dsh_session(tmp_path, dsh_turn(read=100, fresh=10))
+    assert ctxsize.tool_calls_for_session(sdef) is None
+
+
+def test_dsh_series_limits_use_the_provider_declared_window(home, tmp_path):
+    from claude_launcher import store
+
+    sdef = _dsh_session(tmp_path, dsh_turn(read=100, fresh=10))
+    store.update(
+        lambda doc: doc.setdefault("providers", {}).update(
+            {
+                "fireworks": {
+                    "endpoints": {"openai": "https://api.fireworks.ai/inference/v1"},
+                    "models": {"default": DSH_MODEL},
+                    "context_window": 131072,
+                    "auto_compact_at": 90000,
+                }
+            }
+        )
+    )
+    store.set_profile_field("dsh-context", "provider", "fireworks")
+    reading = ctxsize.for_session(sdef)
+    limits = ctxsize.series_limits(sdef, reading)
+    assert limits["sides"] == [
+        {"label": "dsh-context:dsh-acp", "window": 131072, "compact": 90000}
+    ]
+    assert limits["top"] == 131072

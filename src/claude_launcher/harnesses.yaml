@@ -137,6 +137,53 @@ harnesses:
       The pi CLI agent using the packaged Anthropic API-key route and claunch
       provider projection.
 
+  dsh-acp:
+    # dsh boots a profile from $DSH_HOME/profiles/<name>; the shipped acp
+    # template is created on first boot.  dsh_provider writes the provider
+    # route overlay into this harness's profile home and prepends
+    # `--patch <overlay>` before any app arguments.
+    command: [dsh, --profile, acp]
+    home_env: DSH_HOME
+    auth: api-key
+    token_env: DEEPSEEK_API_KEY
+    provider_adapter: dsh
+    # The session model is a role word of the provider's models: table
+    # (d-model); dsh_provider projects the role to the backend id in the
+    # overlay and dsh-acp selects it through the ACP model config option.
+    models: [default, small, medium, large, xlarge, subagent]
+    # The session model and effort reach the dsh overlay (agent-default-model
+    # and model reasoningEfforts), not the command line.
+    efforts: [low, medium, high]
+    # Full auto is a claunch-internal sentinel in the session's args: the
+    # daemon's skip-permissions toggle writes it and dsh_provider strips it
+    # from argv while projecting the danger-full-access/never preset into the
+    # overlay.  dsh itself has no command-line permission flag.
+    skip_permissions_args: [--claunch-full-auto]
+    description: >-
+      DeepSeek Harness over its ACP (Agent Client Protocol) profile, with
+      claunch's provider projection written as a dsh patch overlay.
+
+  dsh-tui:
+    # The dsh-tui launcher delegates to `dsh --profile dsh-tui` and forwards
+    # leading DSH options such as `--patch` unchanged.  Its profile is not a
+    # shipped dsh template: the launcher bootstraps it into
+    # $DSH_HOME/profiles/dsh-tui on first run.
+    command: [dsh-tui]
+    home_env: DSH_HOME
+    auth: api-key
+    token_env: DEEPSEEK_API_KEY
+    provider_adapter: dsh
+    models: [default, small, medium, large, xlarge, subagent]
+    efforts: [low, medium, high]
+    skip_permissions_args: [--claunch-full-auto]
+    # dsh-tui is an Ink TUI whose launchpad is skipped by the dsh-tui env
+    # (DSH_TUI_NO_LAUNCHPAD/WORKSPACE_TARGET/RESUME_SESSION); wait for the
+    # TUI's bracketed-paste mode and a quiet screen before typing the opening.
+    input_readiness: bracketed-paste
+    description: >-
+      DeepSeek Harness terminal UI (`@deepseek-harness-tui/dsh-tui`), with
+      claunch's provider projection written as a dsh patch overlay.
+
   kimi:
     command: kimi
     home_env: KIMI_CODE_HOME

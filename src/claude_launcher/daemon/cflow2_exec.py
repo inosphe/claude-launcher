@@ -188,7 +188,13 @@ def harness_fork_refusal(session: Any) -> str:
     except Exception:  # noqa: BLE001 - a record too odd to describe
         definition = {}
     if not spawn_mod.can_fork(definition):
+        from .. import harnesses as harnesses_mod
+
         harness = definition.get("harness") or "claude"
+        if not harnesses_mod.supports_conversation_fork(harness):
+            return (f"the driver's harness ({harness}) does not support "
+                    "conversation fork; it has no conversation on disk to copy "
+                    "and cannot be quick-forked")
         return (f"the driver's harness ({harness}) has no conversation on disk to copy, "
                 f"so it cannot be quick-forked")
     return ""

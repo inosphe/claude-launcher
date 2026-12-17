@@ -154,7 +154,7 @@ def _model_choices(profile: profile_mod.Profile, harness: str, doc: dict) -> Lis
     """
     entry = harnesses.registry(doc).get(harness)
     spec = providers.spec_for(profile, doc=doc)
-    rule = input_options._MODEL_RULES.get(harness, input_options.declared_models)
+    rule = input_options.model_rule(harness, entry)
     return rule(spec, entry)
 
 

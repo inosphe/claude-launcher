@@ -1,6 +1,7 @@
 """Read one managed session's latest recorded context size.
 
-Claude, Codex and Pi persist the required values in different JSONL formats:
+Claude, Codex, Pi and dsh persist the required values in different JSONL
+formats:
 
 * Claude assistant entries split the input into fresh, cache-read, and
   cache-write token counts.  Their sum is the context sent for that turn.
@@ -12,6 +13,12 @@ Claude, Codex and Pi persist the required values in different JSONL formats:
   (camelCase, and ``input`` is the *uncached* part, so the three add up the
   way Claude's do).  The file is the one claunch pins with ``--session``
   (see ``daemon/harness.pi_session_file``); Pi records no context window.
+* dsh (DeepSeek Harness) keeps each session in
+  ``$DSH_HOME/sessions/--<project key>--/<encoded session id>/session.v4.jsonl.zstd``.
+  ``assistant/message`` events carry disjoint ``usage`` counts
+  (``inputTokens``, ``cacheReadTokens``, ``cacheWriteTokens``, ``outputTokens``);
+  the input side is their sum.  ``request/header`` and ``model/selection``
+  record the model and optional ``reasoningEffort`` for the request.
 
 The result is normalized for the daemon API and dashboard as ``tokens``, the
 three input components, output tokens, model, and timestamp.  Codex readings
@@ -52,13 +59,18 @@ import os
 import threading
 import time
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
+
+try:
+    from compression import zstd as _zstd
+except ImportError:  # pragma: no cover - Python < 3.14 has no stdlib zstd
+    _zstd = None
 
 from .. import harnesses as harness_registry
 from .. import auto_compact as auto_compact_mod
 from .. import compact_range as compact_range_mod
-from .. import lineage, providers, transcripts
+from .. import dsh_provider, lineage, providers, transcripts
 from .. import profile as profile_mod
 from . import codex_sessions
 from .briefing import locate_transcript
@@ -378,6 +390,159 @@ def pi_usage_of(entry: dict) -> Optional[dict]:
     }
 
 
+def _dsh_at(entry: dict) -> Optional[str]:
+    """A dsh event's ``time`` (epoch milliseconds) as an ISO timestamp."""
+    raw = entry.get("time")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        when = datetime.fromtimestamp(float(raw) / 1000.0, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def dsh_usage_of(entry: dict) -> Optional[dict]:
+    """Normalize one dsh ``assistant/message`` event, or ``None``.
+
+    dsh's ``TokenUsage`` counts are disjoint: ``inputTokens`` is the uncached
+    input and ``cacheReadTokens``/``cacheWriteTokens`` are reported beside it,
+    so the context sent is their sum (``reasoningTokens`` is already part of
+    ``outputTokens``).  User messages, tool results and bookkeeping events
+    carry no usage and are skipped.
+    """
+    if not isinstance(entry, dict) or entry.get("type") != "assistant/message":
+        return None
+    data = entry.get("data")
+    if not isinstance(data, dict):
+        return None
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    fresh = _int(usage.get("inputTokens"))
+    cache_read = _int(usage.get("cacheReadTokens"))
+    cache_write = _int(usage.get("cacheWriteTokens"))
+    total = fresh + cache_read + cache_write
+    if not total:
+        return None
+    msg = data.get("message")
+    source = msg.get("source") if isinstance(msg, dict) else None
+    model = None
+    if isinstance(source, dict):
+        model = str(source.get("model") or "").strip() or None
+    if model is None and isinstance(msg, dict):
+        model = str(msg.get("model") or "").strip() or None
+    return {
+        "tokens": total,
+        "input": fresh,
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        "output": _int(usage.get("outputTokens")),
+        "model": model,
+        "at": _dsh_at(entry),
+    }
+
+
+def _dsh_config_fields(config: dict) -> Optional[dict]:
+    model = str(config.get("model") or "").strip() or None
+    effort = str(config.get("reasoningEffort") or "").strip() or None
+    if model is None and effort is None:
+        return None
+    return {"model": model, "effort": effort}
+
+
+def dsh_request_config(entry: dict) -> Optional[dict]:
+    """The model/effort carried by a dsh ``request/header`` or ``model/selection``.
+
+    ``request/header`` logs the full call config before a request is sent, so
+    the latest snapshot before an ``assistant/message`` is the request that
+    produced it.  ``model/selection`` records a complete selection change and
+    is the fallback when no header precedes the reading.  dsh omits an effort
+    the adapter defaulted, so ``effort`` is ``None`` then rather than invented.
+    """
+    if not isinstance(entry, dict):
+        return None
+    kind = entry.get("type")
+    data = entry.get("data")
+    if not isinstance(data, dict):
+        return None
+    if kind == "request/header":
+        header = data.get("header")
+        config = header.get("config") if isinstance(header, dict) else None
+        if not isinstance(config, dict):
+            return None
+        return _dsh_config_fields(config)
+    if kind == "model/selection":
+        return _dsh_config_fields(data)
+    return None
+
+
+def dsh_model_of(entry: dict) -> Optional[str]:
+    """The model recorded by one dsh request config event, or ``None``."""
+    config = dsh_request_config(entry)
+    return config.get("model") if config else None
+
+
+def dsh_effort_of(entry: dict) -> Optional[str]:
+    """The reasoning effort recorded by one dsh request config event, or ``None``."""
+    config = dsh_request_config(entry)
+    return config.get("effort") if config else None
+
+
+def _dsh_text(path: Path) -> Optional[str]:
+    """Decode a dsh JSONL log (zstd or plain) to text, or ``None`` when unreadable."""
+    try:
+        blob = path.read_bytes()
+    except OSError:
+        return None
+    if path.name.endswith(".zstd"):
+        if _zstd is None:
+            return None
+        try:
+            blob = _zstd.decompress(blob)
+        except Exception:  # noqa: BLE001 - a corrupt frame is an unreadable log
+            return None
+    return blob.decode("utf-8", errors="replace")
+
+
+def read_dsh_tail(path: Path) -> Optional[dict]:
+    """The newest dsh context reading in ``path``, or ``None``.
+
+    dsh writes one event per line inside a zstd-compressed JSONL generation.
+    The scan runs backwards to the newest ``assistant/message`` that carries
+    usage, then continues backwards to the nearest request config
+    (``request/header`` or ``model/selection``) that preceded it, pairing the
+    model and effort with that request the way Codex pairs a ``turn_context``.
+    A log that cannot be decompressed or parsed as JSONL yields ``None``.
+    """
+    text = _dsh_text(path)
+    if text is None:
+        return None
+    reading = None
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if reading is None:
+            reading = dsh_usage_of(entry)
+            continue
+        config = dsh_request_config(entry)
+        if config is None:
+            continue
+        if config.get("model"):
+            reading["model"] = config["model"]
+        if config.get("effort"):
+            reading["effort"] = config["effort"]
+        return reading
+    return reading
+
+
 def read_tail(path: Path, usage=usage_of, effort_of=None,
               effort_stop=None) -> Optional[dict]:
     """The newest context reading in ``path``, or ``None``.
@@ -665,6 +830,10 @@ def tool_times_for_session(sdef) -> Optional[List[float]]:
     a lookup from racing a publish, and a publish never moves a cached entry
     backwards.
     """
+    if _dsh_harness_entry(sdef) is not None:
+        # dsh logs are compressed and their events carry ``time`` rather than
+        # the JSONL lines this counter parses; an unknown count is not zero.
+        return None
     path = transcript_of(sdef)
     if path is None:
         return None
@@ -809,13 +978,91 @@ def count_tool_calls(times: Optional[List[float]],
     return sum(1 for t in times if at - t <= TOOL_WINDOW)
 
 
+def _utf16_units(text: str) -> List[int]:
+    data = str(text).encode("utf-16-le", "surrogatepass")
+    return [int.from_bytes(data[i:i + 2], "little") for i in range(0, len(data), 2)]
+
+
+def _dsh_safe(unit: int) -> bool:
+    ch = chr(unit)
+    return (
+        ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ("0" <= ch <= "9")
+        or ch in "._-"
+    )
+
+
+def dsh_project_key(cwd: str) -> str:
+    """The session directory key dsh derives from a project path."""
+    if not cwd:
+        raise ValueError("cannot encode an empty project path")
+    out: List[str] = []
+    separator_run = False
+    for unit in _utf16_units(cwd):
+        ch = chr(unit)
+        if ch in "/\\:":
+            if not separator_run:
+                out.append("-")
+            separator_run = True
+        elif ch != "~" and _dsh_safe(unit):
+            out.append(ch)
+            separator_run = False
+        else:
+            out.append("~" + format(unit, "04X"))
+            separator_run = False
+    slug = "".join(out).lstrip("-") or "root"
+    return f"--{slug[:251]}--"
+
+
+def dsh_encode_segment(raw: str) -> str:
+    """Encode one dsh path segment (``encodeSegment`` in its persistence code)."""
+    if not raw:
+        raise ValueError("cannot encode an empty path segment")
+    if raw == ".":
+        return "~002E"
+    if raw == "..":
+        return "~002E~002E"
+    out: List[str] = []
+    for unit in _utf16_units(raw):
+        if chr(unit) != "~" and _dsh_safe(unit):
+            out.append(chr(unit))
+        else:
+            out.append("~" + format(unit, "04X"))
+    return "".join(out)
+
+
+def dsh_session_file(home, cwd: str, conversation_id: str) -> Path:
+    """Path of one dsh session log under its profile home (``DSH_HOME``)."""
+    return (
+        Path(home)
+        / "sessions"
+        / dsh_project_key(cwd)
+        / dsh_encode_segment(str(conversation_id))
+        / "session.v4.jsonl.zstd"
+    )
+
+
+def _dsh_harness_entry(sdef):
+    """The harness declaration when ``sdef`` uses the dsh adapter, else None."""
+    harness = str(getattr(sdef, "harness", None) or CLAUDE_HARNESS)
+    if harness in (CLAUDE_HARNESS, CODEX_HARNESS, PI_HARNESS):
+        return None
+    try:
+        entry = harness_registry.get(harness)
+    except Exception:  # noqa: BLE001 - an unreadable registry is "not dsh"
+        return None
+    if entry is not None and getattr(entry, "provider_adapter", "") == dsh_provider.ADAPTER:
+        return entry
+    return None
+
+
 def transcript_of(sdef) -> Optional[Path]:
     """This session's supported transcript, with path lookup caching."""
     harness = str(getattr(sdef, "harness", None) or CLAUDE_HARNESS)
     # The harnesses with a record this module can read. Anything else reads
     # as "not known", never as zero. (Membership is checked at call time so a
     # test may stand another name in for claude's.)
-    if harness not in (CLAUDE_HARNESS, CODEX_HARNESS, PI_HARNESS):
+    dsh_entry = _dsh_harness_entry(sdef)
+    if harness not in (CLAUDE_HARNESS, CODEX_HARNESS, PI_HARNESS) and dsh_entry is None:
         return None
     cid = getattr(sdef, "conversation_id", None)
     if not cid:
@@ -845,7 +1092,7 @@ def transcript_of(sdef) -> Optional[Path]:
     else:
         try:
             prof = profile_mod.require_selector(profile)
-            entry = harness_registry.get(harness)
+            entry = dsh_entry or harness_registry.get(harness)
             if entry is None:
                 path = None
             elif harness == CODEX_HARNESS:
@@ -858,7 +1105,7 @@ def transcript_of(sdef) -> Optional[Path]:
                 path = codex_sessions.find(
                     entry.profile_home(prof.config_dir), str(cid), max_age=MISS_TTL
                 )
-            else:
+            elif harness == PI_HARNESS:
                 # Pi: the file claunch itself named at launch (``--session``)
                 # under the per-profile home the runner hands pi as its
                 # PI_CODING_AGENT_DIR. No scan -- the path is a function of
@@ -869,6 +1116,19 @@ def transcript_of(sdef) -> Optional[Path]:
                     str(cid),
                 ))
                 path = candidate if candidate.is_file() else None
+            elif getattr(entry, "provider_adapter", "") == dsh_provider.ADAPTER:
+                # dsh: one zstd JSONL generation under the DSH_HOME the runner
+                # sets to this harness's profile home. The path is a function
+                # of (home, cwd, session id), so a missing file is no reading
+                # yet rather than a reason to scan.
+                candidate = dsh_session_file(
+                    entry.profile_home(prof.config_dir),
+                    os.path.abspath(str(getattr(sdef, "cwd", "") or os.getcwd())),
+                    str(cid),
+                )
+                path = candidate if candidate.is_file() else None
+            else:
+                path = None
         except Exception:
             # A deleted profile or unreadable harness registry must not make
             # the session-list endpoint fail.  The path cache retries misses.
@@ -895,6 +1155,8 @@ def for_session(sdef) -> Optional[dict]:
         reading = read_codex_tail(path)
     elif harness == PI_HARNESS:
         reading = read_pi_tail(path)
+    elif _dsh_harness_entry(sdef) is not None:
+        reading = read_dsh_tail(path)
     else:
         reading = read_tail(path, usage_of, claude_effort_of,
                             claude_effort_stop)

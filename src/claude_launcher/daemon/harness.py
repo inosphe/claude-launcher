@@ -27,8 +27,8 @@ from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .. import borrowing, compact_range, harnesses as harness_registry, pytest_basetemp, session_env, window_enforce
 from .. import (
-    credentials, lineage, pi_provider, profile as profile_mod, profile_keys,
-    projects, providers, routing, runner,
+    credentials, dsh_provider, lineage, pi_provider, profile as profile_mod,
+    profile_keys, projects, providers, routing, runner,
 )
 from .. import store, transcripts
 from .. import config as launcher_config
@@ -1627,7 +1627,11 @@ def build_command(
             return [str(arg).replace("{model}", model_id)
                     .replace("{effort}", str(sdef.effort or "")) for arg in template]
         model_args = selection_args(entry.model_args, sdef.model)
-        if not model_args and sdef.model:
+        if (
+            not model_args
+            and sdef.model
+            and entry.provider_adapter != dsh_provider.ADAPTER
+        ):
             model_args = [f"--model={model_id}"]
         # ``off`` on a Pi session says the caller supplies reasoning itself:
         # the declaration's ``--thinking``/``-c`` template would be claunch
@@ -1661,6 +1665,7 @@ def build_command(
                     runtime_args,
                     tools=sdef.tools,
                     effort=sdef.effort,
+                    model=sdef.model,
                     borrow=borrow_prof,
                 )
             except runner.RunnerError as exc:
@@ -1726,6 +1731,10 @@ def build_command(
                     )
             except runner.RunnerError as exc:
                 raise HarnessError(str(exc)) from exc
+        if sdef.harness == dsh_provider.TUI_HARNESS:
+            from . import dsh_tui_session
+
+            dsh_tui_session.build_launch_env(sdef, env, restoring=restoring)
         if (
             sdef.harness == PI_HARNESS
             and sdef.conversation_id
@@ -1811,6 +1820,8 @@ def build_command(
                 borrow=borrow_prof,
                 tools=sdef.tools,
                 effort=sdef.effort,
+                model=sdef.model,
+                args=sdef.args,
                 frozen_settings=frozen_settings,
             )
         except runner.RunnerError as exc:

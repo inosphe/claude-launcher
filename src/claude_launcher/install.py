@@ -67,6 +67,7 @@ from . import (
     commit_stamp,
     config,
     defender,
+    dsh_provider,
     fsplan,
     harnesses,
     lineage,
@@ -575,6 +576,25 @@ def _json_mcp_lines(home: Path) -> List[str]:
     return [f"mcp server {MCP_NAME!r} -> {path}"]
 
 
+def _dsh_mcp_lines(home: Path) -> List[str]:
+    """Write the dsh MCP client overlay into the harness profile home.
+
+    dsh reads MCP servers from Cordis patch rows.  The launcher passes this
+    overlay with ``--patch`` beside the generated provider overlay (see
+    :mod:`dsh_provider`); the server is the stdio bridge with the session
+    environment names spelled out because dsh's stdio client merges extra env
+    over a scrubbed environment.
+    """
+    server = mcp_server_def()
+    text = dsh_provider.mcp_patch_text(
+        server["command"], server.get("args", []), MCP_SESSION_ENV
+    )
+    path = home / dsh_provider.INSTALL_PATCH_FILE
+    fsplan.mkdir(home)
+    fsplan.write_text(path, text)
+    return [f"mcp server {MCP_NAME!r} -> {path}"]
+
+
 def devin_home() -> Path:
     """Devin's machine-wide config home.
 
@@ -789,6 +809,9 @@ def _profile_lines(profile: Profile) -> List[str]:
         # protocol text, but claiming that its MCP tools were installed would
         # make a successful install misleading.
         mcp_lines = ["mcp server skipped (Pi does not support MCP)"]
+        guard_lines = []
+    elif harness_name in ("dsh-acp", "dsh-tui"):
+        mcp_lines = _dsh_mcp_lines(home)
         guard_lines = []
     elif harness_name == harnesses.CLAUDE_HARNESS:
         # Claude Code is the native installer target: its config dir *is*
