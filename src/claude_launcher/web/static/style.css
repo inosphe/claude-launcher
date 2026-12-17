@@ -15531,6 +15531,7 @@ a.th-work-issue:hover, a.th-work-session:hover { text-decoration: underline; }
 .wb-top { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 10px; }
 .wb-title { margin: 0; font-size: 18px; }
 .wb-summary { color: #8b949e; }
+.wb-filter-hint { color: #6e7681; font-size: 11px; }
 .wb-project-pick, .wb-refresh, .wb-send {
   background: #161b22; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px;
   padding: 2px 8px; font: inherit; cursor: pointer;

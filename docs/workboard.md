@@ -98,9 +98,19 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 
 응답의 행은 다음 필드를 갖는다: `id`, `kind`(`epic`·`issue`·`session`), `issue_id`,
 `issue`, `title`, `project`, `pinned`, `needs_user`, `parked`, `live`, `busy`, `sessions`,
-`ended`, `progress`(`total`, `done`, `current`, `percent`), `last_activity_at`, `counts`,
+`ended`, `progress`(`total`, `done`, `current`, `percent`), `last_activity_at`,
+`first_activity_at`, `activity_span`, `active_days`, `activity_count`, `counts`,
 `issue_edges`, `waits`, `bottlenecks`, `events`. 행 정렬은 `pinned` → 사용자 결정 대기 →
 실행 세션 있음 → 최근 활동 순이다.
+
+활동 분산 필드:
+
+- `first_activity_at`: 행의 이벤트 시각, 세션의 `created_at`·`last_activity_at`·
+  `held_at`, 루트 일감의 `created_at`·`updated_at` 가운데 가장 이른 시각.
+- `last_activity_at`: 같은 값들 중 가장 늦은 시각.
+- `activity_span`: `last_activity_at - first_activity_at`(초).
+- `active_days`: 이벤트 시각이 걸친 UTC 날짜 수(활동한 날의 수, 최대 86399초까지의
+  같은 날 이벤트는 하루로 센다). `activity_count`: 시각이 있는 이벤트 수.
 
 흐름 그래프를 그리기 위한 필드:
 
@@ -161,7 +171,19 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
 ## 6. 화면 (`web/static/workboard-page.js`)
 
 - 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기·대기·병목·미할당),
-  프로젝트 선택, 새로 읽기 버튼, 기준 시각.
+  프로젝트 선택, 표시 기준 선택, 최신 기간 선택, 기준 설명, 새로 읽기 버튼, 기준 시각.
+- 행 필터(`FILTER_MODES`, 페이지 상태이며 다시 읽지 않고 즉시 적용):
+  - `focus`(기본): 최신 또는 롱테일.
+  - `recent`: 최신만. `last_activity_at`이 최근 `recentDays`일 이내(기본 7일, 1·3·7·14·30일
+    선택).
+  - `longtail`: 롱테일만. `activity_span`이 7일 이상이고 `active_days`가 2일 이상인 행
+    (`LONGTAIL_MIN_SPAN_DAYS`, `LONGTAIL_MIN_ACTIVE_DAYS`). 오래 반복된 일감을 최신
+    일감과 함께 보기 위한 기준이다.
+  - `all`: 전체 행.
+  - `pinned` 행과 `needs_user`가 있는 행은 어느 기준에서든 항상 표시한다(「관심 대기」 띠가
+    가리키는 행이 사라지지 않게).
+  - 요약의 행 수는 `표시/전체`로 표시하고, 맞는 행이 없으면 기준을 바꾸라는 안내를 보여
+    준다.
 - 「관심 대기」 띠: `hot` 이벤트를 종류 배지·제목·행 id·세션·경과 시간과 함께 나열한다.
   항목을 누르면 그 행의 노드로 스크롤하고 상세 패널을 연다.
 - 「미할당 에이전트 일감」 목록: `unclaimed`를 상태·id 링크·우선순위·종류·제목·담당·만든
@@ -206,8 +228,10 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
     `pin` > `attach` 우선), 다른 `dep` 경로로 도달할 수 있는 전이적 `dep` 엣지는
     지우며, A→B→C처럼 일직선 `dep` 사슬은 중간 노드를 `via`로 갖는 하나의 엣지로
     합쳐 선형 의존 관계로 평탄화한다.
-- 그래프 캔버스는 마우스나 펜으로 끌어 가로로 이동할 수 있다(터치는 네이티브 스크롤).
-  4px 넘게 끌면 노드 클릭으로 처리하지 않는다.
+- 그래프 캔버스는 처음 그려질 때 오른쪽 끝(가장 최신 쪽)으로 스크롤해 시작한다.
+  사용자가 스크롤한 캔버스는 15초 주기의 다시 그리기에서도 그 위치를 유지한다.
+  마우스나 펜으로 끌어 가로로 이동할 수 있다(터치는 네이티브 스크롤). 4px 넘게 끌면
+  노드 클릭으로 처리하지 않는다.
 - 노드: 종류 배지, 제목, 상태·경과 시간. `hot`은 「관심 · 결정」 배지와 강조 테두리,
   `urgent`는 「긴급」, `needs_user`는 「결정」, `pinned`는 `pin` 배지로 표시한다.
   `parked`는 흐리게, `for-parent`는 점선 테두리다. `waiting`은 「대기」, `sync`는

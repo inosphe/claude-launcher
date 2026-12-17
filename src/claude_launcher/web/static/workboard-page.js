@@ -27,9 +27,12 @@
      or is itself pinned is marked `hot` and repeated in the attention strip
      above the rows so it is noticed at a glance.
 
-   Pinned rows and rows with an open decision for the user come first. The
-   page reads again every 15 seconds while visible and stops when another
-   page opens. */
+   Pinned rows and rows with an open decision for the user come first. Rows
+   are filtered by default to recent activity or long-tail rows (long
+   activity span, several active days), with pinned/decision rows always
+   shown; every canvas opens at its right edge (the newest end). The page
+   reads again every 15 seconds while visible and stops when another page
+   opens. */
 globalThis.WorkboardPage = (() => {
   const POLL_MS = 15000;
   const RETRY_MS = 5000;
@@ -69,12 +72,24 @@ globalThis.WorkboardPage = (() => {
     nudge: 6, gate: 7, ask: 8, qa: 9, spawn: 10, kill: 11, adopt: 12, restart: 13,
   };
 
+  /* Row filters. Recent means the row's last activity is within the chosen
+     window. Long tail means the row's activity spans a long time and was
+     seen on several days (high time dispersion, a recurring issue). */
+  const FILTER_MODES = {
+    focus: "최신 + 롱테일", recent: "최신만", longtail: "롱테일만", all: "전체",
+  };
+  const RECENT_DAYS_OPTIONS = [1, 3, 7, 14, 30];
+  const LONGTAIL_MIN_SPAN_DAYS = 7;
+  const LONGTAIL_MIN_ACTIVE_DAYS = 2;
+
   let data = null;
   let error = "";
   let loading = false;
   let sequence = 0;
   let pollTimer = null;
   let project = "";
+  let filterMode = "focus";
+  let recentDays = 7;
   const drafts = new Map();      // session -> unsent text of its input box
   const flowScroll = new Map();  // row id -> horizontal scroll of its flow canvas
   let selected = null;           // {rowId, key} of the node open in the detail panel
@@ -135,6 +150,34 @@ globalThis.WorkboardPage = (() => {
 
   function isDecision(kind) {
     return DECISION_KINDS.includes(kind);
+  }
+
+  /* Row filter predicates (see FILTER_MODES). Pure so tests can call them
+     without a browser. */
+  function isRecentRow(row, nowS, days) {
+    return !!(row && row.last_activity_at != null
+      && (nowS - row.last_activity_at) <= days * 86400);
+  }
+
+  function isLongTailRow(row) {
+    if (!row) return false;
+    const spanSec = Number(row.activity_span) || 0;
+    const days = Number(row.active_days) || 0;
+    return spanSec >= LONGTAIL_MIN_SPAN_DAYS * 86400
+      && days >= LONGTAIL_MIN_ACTIVE_DAYS;
+  }
+
+  function rowMatchesFilter(row, mode, days, nowS) {
+    if (mode === "all") return true;
+    /* A pinned row or a row with a decision waiting on the user stays
+       visible under every filter: these are what the attention strip
+       points at. */
+    if (row && (row.pinned || row.needs_user > 0)) return true;
+    const recent = isRecentRow(row, nowS, days);
+    if (mode === "recent") return recent;
+    const longTail = isLongTailRow(row);
+    if (mode === "longtail") return longTail;
+    return recent || longTail;
   }
 
   /* Whether an event is "interested": it is pinned itself, or it sits on a
@@ -1332,7 +1375,6 @@ globalThis.WorkboardPage = (() => {
       }
     }, true);
 
-    if (flowScroll.has(row.id)) flow.scrollLeft = flowScroll.get(row.id) || 0;
     return flow;
   }
 
@@ -1495,16 +1537,23 @@ globalThis.WorkboardPage = (() => {
     const host = view();
     if (!host) return;
     const scroll = host.scrollTop;
+    const nowS = Date.now() / 1000;
     saveFocus();
     host.querySelectorAll(".wb-flow").forEach((f) => {
       if (f.dataset.row) flowScroll.set(f.dataset.row, f.scrollLeft);
     });
     host.replaceChildren();
+    const allRows = (data && data.rows) || [];
+    const visibleRows = allRows.filter(
+      (r) => rowMatchesFilter(r, filterMode, recentDays, nowS));
     const top = node("div", "wb-top");
     top.appendChild(node("h2", "wb-title", "Work"));
     const c = data && data.counts;
     if (c) {
-      let summary = `행 ${c.rows} · 응답 대기 ${c.needs_user} · 고정 ${c.pinned_rows} · ` +
+      const rowCount = visibleRows.length === allRows.length
+        ? `${allRows.length}`
+        : `${visibleRows.length}/${allRows.length}`;
+      let summary = `행 ${rowCount} · 응답 대기 ${c.needs_user} · 고정 ${c.pinned_rows} · ` +
         `실행 세션 ${c.live_sessions} · 작업 중 ${c.busy_sessions}`;
       if (c.interested_waiting) summary += ` · 관심 대기 ${c.interested_waiting}`;
       if (c.waiting_issues) summary += ` · 대기 ${c.waiting_issues}`;
@@ -1518,6 +1567,38 @@ globalThis.WorkboardPage = (() => {
     pick.value = project;
     pick.addEventListener("change", () => { project = pick.value; load(); });
     top.appendChild(pick);
+    const filterPick = node("select", "wb-project-pick wb-filter-pick");
+    filterPick.title = "행 표시 기준. 롱테일은 활동 기간 "
+      + `${LONGTAIL_MIN_SPAN_DAYS}일 이상이면서 활동한 날이 ${LONGTAIL_MIN_ACTIVE_DAYS}일 이상인 행입니다.`;
+    for (const [value, label] of Object.entries(FILTER_MODES)) {
+      filterPick.appendChild(new Option(label, value));
+    }
+    filterPick.value = filterMode;
+    filterPick.addEventListener("change", () => { filterMode = filterPick.value; render(); });
+    top.appendChild(filterPick);
+    if (filterMode === "focus" || filterMode === "recent") {
+      const daysPick = node("select", "wb-project-pick wb-days-pick");
+      daysPick.title = "최신으로 볼 최근 활동 기간";
+      for (const d of RECENT_DAYS_OPTIONS) {
+        daysPick.appendChild(new Option(`최신 ${d}일`, String(d)));
+      }
+      daysPick.value = String(recentDays);
+      daysPick.addEventListener("change", () => {
+        recentDays = Number(daysPick.value) || 7;
+        render();
+      });
+      top.appendChild(daysPick);
+    }
+    if (data) {
+      const hint = filterMode === "focus"
+        ? `최신 ${recentDays}일 + 롱테일(${LONGTAIL_MIN_SPAN_DAYS}일 이상 · ${LONGTAIL_MIN_ACTIVE_DAYS}일+ 활동) · 고정/결정 대기 항상 표시`
+        : filterMode === "recent"
+          ? `최신 ${recentDays}일 이내 활동 · 고정/결정 대기 항상 표시`
+          : filterMode === "longtail"
+            ? `롱테일: 활동 기간 ${LONGTAIL_MIN_SPAN_DAYS}일 이상 · ${LONGTAIL_MIN_ACTIVE_DAYS}일 이상 활동 · 고정/결정 대기 항상 표시`
+            : "전체 행";
+      top.appendChild(node("span", "wb-filter-hint", hint));
+    }
     const again = node("button", "wb-refresh", loading ? "읽는 중…" : "새로 읽기");
     again.type = "button";
     again.disabled = loading;
@@ -1533,7 +1614,6 @@ globalThis.WorkboardPage = (() => {
       if (!error) host.appendChild(node("div", "wb-empty", "읽는 중…"));
       return;
     }
-    const nowS = Date.now() / 1000;
     const broken = Object.entries(data.sources || {})
       .filter(([, v]) => v !== "ok" && v !== "absent");
     if (broken.length) {
@@ -1544,14 +1624,27 @@ globalThis.WorkboardPage = (() => {
     if (attention.length) host.appendChild(attentionBox(attention, nowS));
     const unclaimed = data.unclaimed || [];
     if (unclaimed.length) host.appendChild(unclaimedBox(unclaimed, nowS));
-    if (!(data.rows || []).length) {
+    if (!allRows.length) {
       host.appendChild(node("div", "wb-empty", "표시할 작업이 없습니다."));
       host.scrollTop = scroll;
       return;
     }
+    if (!visibleRows.length) {
+      host.appendChild(node("div", "wb-empty",
+        `현재 표시 기준에 맞는 행이 없습니다. 「전체」를 고르면 ${allRows.length}개 행을 모두 봅니다.`));
+      host.scrollTop = scroll;
+      return;
+    }
     const list = node("div", "wb-rows");
-    for (const row of data.rows) list.appendChild(rowView(row, nowS));
+    for (const row of visibleRows) list.appendChild(rowView(row, nowS));
     host.appendChild(list);
+    /* Restore a canvas the user already scrolled; a canvas seen for the
+       first time opens at its right edge, the newest end of the time axis. */
+    host.querySelectorAll(".wb-flow").forEach((f) => {
+      const id = f.dataset.row;
+      if (!id) return;
+      f.scrollLeft = flowScroll.has(id) ? (flowScroll.get(id) || 0) : f.scrollWidth;
+    });
     host.scrollTop = scroll;
     restoreFocus();
     if (pendingScroll) {
@@ -1616,6 +1709,7 @@ globalThis.WorkboardPage = (() => {
 
   return {
     open, stop, span, ago, deadline, clock, stateOf, layoutRow, routeEdges, flowGraph,
-    nodeClass, isDecision, COL_W, NODE_W, LANE_H, GUTTER,
+    nodeClass, isDecision, isRecentRow, isLongTailRow, rowMatchesFilter,
+    COL_W, NODE_W, LANE_H, GUTTER,
   };
 })();

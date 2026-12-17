@@ -238,6 +238,32 @@ def test_unclaimed_agent_created_issues_are_listed_outside_rows():
     assert other["unclaimed"] == [] and other["counts"]["unclaimed"] == 0
 
 
+def test_row_activity_metrics_cover_span_and_active_days():
+    board = workboard.build(
+        [S("s1", issue="a-1", status="busy")], [],
+        issues=[
+            ISSUE("a-0", issue_type="epic", status="in_progress",
+                  created_at=NOW - 10 * 86400, updated_at=NOW - 100),
+            ISSUE("a-1", parent="a-0", status="in_progress", updated_at=NOW - 100),
+            ISSUE("a-2", parent="a-0", status="closed", updated_at=NOW - 8 * 86400),
+            ISSUE("a-3", parent="a-0", status="closed", updated_at=NOW - 6 * 86400),
+            ISSUE("a-4", parent="a-0", status="closed", updated_at=NOW - 4 * 86400),
+        ],
+        edges=[
+            {"from": "a-1", "to": "a-0", "type": "parent-child"},
+            {"from": "a-2", "to": "a-0", "type": "parent-child"},
+            {"from": "a-3", "to": "a-0", "type": "parent-child"},
+            {"from": "a-4", "to": "a-0", "type": "parent-child"},
+        ],
+        now=NOW)
+    row = next(r for r in board["rows"] if r["id"] == "a-0")
+    assert row["first_activity_at"] == NOW - 10 * 86400
+    assert row["last_activity_at"] == NOW - 100
+    assert row["activity_span"] == (10 * 86400 - 100)
+    assert row["active_days"] == 4
+    assert row["activity_count"] == 4
+
+
 def test_interested_decisions_are_listed_in_attention():
     board = workboard.build(
         [S("s1", issue="c-1", status="busy"), S("s2", issue="c-2", status="busy"),
