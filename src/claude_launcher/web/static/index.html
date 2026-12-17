@@ -1761,6 +1761,12 @@
               <label>Auto-compact at (tokens)
                 <input type="number" name="auto_compact_window" min="1" step="1000"
                        inputmode="numeric" placeholder="profile default"></label>
+              <!-- The compaction range (CLAUNCH_COMPACT_RANGE): its max wins
+                   over the threshold; past min the daemon types /compact
+                   before the prompt cache expires (claunch-iod34). -->
+              <label>Compact range (min,max)
+                <input type="text" name="auto_compact_range"
+                       placeholder="profile default, e.g. 400000,600000"></label>
               <p id="new-claude-compact-hint" class="wf-note"></p>
               <!-- ENABLE_TOOL_SEARCH decides how Claude Code loads MCP tool
                    definitions (tool search deferred vs inline) and therefore

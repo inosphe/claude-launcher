@@ -1,7 +1,6 @@
 """Reward and penalty counts persist independently, ride input sends, and stop nothing."""
 
 import asyncio
-import inspect
 import sys
 import time
 from dataclasses import replace
@@ -104,13 +103,15 @@ def test_open_with_delivers_the_block_as_is_for_goal_sessions():
     assert session.messages == [("prompt", "opening task")]
 
 
-def test_the_unstamped_command_path_is_gone():
-    from claude_launcher.daemon import session as session_mod
+def test_the_score_goal_types_no_slash_command():
+    """The /goal startup command is gone (claunch-azrok): the goal rides the
+    opening. Session.deliver_command is back for the compaction range's
+    /compact (claunch-iod34), and score_goal is not one of its callers."""
+    import pathlib
 
-    assert not hasattr(session_mod.Session, "deliver_command")
-    assert "command" not in inspect.signature(
-        session_mod.Session._deliver
-    ).parameters
+    assert not hasattr(onboard, "_open_with_score_goal")
+    for mod in (onboard, score_goal, session_reminder):
+        assert "deliver_command" not in pathlib.Path(mod.__file__).read_text(encoding="utf-8")
 
 
 def test_goal_repeats_while_enabled_regardless_of_counts(monkeypatch):

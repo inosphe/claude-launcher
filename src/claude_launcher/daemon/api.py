@@ -24891,12 +24891,16 @@ async def h_session_auto_compact(request: web.Request) -> web.Response:
     """
     manager: SessionManager = request.app["manager"]
     body = await _json_body(request)
+    from .. import compact_range
+
     try:
         enabled, window = auto_compact_mod.parse(body)
+        has_range, rng = compact_range.from_request(body)
     except ValueError as exc:
         return json_error(400, str(exc))
+    kwargs = {"rng": rng} if has_range else {}
     session = await manager.auto_compact(
-        request.match_info["name"], enabled, window
+        request.match_info["name"], enabled, window, **kwargs
     )
     return json_response(session.info())
 

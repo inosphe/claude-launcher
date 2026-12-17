@@ -2489,6 +2489,7 @@ class Session(_StateNotified):
     async def _deliver(
         self, text: Union[str, Callable[[], str]], *, force: bool = False, wait_for_draft: bool = False,
         before: Optional[Callable[[], Awaitable[None]]] = None,
+        stamp: bool = True,
     ) -> Optional[bool]:
         """Put ``text`` in front of the agent running here, as a user message.
 
@@ -2659,7 +2660,10 @@ class Session(_StateNotified):
                 text = text()
                 if not text:
                     return False
-            await self.paste(f"{delivery_stamp()}\n{text}", enter=True)
+            # ``stamp=False`` is the slash-command path (deliver_command): a
+            # harness runs a command only when it is the first thing on the
+            # submitted line, so nothing may be typed ahead of it.
+            await self.paste(f"{delivery_stamp()}\n{text}" if stamp else text, enter=True)
         except Exception as exc:  # noqa: BLE001 — SessionGone, PTY write, ...
             log.debug("deliver to %r failed: %s", self.sdef.name, exc)
             return False
@@ -2700,6 +2704,27 @@ class Session(_StateNotified):
             text, strategy, wake, started, force=force,
             wait_for_draft=wait_for_draft, before=before,
         )
+
+    async def deliver_command(self, text: str) -> bool:
+        """Type a harness slash command (``/compact``) as the whole line.
+
+        :meth:`deliver` cannot carry one (claunch-iod34): it prefixes the
+        :func:`delivery_stamp` line, puts the notices held for this session
+        ahead of the text, and an ``attach`` strategy holds the text itself
+        for a later delivery -- each of those leaves ``/`` off the start of
+        the submitted line, so the harness reads it as a prompt. This path
+        skips all three. It keeps the readiness wait, the keyboard wait and
+        the composer guard of :meth:`_deliver`, and it refuses (False) rather
+        than waits when a line is being typed: the caller tries again later.
+        """
+        if not text.startswith("/") or "\n" in text or "\r" in text:
+            raise ValueError("expected a single-line slash command")
+        if self.exited or getattr(self, "held_at", None):
+            return False
+        await _wait_for_opening(self)
+        async with self._delivery_lock:
+            result = await self._deliver(text, stamp=False)
+        return bool(result)
 
     def _resolve_delivery(self, text, wake: str):
         try:

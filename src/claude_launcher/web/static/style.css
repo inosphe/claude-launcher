@@ -1982,6 +1982,12 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
   position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px;
   background: #8b949e; border-radius: 1px;
 }
+/* The compaction range's min (claunch-iod34): dashed and dimmer than the
+   threshold tick, because it is the point /compact may come early, not the
+   point claude compacts on its own. */
+#session-list .rail-ctx-tick.range-min {
+  background: transparent; border-left: 2px dotted #8b949e; opacity: 0.8;
+}
 /* The model the reading was taken on, leading the same line. `flex: none` so
    the bar and not this gives up the width — a truncated model name is worth
    less than the gauge it qualifies — and `max-width` so an unfamiliar id

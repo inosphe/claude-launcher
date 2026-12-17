@@ -203,6 +203,8 @@ new Function(
    src.match(/const AUTO_COMPACT_OFF_ENV = [^\n]*;/)[0],
    src.match(/const COMPACT_OFF_ENV = [^\n]*;/)[0],
    src.match(/const COMPACT_WINDOW_ENV = [^\n]*;/)[0],
+   src.match(/const COMPACT_RANGE_ENV = [^\n]*;/)[0],
+   slice("parseCompactRange"), slice("newCompactRange"),
    slice("envAutoCompactOff"), slice("envCompactWindow"),
    slice("newCompactWindow"), slice("renderNewClaudeCompact"),
    slice("newClaudeCompactOverride"),

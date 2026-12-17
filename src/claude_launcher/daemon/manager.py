@@ -96,6 +96,9 @@ MAX_NOTE = 2000
 OS_ENDED_EXIT_CODES = frozenset({0x40010004})
 log = logging.getLogger(__name__)
 
+#: "Leave it as it is" for an optional keyword whose None means "drop".
+_KEEP = object()
+
 #: The ``by`` the restore queue wakes a delayed record with.
 RESTORE_QUEUE = "restore-queue"
 
@@ -5429,7 +5432,7 @@ class SessionManager:
         return await self.redefine(name, args=args)
 
     async def auto_compact(
-        self, name: str, enabled: bool, window: Optional[int]
+        self, name: str, enabled: bool, window: Optional[int], *, rng=_KEEP
     ) -> Session:
         """Restart a claude session with auto-compact switched and re-pinned.
 
@@ -5461,6 +5464,12 @@ class SessionManager:
         env = auto_compact_mod.with_auto_compact(
             old.env, enabled=enabled, window=window
         )
+        if rng is not _KEEP:
+            # The session's own compaction range (claunch-iod34); None drops
+            # it so the profile's range applies again.
+            from .. import compact_range
+
+            env = compact_range.with_range(env, rng)
         if env == dict(old.env):
             raise ManagerError(
                 f"session {name!r} already runs with that auto-compact setting"
