@@ -664,6 +664,85 @@ def public_path(public: str, path: str) -> str:
     return public + path
 
 
+def _address_ok(url: str) -> bool:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return (parts.scheme in ("http", "https") and bool(parts.hostname)
+                and not parts.username and not parts.password)
+    except ValueError:
+        return False
+
+
+def _address_name(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).hostname or url
+    except ValueError:
+        return url
+
+
+def addresses_of(value) -> List[dict]:
+    """The ``[{name, url}, ...]`` of one ``daemon.fleet_planner_public``
+    entry (claunch-qssy1): a string is one address (the form every older
+    file has), a list holds several -- each ``{name, url}`` or a bare url
+    string -- in the order a person picks from. An address with credentials
+    or a scheme other than http(s) is left out, as is a repeated url; a
+    missing name is the url's host."""
+    raw = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    out: List[dict] = []
+    seen = set()
+    for item in raw:
+        if isinstance(item, str):
+            url, name = item, ""
+        elif isinstance(item, dict):
+            url, name = str(item.get("url") or ""), str(item.get("name") or "")
+        else:
+            continue
+        url = url.strip().rstrip("/")
+        if not url or url in seen or not _address_ok(url):
+            continue
+        seen.add(url)
+        out.append({"name": name.strip()[:80] or _address_name(url), "url": url})
+    return out
+
+
+def public_addresses(server: str, table=None) -> List[dict]:
+    """Every public address a person may open planner ``server`` at, in
+    order: the ``daemon.fleet_planner_public`` entry for it when there is one
+    (string or list, :func:`addresses_of`), else the server itself when it is
+    public (:func:`server_public`), else none. ``table`` defaults to the live
+    setting."""
+    if table is None:
+        from . import store
+        table = store.daemon_config().get("fleet_planner_public") or {}
+    server = str(server or "").strip()
+    if isinstance(table, dict) and server:
+        named = table.get(server)
+        if named in (None, "", []):
+            named = table.get(server.rstrip("/"))
+        got = addresses_of(named)
+        if got:
+            return got
+    own = server_public(server)
+    return [{"name": _address_name(own), "url": own}] if own else []
+
+
+def public_for(server: str, table=None) -> str:
+    """The first of :func:`public_addresses`, or ``""``: the address every
+    single-link view (fleet frame links, delivery links) uses."""
+    got = public_addresses(server, table)
+    return got[0]["url"] if got else ""
+
+
+def plane_link(public: str, workspace: str, route: str) -> str:
+    """``route`` (a hash route such as ``#/frames/f1?tab=delivery``, checked
+    by the caller) of the planner screen of ``workspace`` under ``public``:
+    ``<public>/w/<workspace>/plane/<route>``, or ``""`` without a usable
+    public address."""
+    if not workspace or not str(route or "").startswith("#/"):
+        return ""
+    return public_path(public, f"/w/{urllib.parse.quote(str(workspace), safe='')}/plane/{route}")
+
+
 #: gds6's milestone placement read with each scope's prerequisites
 #: (gds6-0qw1.26 CONTRACT ``?preds=1``, claunch-5lcol): per scope ``preds``
 #: ``[{frame, milestone, kind: manual|computed}]`` and ``order_broken`` (the

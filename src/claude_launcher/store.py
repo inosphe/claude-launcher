@@ -1121,7 +1121,17 @@ DAEMON_DEFAULTS = {
     # (a relay URL, e.g. https://relay.example/t/gds6). Read LIVE. A server
     # with no entry gets no link -- the page says the public address is not
     # set rather than hand out a loopback address. No credentials here.
+    # An entry's value is one address (a string) or several -- a LAN address
+    # and relays -- as a list of {name, url} (claunch-qssy1): a gds6 page
+    # link card offers each, and a single link (a frame link) uses the first.
     "fleet_planner_public": {},
+    # gds6 page link cards (claunch-qssy1): the clock that reads each open
+    # card's status from gds6 and tells the poster and the waiting worker
+    # once it is answered or gone. Interval and give-up are seconds, bounded
+    # by daemon/link_card_clock (15..3600 and 1 h..30 days).
+    "link_card_clock": True,
+    "link_card_interval": 60,
+    "link_card_give_up": 604800,
     # The marker of the one-time `claunch-default` allow_boards backfill
     # (claunch-6hhbz.2). The backfill is gone with the board it added
     # (claunch-58gv7); the key stays so files that carry it keep meaning what

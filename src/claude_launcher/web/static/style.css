@@ -15469,6 +15469,30 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
    issue and sessions as links under it, then the note. The chip's colour is
    the state; the row's left edge repeats it so a long list can be scanned
    without reading the chips. */
+/* gds6 page link card (thread_link_card, claunch-qssy1) */
+.th-link {
+  margin-top: 6px; padding: 8px 10px; border-radius: 6px;
+  border: 1px solid var(--line, #3338); background: var(--panel-2, #ffffff08);
+}
+.th-link-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
+.th-link-title { font-weight: 600; }
+.th-link-where { opacity: .6; }
+.th-link-state { padding: 0 6px; border-radius: 9px; font-size: .85em; border: 1px solid currentColor; }
+.th-link-state-answered { color: #3fb950; }
+.th-link-state-gone { color: #8b949e; }
+.th-link-state-waiting { color: #d29922; }
+.th-link-fields { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 0 0 6px; }
+.th-link-key { opacity: .65; }
+.th-link-val { margin: 0; overflow-wrap: anywhere; }
+.th-link-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.th-link-open {
+  padding: 2px 12px; border-radius: 4px; border: 1px solid var(--accent, #58a6ff);
+  color: var(--accent, #58a6ff); text-decoration: none;
+}
+.th-link-open.th-link-off { opacity: .45; pointer-events: none; border-color: var(--line, #3338); color: inherit; }
+.th-link-why { opacity: .7; font-size: .9em; }
+.th-link-path { margin-top: 4px; opacity: .55; font-size: .85em; font-family: var(--mono, monospace); overflow-wrap: anywhere; }
+
 .th-work {
   margin-top: 6px; padding: 8px 10px; border-radius: 6px;
   border: 1px solid var(--line, #3338); background: var(--panel-2, #ffffff08);

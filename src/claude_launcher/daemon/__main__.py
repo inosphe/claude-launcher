@@ -951,6 +951,11 @@ async def _serve(
 
     hold_until_clock = install_hold_until(app)
     hold_until_clock.start()
+    # gds6 page link cards: their status read and the answer notice (claunch-qssy1).
+    from .link_card_clock import install as install_link_card_clock
+
+    link_card_clock = install_link_card_clock(app)
+    link_card_clock.start()
     # Queued leases: timers, session-end cleanup and notices (claunch-0fm1r.1).
     from .lease_clock import install as install_lease_clock
 
@@ -1332,6 +1337,7 @@ async def _serve(
         await teardown.step("landing_audit_clock", landing_audit_clock.shutdown())
         await teardown.step("git_activity_clock", git_activity_clock.shutdown())
         await teardown.step("hold_until_clock", hold_until_clock.shutdown())
+        await teardown.step("link_card_clock", link_card_clock.shutdown())
         await teardown.step("lease_clock", lease_clock.shutdown())
         await teardown.step("reminder_clock", reminder_clock.shutdown())
         await teardown.step("ask_clock", ask_clock.shutdown())

@@ -590,13 +590,9 @@ def _public_for(server: str) -> str:
     """The public address of a planner server: ``daemon.fleet_planner_public``
     when it names one (the table wins), else the server's own address when that
     is public (:func:`_server_public`), else ``""``."""
-    from . import store
-    table = store.daemon_config().get("fleet_planner_public") or {}
-    if isinstance(table, dict):
-        named = str(table.get(server) or table.get(server.rstrip("/")) or "")
-        if named:
-            return named
-    return _server_public(server)
+    # One reader of the setting (claunch-qssy1): an entry may be a list of
+    # addresses, and the first is the one a single link uses.
+    return planner_http.public_for(server)
 
 
 def _draft_link(public: str, path: str) -> str:
