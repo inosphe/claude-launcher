@@ -47,6 +47,7 @@ from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
 from claude_launcher.daemon.session import DeadSession
+from claude_launcher.daemon.work_favorites import FavoriteError, FavoriteStore
 from claude_launcher.daemon.work_pins import PinError, PinStore
 
 BEARER = {"Authorization": "Bearer sekrit"}
@@ -437,6 +438,116 @@ def test_a_pin_on_an_unknown_issue_still_gets_a_row():
     assert any(e["kind"] == "pin" for e in row["events"])
 
 
+def test_favorites_weight_rows_sort_and_flag_events():
+    board = workboard.build(
+        [S("s1", issue="c-1", status="busy"), S("s2", issue="c-2", status="busy"),
+         S("s3", issue="c-3", status="busy")],
+        [D("gate:g1", "s1"), D("gate:g2", "s2"), D("gate:g3", "s2")],
+        issues=[ISSUE("c-1", issue_type="epic"), ISSUE("c-2", issue_type="epic"),
+                ISSUE("c-3", issue_type="epic")],
+        favorites=[
+            {"kind": "event", "row_id": "c-1", "event_id": "gate:g1",
+             "title": "g1", "at": NOW},
+            {"kind": "event", "row_id": "c-2", "event_id": "gate:g2",
+             "title": "g2", "at": NOW - 5},
+            {"kind": "event", "row_id": "c-2", "event_id": "gate:g3",
+             "title": "g3", "at": NOW - 4},
+            {"kind": "row", "row_id": "c-3", "event_id": "", "title": "",
+             "at": NOW - 10},
+            # an event id the page builds after the board read (message stack)
+            {"kind": "event", "row_id": "c-1", "event_id": "msgstack:s1|s2",
+             "title": "a ↔ b", "at": NOW - 2},
+        ],
+        now=NOW)
+    assert [r["id"] for r in board["rows"]] == ["c-3", "c-1", "c-2"]
+    rows = {r["id"]: r for r in board["rows"]}
+    assert rows["c-3"]["favorite"] is True
+    assert rows["c-3"]["favorite_weight"] == 3.0
+    assert rows["c-3"]["favorite_at"] == NOW - 10
+    assert rows["c-2"]["favorite"] is False
+    assert rows["c-2"]["favorite_weight"] == 2.0
+    assert rows["c-2"]["favorite_at"] == NOW - 4
+    assert rows["c-1"]["favorite"] is False
+    assert rows["c-1"]["favorite_weight"] == 2.0
+    assert rows["c-1"]["favorite_at"] == NOW
+    g1 = next(e for e in rows["c-1"]["events"] if e["id"] == "gate:g1")
+    assert g1["favorite"] is True and g1["favorite_at"] == NOW
+    for e in rows["c-1"]["events"]:
+        if e["id"] != "gate:g1":
+            assert e["favorite"] is False
+    assert {e["id"] for e in rows["c-2"]["events"] if e["favorite"]} == {
+        "gate:g2", "gate:g3"}
+    assert board["counts"]["favorite_rows"] == 1
+    assert board["counts"]["favorite_events"] == 4
+    fav = board["favorites"]
+    assert [r["id"] for r in fav["rows"]] == ["c-3"]
+    assert {e["event_id"] for e in fav["events"]} == {
+        "gate:g1", "gate:g2", "gate:g3", "msgstack:s1|s2"}
+    assert fav["events"][0]["event_id"] == "gate:g1"
+
+
+def test_row_favorite_outweighs_event_favorites_and_breaks_ties_by_time():
+    board = workboard.build(
+        [S("s1", issue="c-1"), S("s2", issue="c-2"), S("s3", issue="c-3")],
+        [],
+        issues=[ISSUE("c-1", issue_type="epic"), ISSUE("c-2", issue_type="epic"),
+                ISSUE("c-3", issue_type="epic")],
+        favorites=[
+            {"kind": "row", "row_id": "c-1", "at": NOW - 50},
+            {"kind": "row", "row_id": "c-2", "at": NOW - 10},
+            {"kind": "event", "row_id": "c-3", "event_id": "issue:c-3",
+             "at": NOW - 1},
+        ],
+        now=NOW)
+    assert [r["id"] for r in board["rows"]] == ["c-2", "c-1", "c-3"]
+    rows = {r["id"]: r for r in board["rows"]}
+    # the row favorite (3) stays ahead of one event favorite (1)
+    assert rows["c-2"]["favorite_weight"] == 3.0
+    assert rows["c-1"]["favorite_weight"] == 3.0
+    assert rows["c-3"]["favorite_weight"] == 1.0
+
+
+def test_favorite_store_roundtrip_updates_and_limits(tmp_path, monkeypatch):
+    from claude_launcher.daemon import work_favorites
+
+    path = tmp_path / "work_favorites.json"
+    store = FavoriteStore(path)
+    row = store.add_row("c-1", now=100.0)
+    assert row["kind"] == "row" and row["at"] == 100.0 and row["event_id"] == ""
+    assert store.add_row("c-1", now=200.0)["at"] == 100.0
+    ev = store.add_event("c-1", "gate:g1", "  my   gate  ", now=150.0)
+    assert ev["kind"] == "event" and ev["title"] == "my gate" and ev["at"] == 150.0
+    again = store.add_event("c-1", "gate:g1", "renamed", now=300.0)
+    assert again["title"] == "renamed" and again["at"] == 150.0
+    assert {f["kind"] for f in FavoriteStore(path).list()} == {"row", "event"}
+    assert store.remove_event("c-1", "gate:g1") is True
+    assert store.remove_event("c-1", "gate:g1") is False
+    assert store.remove_row("c-1") is True
+    assert store.remove_row("c-1") is False
+    for bad in ("", "x" * 500, None):
+        try:
+            store.add_row(bad)
+        except FavoriteError:
+            pass
+        else:
+            raise AssertionError(f"accepted row id {bad!r}")
+    try:
+        store.add_event("c-1", "")
+    except FavoriteError:
+        pass
+    else:
+        raise AssertionError("accepted an empty event id")
+    monkeypatch.setattr(work_favorites, "MAX_FAVORITES", 2)
+    store.add_row("c-1")
+    store.add_row("c-2")
+    try:
+        store.add_row("c-3")
+    except FavoriteError as exc:
+        assert "at most 2" in str(exc)
+    else:
+        raise AssertionError("accepted more favorites than the cap")
+
+
 def test_decisions_are_events_on_the_sessions_row_live_and_parked():
     board = workboard.build(
         [S("s1", issue="c-1", status="busy"), S("s9", issue="c-9", category="hold")],
@@ -763,7 +874,7 @@ def test_the_route_answers_from_the_daemons_records(home):
             assert {e["session"] for e in row["events"] if e["kind"] == "session"} == {
                 "root", "root-a"}
             for key in ("gates", "requests", "qa", "asks", "beads", "plans",
-                        "threads", "pins", "nudges", "messages"):
+                        "threads", "pins", "favorites", "nudges", "messages"):
                 assert key in body["sources"], key
             resp = await client.get("/api/workboard?project=nothing", headers=BEARER)
             assert (await resp.json())["rows"] == []
@@ -799,6 +910,52 @@ def test_pin_routes_add_list_and_remove(tmp_path):
             assert (await resp.json())["removed"] is True
             resp = await client.delete("/api/work/pins/c-1?session=s1")
             assert (await resp.json())["removed"] is False
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_favorite_routes_add_list_and_remove(tmp_path):
+    async def run():
+        app = web.Application()
+        workboard.install(app, PinStore(tmp_path / "work_pins.json"))
+        app["work_favorites"] = FavoriteStore(tmp_path / "work_favorites.json")
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            resp = await client.post(
+                "/api/work/favorites", json={"kind": "row", "row_id": "c-1"})
+            assert resp.status == 200
+            assert (await resp.json())["favorite"]["kind"] == "row"
+            resp = await client.post(
+                "/api/work/favorites",
+                json={"kind": "event", "row_id": "c-1", "event_id": "gate:g1",
+                      "title": "gate one"})
+            assert resp.status == 200
+            assert (await resp.json())["favorite"]["title"] == "gate one"
+            resp = await client.post(
+                "/api/work/favorites", json={"kind": "bogus", "row_id": "c-1"})
+            assert resp.status == 400
+            resp = await client.post(
+                "/api/work/favorites", json={"kind": "event", "row_id": "c-1"})
+            assert resp.status == 400
+            resp = await client.get("/api/work/favorites")
+            favorites = (await resp.json())["favorites"]
+            assert [(f["kind"], f["row_id"], f["event_id"]) for f in favorites] == [
+                ("row", "c-1", ""), ("event", "c-1", "gate:g1")]
+            resp = await client.delete("/api/work/favorites?kind=row&row_id=c-1")
+            assert (await resp.json())["removed"] is True
+            resp = await client.delete(
+                "/api/work/favorites",
+                json={"kind": "event", "row_id": "c-1", "event_id": "gate:g1"})
+            assert (await resp.json())["removed"] is True
+            resp = await client.delete(
+                "/api/work/favorites",
+                json={"kind": "event", "row_id": "c-1", "event_id": "gate:g1"})
+            assert (await resp.json())["removed"] is False
+            resp = await client.get("/api/work/favorites")
+            assert (await resp.json())["favorites"] == []
         finally:
             await client.close()
 

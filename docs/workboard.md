@@ -94,6 +94,7 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 | nudge 보드 (`app["flow_nudge"]`) | `pending` nudge |
 | mesh (`MeshManager.meshes_for_session`·`history`) | 관련 세션의 최근 메시지 |
 | pin 저장소 (`PinStore`) | 모든 세션의 pin |
+| favorite 저장소 (`FavoriteStore`) | 행과 이벤트 카드의 favorite |
 
 한 출처를 읽지 못하면 나머지로 답하고 `sources`에 그 출처의 오류를 적는다. 페이지는 `ok`와
 `absent`를 제외한 출처를 오류 줄로 표시한다. `?project=`는 행을 그 프로젝트로 거른다.
@@ -102,8 +103,10 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 `issue`, `title`, `project`, `pinned`, `needs_user`, `parked`, `live`, `busy`, `sessions`,
 `ended`, `progress`(`total`, `done`, `current`, `percent`), `last_activity_at`,
 `first_activity_at`, `activity_span`, `active_days`, `activity_count`, `counts`,
-`issue_edges`, `waits`, `bottlenecks`, `events`. 행 정렬은 `pinned` → 사용자 결정 대기 →
-실행 세션 있음 → 최근 활동 순이다.
+`issue_edges`, `waits`, `bottlenecks`, `events`, `favorite`, `favorite_weight`,
+`favorite_at`. 행 정렬은 favorite 누적 가중치(`favorite_weight`) 내림차순 → 최근 favorite
+시각(`favorite_at`) 내림차순 → `pinned` → 사용자 결정 대기 → 실행 세션 있음 → 최근 활동
+순이다. `favorite`가 없는 행은 가중치 0이므로 기존 정렬이 그대로 적용된다.
 
 활동 분산 필드:
 
@@ -173,12 +176,13 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
 - 응답: 각 행의 `group`은 `{id, key, sessions, source, purity}` 또는 `null`이고, 보드의
   `groups`는 `{id, key, sessions, source, row_ids, explained, purity, source_rank, counts,
   pinned, last_activity_at}` 목록이다(`counts`는 행 수·고정·결정 대기·실행·작업 중·대기·
-  병목 합). 그룹 정렬은 구성원 고정 여부 → 결정 대기 합 → 실행 세션 합 → 최근 활동 →
-  id 순이다. 보드 `counts.groups`가 그룹 수이고, `grouping`은 `{requested, selected,
-  min_purity, metrics}`다. `GET /api/workboard`는 `?group=auto|creator|thread|working|union`
+  병목·favorite 가중치 합). 그룹 정렬은 구성원 favorite 가중치 합 내림차순 → 구성원 고정
+  여부 → 결정 대기 합 → 실행 세션 합 → 최근 활동 → id 순이다. 보드 `counts.groups`가
+  그룹 수이고, `grouping`은 `{requested, selected, min_purity, metrics}`다.
+  `GET /api/workboard`는 `?group=auto|creator|thread|working|union`
   과 `?purity=0..1`을 받는다.
 
-## 5. interest pin
+## 5. interest pin과 favorite
 
 세션은 어떤 일감의 진행에 자신이 기여하지만 그 일감이 `sdef.issue`가 아닐 때, 그 일감에
 약한 관심 관계를 걸 수 있다. pin은 `assignee`를 바꾸지 않고 일감 그래프에 엣지를 더하지
@@ -195,12 +199,40 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
 오고, pin 자체가 `pin` 이벤트로 그 행에 표시된다. 지침은 MCP instructions와 prompt pack
 `mcp-work`에 있다.
 
+### favorite
+
+행이나 이벤트 카드에 사용자가 favorite 표시를 걸어 강조하고 상단으로 정렬한다. favorite은
+데몬 디렉터리의 `work_favorites.json`에 `{kind: "row"|"event", row_id, event_id, title, at}`로
+저장한다(`daemon/work_favorites.py`, `paths.work_favorites()`). 최대 500개이고 한 항목의
+`row_id`·`event_id`는 240자, `title`은 300자다.
+
+| 경로 | 호출 |
+|---|---|
+| HTTP 목록 | `GET /api/work/favorites` |
+| HTTP 추가 | `POST /api/work/favorites` — 본문 `{kind, row_id, event_id?, title?}` |
+| HTTP 삭제 | `DELETE /api/work/favorites` — 본문 또는 쿼리 `{kind, row_id, event_id?}` |
+
+누적 가중치는 한 행에 대해 행 favorite이면 `FAVORITE_ROW_WEIGHT`(3), 그 행의 favorite
+이벤트 카드마다 `FAVORITE_EVENT_WEIGHT`(1)를 더한 값이다. 행의 `favorite_weight`가 이
+값이고 `favorite`는 행 favorite 여부, `favorite_at`은 행과 이벤트 favorite 가운데 가장 늦은
+시각이다. 이벤트마다 `favorite`·`favorite_at`이 붙는다. 행 정렬과 그룹 정렬은 이 가중치
+합을 먼저 본다. 보드 응답의 `favorites`는 `{rows: [{id, at}], events: [{row_id, event_id,
+title, at}]}`이고 `counts.favorite_rows`·`counts.favorite_events`가 수를 센다. 페이지가
+나중에 합성하는 이벤트 id(`msgstack:...`, `issue:...`)에 건 favorite도 같은 방식으로
+행 가중치에 포함되며 응답의 `favorites.events`로 내려가 화면에서 다시 붙는다.
+
 ## 6. 화면 (`web/static/workboard-page.js`)
 
-- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기·대기·병목·그룹),
-  프로젝트 선택, 표시 기준 선택, 그룹 방식 선택(자동·생성 세션·쓰레드 구성원·작업 세션·
-  합집합), 최신 기간 선택, 기준 설명, 새로 읽기 버튼, 기준 시각. 그룹 방식을 바꾸면
-  `?group=`으로 다시 읽는다.
+- 머리줄: 제목, 요약(행·응답 대기·고정·실행 세션·작업 중·관심 대기·대기·병목·그룹·
+  favorite 행·이벤트), 프로젝트 선택, 표시 기준 선택, 그룹 방식 선택(자동·생성 세션·
+  쓰레드 구성원·작업 세션·합집합), 최신 기간 선택, 기준 설명, 새로 읽기 버튼, 기준 시각.
+  그룹 방식을 바꾸면 `?group=`으로 다시 읽는다.
+- favorite: 행 머리(에픽 헤더)·흐름 노드·상세 이벤트 카드·에픽 상세 카드에 별 버튼을
+  두어 `POST`/`DELETE /api/work/favorites`로 켜고 끈다. 켜면 즉시 로컬 상태를 바꿔
+  다시 그리고 보드를 다시 읽어 가중치 정렬을 반영한다. 행과 이벤트 노드·카드는 노란
+  강조선과 배경, 별 배지로 표시하고, 행/그룹 머리에는 `★ N` 가중치 배지와 그룹 헤더의
+  favorite 합계가 붙는다. 페이지가 다시 읽을 때 `board.favorites`로 화면이 만든
+  합성 이벤트 id까지 되살린다(`hydrateFavorites`).
 - 행 필터(`FILTER_MODES`, 페이지 상태이며 다시 읽지 않고 즉시 적용):
   - `focus`(기본): 최신 또는 롱테일.
   - `recent`: 최신만. `last_activity_at`이 최근 `recentDays`일 이내(기본 7일, 1·3·7·14·30일
@@ -324,3 +356,4 @@ pin은 데몬 디렉터리의 `work_pins.json`에 `{session, issue, note, at}`�
 - 페이지 안에서 게이트·승인 요청을 직접 눌러 답하는 버튼. 지금은 세션 링크로 이동해 답한다.
 - 일감의 담당 이동·상태 변경. 그 일은 beads 보드와 `claunch beads update`가 맡는다.
 - pin 해제의 자동 만료. 일이 끝나면 세션이 `work_unpin`을 부른다.
+- favorite의 MCP 도구와 CLI 명령. 지금은 페이지의 별 버튼과 HTTP 경로만 제공한다.

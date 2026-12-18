@@ -573,4 +573,33 @@ assert.ok(rootParent && rootParent.direction === 'out');
 assert.ok(rootParent.evidence.some(ev => ev.eventId === 'issue:c1'));
 assert.ok(page.relatedRelations(relLayout, 'missing-node').length === 0);
 
+// ---- favorites flag a node, a stacked member, and a page-built event id -----
+const favGateRow = { ...ROW, _favorite_event_ids: new Set(['gate:g']) };
+const favGateLayout = page.layoutRow(favGateRow);
+const favGateNode = favGateLayout.nodes.find(n => n.key === 'gate:g');
+assert.strictEqual(favGateNode.event.favorite, true);
+assert.match(page.nodeClass(favGateNode.event, false), /\bfavorite\b/);
+assert.ok(!favGateLayout.nodes.find(n => n.key === 'plan:p').event.favorite);
+// a favorite on a stack's own id marks the stacked node
+const favStackLayout = page.layoutRow({
+  ...MSG_BASE, _favorite_event_ids: new Set(['msgstack:a|b']),
+});
+const favStackNode = favStackLayout.nodes.find(n => n.key === 'msgstack:a|b');
+assert.strictEqual(favStackNode.event.favorite, true);
+assert.match(page.nodeClass(favStackNode.event, false), /\bfavorite\b/);
+// a member event already flagged by the board marks the stack too
+const memberFlagged = MSG_BASE.events.map(
+  e => e.id === 'message:m2' ? { ...e, favorite: true } : e);
+const memberStack = page.layoutRow({ ...MSG_BASE, events: memberFlagged })
+  .nodes.find(n => n.key === 'msgstack:a|b');
+assert.strictEqual(memberStack.event.favorite, true);
+// an issue created by a session is flagged by its page-built id
+const createdFavRow = {
+  ...creatorRow, _favorite_event_ids: new Set(['issue:u-new']),
+};
+const createdFavNode = page.layoutRow(createdFavRow)
+  .nodes.find(n => n.key === 'issue:u-new');
+assert.strictEqual(createdFavNode.event.favorite, true);
+assert.strictEqual(page.nodeClass(createdFavNode.event, false).includes('favorite'), true);
+
 console.log('workboard_check: ok');

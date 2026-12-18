@@ -66,6 +66,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 from aiohttp import web
 
 from . import paths
+from .work_favorites import FavoriteError, FavoriteStore
 from .work_pins import PinError, PinStore
 
 log = logging.getLogger(__name__)
@@ -106,6 +107,11 @@ GROUP_SUBSET_LIMIT = 4
 #: Session sources a row's virtual group key can come from.
 GROUP_SOURCES = ("creator", "thread", "working")
 GROUP_MODES = ("creator", "thread", "working", "union")
+
+#: Favorite weights in a row's cumulative sort score: a favorited row adds
+#: this much, and every favorited event card in the row adds the event weight.
+FAVORITE_ROW_WEIGHT = 3.0
+FAVORITE_EVENT_WEIGHT = 1.0
 
 #: Mesh log window: this many newest messages per mesh and nothing older
 #: than this age.
@@ -542,6 +548,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
           threads: Iterable[Mapping[str, Any]] = (),
           messages: Iterable[Mapping[str, Any]] = (),
           nudges: Iterable[Mapping[str, Any]] = (),
+          favorites: Iterable[Mapping[str, Any]] = (),
           now: Optional[float] = None, project: str = "",
           group_mode: str = "auto", min_purity: float = 0.0) -> dict:
     """The board from session rows, decisions and the issue graph.
@@ -558,6 +565,10 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     ``threads``: ``ThreadStore.work_threads`` rows.
     ``messages``: ``{id, mesh, from, to, type, body, at, sessions}``.
     ``nudges``: ``NudgeBoard.list`` rows (pending ones become events).
+    ``favorites``: ``FavoriteStore.list`` rows (``kind``, ``row_id``,
+    ``event_id``, ``title``, ``at``); a row favorite adds
+    ``FAVORITE_ROW_WEIGHT`` and each favorited event adds
+    ``FAVORITE_EVENT_WEIGHT`` to the row's favorite score, which sorts first.
     ``project``: keep only rows filed under it (``"default"`` matches no
     project).
     ``group_mode``: virtual group key source (``auto``, ``creator``,
@@ -566,6 +577,33 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     """
     now = time.time() if now is None else float(now)
     plans = plans or {}
+    row_favorites: Dict[str, float] = {}
+    event_favorites: Dict[tuple, dict] = {}
+    for f in favorites or ():
+        if not isinstance(f, Mapping):
+            continue
+        kind = str(f.get("kind") or "")
+        rid = str(f.get("row_id") or "")
+        if not rid:
+            continue
+        at = f.get("at")
+        at = float(at) if isinstance(at, (int, float)) else 0.0
+        if kind == "row":
+            row_favorites[rid] = max(row_favorites.get(rid, 0.0), at)
+        elif kind == "event":
+            eid = str(f.get("event_id") or "")
+            if not eid:
+                continue
+            title = str(f.get("title") or "")
+            key = (rid, eid)
+            prev = event_favorites.get(key)
+            if prev is None or at > prev["at"]:
+                event_favorites[key] = {
+                    "row_id": rid, "event_id": eid, "title": title, "at": at,
+                }
+    event_favorites_by_row: Dict[str, List[dict]] = {}
+    for info in event_favorites.values():
+        event_favorites_by_row.setdefault(info["row_id"], []).append(info)
 
     # -- sessions and their spawn trees ------------------------------------
     sess: Dict[str, dict] = {}
@@ -1170,6 +1208,29 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
         row["active_days"] = len({int(t // 86400) for t in event_times})
         row["activity_count"] = len(event_times)
 
+    # -- favorites ---------------------------------------------------------
+    # A favorited row adds FAVORITE_ROW_WEIGHT and every favorited event card
+    # in the row adds FAVORITE_EVENT_WEIGHT. The cumulative weight puts the
+    # row first in the board order; the row and event also carry the flag so
+    # the page can emphasize them.
+    for key, row in row_map.items():
+        rid = row["id"]
+        row_fav = rid in row_favorites
+        ev_favs = event_favorites_by_row.get(rid, [])
+        weight = ((FAVORITE_ROW_WEIGHT if row_fav else 0.0)
+                  + FAVORITE_EVENT_WEIGHT * len(ev_favs))
+        times = ([row_favorites[rid]] if row_fav else []) + [e["at"] for e in ev_favs]
+        row["favorite"] = row_fav
+        row["favorite_weight"] = round(weight, 4) if weight else 0.0
+        row["favorite_at"] = max(times) if times else None
+        for e in row["events"]:
+            info = event_favorites.get((rid, str(e.get("id") or "")))
+            if info:
+                e["favorite"] = True
+                e["favorite_at"] = info["at"]
+            else:
+                e["favorite"] = False
+
     rows = list(row_map.values())
     projects = sorted({r["project"] for r in rows})
     if project:
@@ -1177,6 +1238,8 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
 
     def row_key(r: Mapping[str, Any]):
         return (
+            -(r.get("favorite_weight") or 0.0),
+            -(r.get("favorite_at") or 0.0),
             not r["pinned"],
             r["needs_user"] == 0,
             r["live"] == 0,
@@ -1223,12 +1286,15 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "busy": sum(r["busy"] for r in members),
             "waiting": sum(r["counts"].get("waiting", 0) for r in members),
             "bottlenecks": sum(r["counts"].get("bottlenecks", 0) for r in members),
+            "favorite_weight": round(
+                sum(r.get("favorite_weight") or 0.0 for r in members), 4),
         }
         g["pinned"] = g["counts"]["pinned"] > 0
         g["last_activity_at"] = max(
             (r["last_activity_at"] for r in members
              if r["last_activity_at"] is not None), default=None)
     groups.sort(key=lambda g: (
+        -g["counts"]["favorite_weight"],
         not g["pinned"],
         -g["counts"]["needs_user"],
         -g["counts"]["live"],
@@ -1261,6 +1327,18 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
                 "urgent": bool(e.get("urgent")),
             })
     all_events = [e for r in rows for e in r["events"]]
+    included_ids = {r["id"] for r in rows}
+    favorite_rows_out = [
+        {"id": rid, "at": at} for rid, at in row_favorites.items()
+        if rid in included_ids
+    ]
+    favorite_rows_out.sort(key=lambda f: (-f["at"], f["id"]))
+    favorite_events_out = [
+        dict(info) for info in event_favorites.values()
+        if info["row_id"] in included_ids
+    ]
+    favorite_events_out.sort(
+        key=lambda f: (-f["at"], f["row_id"], f["event_id"]))
     return {
         "generated_at": now,
         "project": project or None,
@@ -1277,6 +1355,8 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "waiting_issues": sum(r["counts"].get("waiting", 0) for r in rows),
             "bottlenecks": sum(r["counts"].get("bottlenecks", 0) for r in rows),
             "groups": len(groups),
+            "favorite_rows": sum(1 for r in rows if r.get("favorite")),
+            "favorite_events": len(favorite_events_out),
         },
         "attention": attention,
         "grouping": {
@@ -1286,6 +1366,10 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             "metrics": grouping["metrics"],
         },
         "groups": groups,
+        "favorites": {
+            "rows": favorite_rows_out,
+            "events": favorite_events_out,
+        },
         "rows": rows,
     }
 
@@ -1411,13 +1495,14 @@ def _read_sync_sources(app: Mapping[str, Any], names: Sequence[str],
                        live_names: Sequence[str], issue_ids: Sequence[str],
                        now: float) -> dict:
     """Blocking reads (gates, requests, QA, asks, threads, plans, pins,
-    nudges, mesh) gathered off the event loop."""
+    favorites, nudges, mesh) gathered off the event loop."""
     sources: Dict[str, str] = {}
     decisions: List[dict] = []
     plans: Dict[str, Any] = {}
     threads: List[dict] = []
     nudges: List[dict] = []
     pins: List[dict] = []
+    favorites: List[dict] = []
     messages: List[dict] = []
 
     def read(label, fn, absent=False):
@@ -1462,6 +1547,10 @@ def _read_sync_sources(app: Mapping[str, Any], names: Sequence[str],
     pin_store = app.get("work_pins")
     read("pins", (lambda: pins.extend(pin_store.list())) if pin_store is not None else None)
 
+    favorite_store = app.get("work_favorites")
+    read("favorites", (lambda: favorites.extend(favorite_store.list()))
+         if favorite_store is not None else None)
+
     nudge_board = app.get("flow_nudge")
     read("nudges", (lambda: nudges.extend(
         [n for n in nudge_board.list() if n.get("status") == "pending"]))
@@ -1472,7 +1561,8 @@ def _read_sync_sources(app: Mapping[str, Any], names: Sequence[str],
          if mesh is not None else None)
 
     return {"sources": sources, "decisions": decisions, "plans": plans,
-            "threads": threads, "nudges": nudges, "pins": pins, "messages": messages}
+            "threads": threads, "nudges": nudges, "pins": pins,
+            "favorites": favorites, "messages": messages}
 
 
 def _board_issues(entry: Mapping[str, Any]) -> List[dict]:
@@ -1541,6 +1631,7 @@ async def collect(app: Mapping[str, Any], *, project: str = "",
         sessions, gathered["decisions"], issues=issues, edges=edges,
         pins=gathered["pins"], plans=gathered["plans"], threads=gathered["threads"],
         messages=gathered["messages"], nudges=gathered["nudges"],
+        favorites=gathered["favorites"],
         now=now, project=project, group_mode=group_mode, min_purity=min_purity,
     )
     result["sources"] = sources
@@ -1612,9 +1703,72 @@ async def h_work_pin_remove(request: web.Request) -> web.Response:
     return web.json_response({"removed": removed, "session": session, "issue": issue})
 
 
+async def h_work_favorites(request: web.Request) -> web.Response:
+    store: FavoriteStore = request.app["work_favorites"]
+    favorites = await asyncio.to_thread(store.list)
+    return web.json_response({"favorites": favorites})
+
+
+async def h_work_favorite_add(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        return _bad("body must be a JSON object")
+    store: FavoriteStore = request.app["work_favorites"]
+    kind = str(body.get("kind") or "").strip()
+    try:
+        if kind == "row":
+            favorite = await asyncio.to_thread(
+                store.add_row, body.get("row_id"))
+        elif kind == "event":
+            favorite = await asyncio.to_thread(
+                store.add_event, body.get("row_id"), body.get("event_id"),
+                body.get("title") or "")
+        else:
+            raise FavoriteError("kind must be 'row' or 'event'")
+    except FavoriteError as exc:
+        return _bad(str(exc))
+    return web.json_response({"favorite": favorite})
+
+
+async def h_work_favorite_remove(request: web.Request) -> web.Response:
+    store: FavoriteStore = request.app["work_favorites"]
+    kind = str(request.query.get("kind") or "").strip()
+    row_id = str(request.query.get("row_id") or "").strip()
+    event_id = str(request.query.get("event_id") or "").strip()
+    if not kind or not row_id:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        if isinstance(body, dict):
+            kind = kind or str(body.get("kind") or "").strip()
+            row_id = row_id or str(body.get("row_id") or "").strip()
+            event_id = event_id or str(body.get("event_id") or "").strip()
+    try:
+        if kind == "row":
+            removed = await asyncio.to_thread(store.remove_row, row_id)
+        elif kind == "event":
+            removed = await asyncio.to_thread(store.remove_event, row_id, event_id)
+        else:
+            raise FavoriteError("kind must be 'row' or 'event'")
+    except FavoriteError as exc:
+        return _bad(str(exc))
+    return web.json_response({
+        "removed": removed, "kind": kind, "row_id": row_id,
+        "event_id": event_id if kind == "event" else "",
+    })
+
+
 def install(app: web.Application, store: Optional[PinStore] = None) -> None:
     app["work_pins"] = store or PinStore(paths.work_pins())
+    app["work_favorites"] = FavoriteStore(paths.work_favorites())
     app.router.add_get("/api/workboard", h_workboard)
     app.router.add_get("/api/work/pins", h_work_pins)
     app.router.add_post("/api/work/pins", h_work_pin_add)
     app.router.add_delete("/api/work/pins/{issue}", h_work_pin_remove)
+    app.router.add_get("/api/work/favorites", h_work_favorites)
+    app.router.add_post("/api/work/favorites", h_work_favorite_add)
+    app.router.add_delete("/api/work/favorites", h_work_favorite_remove)
