@@ -1336,6 +1336,55 @@ def test_a_held_scope_is_not_merged_or_closed_until_released(repo):
     assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
 
 
+def test_a_leftover_decision_wait_names_its_label_and_the_command_that_clears_it(repo, monkeypatch, capsys):
+    """claunch-blpc2: shelter-zero-2-c6c's integrate answered held "it waits
+    on a decision"; the hold list did not have it and hold --release did not
+    free it -- a decision-wait label was left on the scope."""
+    import shlex
+    from claude_launcher import cli_milestone
+    monkeypatch.setattr(cli_milestone, "_wake_scheduler", lambda spec, text: {"nudged": ["sched"], "why": ""})
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    milestone.mark_decision(b, NAME, "s1", "http://planner/design/7")
+    milestone.hold(b, NAME, "s1", "fresh design?")
+    clear = "claunch milestone decision s1 --spec shelter-M1 --clear"
+    assert milestone.decision_clear_command(NAME, "s1") == clear
+    # 1. integrate names the label and the command (the hold label is behind it)
+    held = _integrate(b, repo, BOTH_PASS)
+    assert held["result"] == "held" and held["label"] == milestone.LABEL_DECISION
+    assert held["clear"] == clear
+    assert held["why"] == f"it waits on a decision (label decision-wait; clear with: {clear})"
+    # 3. state's text lists the decision scope with its label and command
+    assert _cli(monkeypatch, b, "state", "--spec", NAME) == 0
+    assert f"\n  s1: decision-wait -- clear with: {clear}" in capsys.readouterr().out
+    # 2. hold --release frees the hold, says the decision wait stays, keeps it
+    assert _cli(monkeypatch, b, "hold", "s1", "--spec", NAME, "--release") == 0
+    printed = capsys.readouterr().out
+    assert "s1: released" in printed
+    assert f"still waiting on a decision (label decision-wait), not released by hold: {clear}" in printed
+    assert milestone.LABEL_HOLD not in b.rows["s1"]["labels"]
+    assert milestone.LABEL_DECISION in b.rows["s1"]["labels"]
+    out = milestone.hold(b, NAME, "s1", release=True)
+    assert out["decision_wait"] is True and out["clear"] == clear
+    # the printed command parses and clears the label; then it integrates
+    argv = shlex.split(clear)
+    assert argv[:2] == ["claunch", "milestone"]
+    assert _cli(monkeypatch, b, *argv[2:]) == 0
+    assert milestone.LABEL_DECISION not in b.rows["s1"]["labels"]
+    assert milestone.hold(b, NAME, "s1", release=True)["decision_wait"] is False
+    assert "clear" not in milestone.hold(b, NAME, "s1", release=True)
+    assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
+
+
+def test_a_hold_without_a_decision_wait_keeps_its_why():
+    b = milestone_board()
+    milestone.hold(b, NAME, "s1", "split s1?")
+    out = milestone.integrate(b, NAME, "s1", worktree="", branch="milestone/shelter-M1",
+                              worker_sha="0" * 40, base_sha="0" * 40, test_cmd="", scratch="")
+    assert out == {"scope": "s1", "result": "held",
+                   "why": "the scheduler holds it: a question to the user is open"}
+
+
 def test_an_assigned_held_scope_takes_no_room_under_concurrency():
     """claunch-uaham: holding an assigned scope refused the next assignment
     with '1 scope(s) in progress already, concurrency 1'."""
