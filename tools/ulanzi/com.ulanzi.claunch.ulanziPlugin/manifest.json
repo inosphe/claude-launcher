@@ -1,0 +1,131 @@
+{
+  "Author": "claunch",
+  "Name": "claunch",
+  "Description": "claunch daemon status and dashboard control",
+  "Category": "claunch",
+  "CategoryIcon": "assets/category.svg",
+  "Icon": "assets/category.svg",
+  "Version": "0.1.0",
+  "UUID": "com.ulanzi.ulanzistudio.claunch",
+  "Type": "JavaScript",
+  "CodePath": "plugin/app.js",
+  "Actions": [
+    {
+      "Name": "Waiting count",
+      "Icon": "assets/status.svg",
+      "UUID": "com.ulanzi.ulanzistudio.claunch.status",
+      "Tooltip": "Shows approvals, QA questions or running sessions; press opens the first one",
+      "States": [
+        {
+          "Name": "Default",
+          "Image": "assets/status.svg"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "Devices": [],
+      "SupportedInMultiActions": false,
+      "PropertyInspectorPath": "property-inspector/status.html"
+    },
+    {
+      "Name": "Daemon",
+      "Icon": "assets/daemon.svg",
+      "UUID": "com.ulanzi.ulanzistudio.claunch.daemon",
+      "Tooltip": "Switches the active claunch daemon",
+      "States": [
+        {
+          "Name": "Default",
+          "Image": "assets/daemon.svg"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "Devices": [],
+      "SupportedInMultiActions": false
+    },
+    {
+      "Name": "Target browser",
+      "Icon": "assets/browser.svg",
+      "UUID": "com.ulanzi.ulanzistudio.claunch.browser",
+      "Tooltip": "Switches which browser the keys drive (Auto = this PC)",
+      "States": [
+        {
+          "Name": "Default",
+          "Image": "assets/browser.svg"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "Devices": [],
+      "SupportedInMultiActions": false
+    },
+    {
+      "Name": "Previous session",
+      "Icon": "assets/prev.svg",
+      "UUID": "com.ulanzi.ulanzistudio.claunch.prev",
+      "Tooltip": "Opens the previous session in the target browser's recent list",
+      "States": [
+        {
+          "Name": "Default",
+          "Image": "assets/prev.svg"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "Devices": [],
+      "SupportedInMultiActions": false
+    },
+    {
+      "Name": "Next session",
+      "Icon": "assets/next.svg",
+      "UUID": "com.ulanzi.ulanzistudio.claunch.next",
+      "Tooltip": "Opens the next session in the target browser's recent list",
+      "States": [
+        {
+          "Name": "Default",
+          "Image": "assets/next.svg"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "Devices": [],
+      "SupportedInMultiActions": false
+    },
+    {
+      "Name": "Open pane",
+      "Icon": "assets/pane.svg",
+      "UUID": "com.ulanzi.ulanzistudio.claunch.pane",
+      "Tooltip": "Opens a pane (threads, run, ...) of the session on screen",
+      "States": [
+        {
+          "Name": "Default",
+          "Image": "assets/pane.svg"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "Devices": [],
+      "SupportedInMultiActions": false,
+      "PropertyInspectorPath": "property-inspector/pane.html"
+    }
+  ],
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    },
+    {
+      "Platform": "mac",
+      "MinimumVersion": "10.11"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "3.0.0"
+  }
+}

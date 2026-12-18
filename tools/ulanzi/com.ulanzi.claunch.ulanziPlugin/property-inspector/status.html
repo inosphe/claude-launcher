@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+  body { font: 13px "Segoe UI", sans-serif; color: #ddd; background: transparent; margin: 12px; }
+  label { display: block; margin-bottom: 6px; }
+  select { width: 100%; padding: 4px; }
+</style>
+</head>
+<body data-uuid="com.ulanzi.ulanzistudio.claunch.status">
+  <label for="kind">Show / 표시 항목</label>
+  <select id="kind" name="kind">
+    <option value="approvals">Approvals waiting / 승인 대기</option>
+    <option value="qa">QA questions waiting / QA 미응답</option>
+    <option value="sessions">Running sessions / 실행 중인 세션</option>
+  </select>
+  <script src="pi.js"></script>
+</body>
+</html>

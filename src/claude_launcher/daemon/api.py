@@ -79,6 +79,7 @@ from . import bd_serve
 from . import session_state
 from . import p2p
 from . import thread_push
+from . import ui_remote
 from . import opening_contexts, opening_images
 from . import uploads
 from . import handoff as handoff_mod
@@ -1566,6 +1567,10 @@ def build_app(
     # away in one browser goes down in the others on their next poll.
     from . import notice_sync
     notice_sync.install(app)
+    # Desk controller -> dashboard (daemon/ui_remote.py, claunch-h2fou): a
+    # key asks one browser tab, local by default, to open a session or pane.
+    from . import ui_remote
+    ui_remote.install(app)
     # The web debug page (daemon/webdebug.py, claunch-o8pb7.2): a page under
     # development loaded in the daemon's own headless browser, whose screen is
     # streamed to a window the user drives, and to the session the user picked.
@@ -3215,6 +3220,8 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
       thread (:mod:`.thread_push`, claunch-b3038); the threads pane reads it
       now instead of at its next poll. Id and seq only, and only for the
       threads this socket may see.
+    - ``{"type":"ui_command",...}``: a desk controller's request for this
+      tab (:mod:`.ui_remote`), sent only to a tab that said ``ui_hello``.
 
     The socket being open is itself the liveness answer, which is what
     retires the probe the page used to spend a connection on.
@@ -3335,6 +3342,14 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
                 carrier.ack(frame)
             elif kind == "link_failed":
                 conns.link_failed(request, frame)
+            elif kind == "ui_hello":
+                # A session's socket is not a person's screen (ui_remote).
+                if thread_push.viewer_of(request) is None:
+                    ui_remote.registry(request.app).hello(
+                        carrier, request, frame,
+                        ui_remote.is_local(request, p2p.via_p2p(request, request.app.get("p2p"))))
+            elif kind == "ui_state":
+                ui_remote.registry(request.app).state(carrier, frame)
             elif kind in ("p2p_offer", "p2p_ice", "p2p_bye"):
                 if hub is None:
                     if kind == "p2p_offer":
@@ -3381,6 +3396,7 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
         if hub is not None:
             await hub.socket_gone(owner)
         threads_pusher.unregister(carrier)
+        ui_remote.registry(request.app).gone(carrier)
         await carrier.shutdown(ws.exception())
         request.app["websockets"].discard(ws)
         if not ws.closed:

@@ -1,0 +1,31 @@
+{
+  "Name": "claunch",
+  "Description": "claunch daemon status and dashboard control",
+  "Actions": [
+    {
+      "Name": "Waiting count",
+      "Tooltip": "Shows approvals, QA questions or running sessions; press opens the first one"
+    },
+    {
+      "Name": "Daemon",
+      "Tooltip": "Switches the active claunch daemon"
+    },
+    {
+      "Name": "Target browser",
+      "Tooltip": "Switches which browser the keys drive (Auto = this PC)"
+    },
+    {
+      "Name": "Previous session",
+      "Tooltip": "Opens the previous session in the target browser's recent list"
+    },
+    {
+      "Name": "Next session",
+      "Tooltip": "Opens the next session in the target browser's recent list"
+    },
+    {
+      "Name": "Open pane",
+      "Tooltip": "Opens a pane (threads, run, ...) of the session on screen"
+    }
+  ],
+  "Localization": {}
+}
