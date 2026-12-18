@@ -1372,8 +1372,11 @@ def test_tool_pulse_state_reads_times_and_calls_from_one_snapshot(home, tmp_path
         claude_tool_result("a", now - 9.5),
     )
     times, calls = ctxsize.tool_pulse_state_for_session(sdef)
-    assert times == [now - 10.0]
-    assert calls == [{"at": now - 10.0, "ms": 500, "id": "a"}]
+    # The transcript stores timestamps as ISO strings (microseconds), so
+    # compare against the value after that round trip, not the raw float.
+    at = ctxsize._entry_time({"timestamp": _iso(now - 10.0)})
+    assert times == [at]
+    assert calls == [{"at": at, "ms": 500, "id": "a"}]
     bare = SessionDef(name="s2", harness="claude", cwd=str(tmp_path), conversation_id=None)
     assert ctxsize.tool_pulse_state_for_session(bare) is None
 
