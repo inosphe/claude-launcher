@@ -437,6 +437,23 @@ def _repo_slug(url: str) -> Optional[str]:
     return f"{host}/{path}".strip("/").lower()
 
 
+def _same_repo(have: str, want: str) -> bool:
+    """Do ``have`` (a :func:`_repo_slug`, ``host/owner/repo``) and ``want``
+    (the record's ``repo``) name one repository?
+
+    ``want`` may leave the host out: ``owner/repo`` is what ``gh -R`` takes
+    and what a round reports when it copies the PR's repository by hand, and
+    it named github.ncsoft.com/RnIAgentDev/claunch itself when claunch-2cqjp's
+    probe called its own checkout another repository three times
+    (claunch-qyl62). Only the host may be missing; a different owner or
+    repository is still another repository.
+    """
+    have, want = have.lower(), want.lower()
+    if have == want:
+        return True
+    return want.count("/") == 1 and have.split("/", 1)[-1] == want
+
+
 def _landing_mismatch(repo: Path, how: str, rec: dict) -> Optional[str]:
     """Why ``repo`` is not the repository the landing record is about, or None.
 
@@ -461,7 +478,7 @@ def _landing_mismatch(repo: Path, how: str, rec: dict) -> Optional[str]:
             return (f"the landing record names remote {remote!r} of {want}, "
                     f"and this checkout ({repo}, {how}) has no such remote")
         have = _repo_slug(proc.stdout.strip())
-        if have is not None and have != want:
+        if have is not None and not _same_repo(have, want):
             return (f"this checkout ({repo}, {how}) is {have}, but the landing "
                     f"record is about {want} -- the branch lives in another "
                     f"repository")
@@ -753,7 +770,10 @@ def _is_record_repo(path: Path, want: str) -> bool:
         if not remote:
             continue
         url = _git(path, "remote", "get-url", remote)
-        if url.returncode == 0 and _repo_slug(url.stdout.strip()) == want:
+        if url.returncode != 0:
+            continue
+        have = _repo_slug(url.stdout.strip())
+        if have is not None and _same_repo(have, want):
             return True
     return False
 
