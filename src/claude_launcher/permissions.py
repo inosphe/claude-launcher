@@ -19,6 +19,7 @@ The table lives in ``~/.claude-launcher/.claunch.yaml``::
       milestone.verify.waive: {agent: deny}
       milestone.export:   {agent: deny}
       milestone.decision.answer: {agent: deny}
+      milestone.run.stop.agent:  {agent: allow}
       milestone.decision.new:    {agent: deny}
       milestone.reject:          {agent: deny}
 
@@ -36,6 +37,14 @@ verbs (``milestone gds6 decision``): an answer writes a person's choice onto a
 card, and a new card puts a question in front of a person. Both write to the
 real gds6 plane, so an agent may not call either unless a person allows it.
 
+``milestone.run.stop.agent`` is ``milestone unlock stop --apply``
+(claunch-5snza, gds6-0qw1.78): the calling agent session stops a gds6 delivery
+run itself and reports it in the thread, instead of posting a card for a
+person. The user's directive (th-9e6516 m-67ded38f) is that session agents act
+and report, so it ships ``allow``; a person who wants the card path back sets
+it to ``deny`` (the CLI then exits 9 without calling gds6, which cannot read
+this table).
+
 ``milestone.reject`` is ``milestone gds6 reject --apply`` (claunch-ncqpn): it sends a
 design round back to gds6, which closes the round and starts the next one. The
 preview (no ``--apply``) only reads and is not governed. It is opened the same
@@ -45,9 +54,10 @@ way as the decision verbs: a person sets ``permissions.milestone.reject:
 Only the ``agent`` axis is governed. A person — a request with no actor
 header, or the dashboard's cookie — is always allowed: this table asks what
 an *agent* may do on its own, and a person's click is the thing an agent's
-request is escalated to. That is why the three defaults are ``deny`` and
-``spec.plan`` alone is ``allow``: a dry run writes nothing, so an agent may
-prepare the work it will ask a person to import.
+request is escalated to. That is why the work doors default to ``deny``.
+``spec.plan`` is ``allow`` because a dry run writes nothing, so an agent may
+prepare the work it will ask a person to import; ``milestone.run.stop.agent``
+is ``allow`` by the user's directive above.
 
 **An action the table does not name is denied.** The table is a list of the
 exceptions a deployment granted, so a route added later starts closed and a
@@ -94,6 +104,7 @@ ACTIONS = (
     "milestone.verify.waive",
     "milestone.export",
     "milestone.decision.answer",
+    "milestone.run.stop.agent",
     "milestone.decision.new",
     "milestone.reject",
 )
@@ -110,6 +121,7 @@ DEFAULTS: Dict[str, str] = {
     "milestone.verify.waive": "deny",
     "milestone.export": "deny",
     "milestone.decision.answer": "deny",
+    "milestone.run.stop.agent": "allow",
     "milestone.decision.new": "deny",
     "milestone.reject": "deny",
 }

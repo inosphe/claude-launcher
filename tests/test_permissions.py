@@ -99,6 +99,7 @@ def test_the_defaults_are_narrower_than_the_behaviour_they_replace():
         "milestone.verify.waive": "deny",
         "milestone.export": "deny",
         "milestone.decision.answer": "deny",
+        "milestone.run.stop.agent": "allow",
         "milestone.decision.new": "deny",
         "milestone.reject": "deny",
     }

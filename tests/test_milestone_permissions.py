@@ -51,7 +51,10 @@ def test_rows_name_every_milestone_action_with_its_source(home):
     assert rows["milestone.reject"]["raw"] == {"agent": "alow"}
     assert rows["milestone.verify.waive"]["source"] == permissions.SOURCE_DEFAULT
     assert rows["milestone.verify.waive"]["raw"] is None
-    assert all(r["default"] == "deny" for r in rows.values())
+    # every milestone write ships closed but the agent's own run stop, which
+    # the user's directive opens (claunch-5snza, th-9e6516 m-67ded38f)
+    assert {a: r["default"] for a, r in rows.items() if r["default"] != "deny"} == {
+        "milestone.run.stop.agent": "allow"}
 
 
 def test_set_agent_changes_that_one_value_only(home):

@@ -1024,6 +1024,10 @@ def _unlock_stop(args, board, conn: dict, caller: str, session: str, fail) -> in
         return fail("usage", "stop: --thread <th-id> is required (where the person's card goes)")
     if not args.scope:
         return fail("usage", "stop: name the scope (or frame id) whose run to stop")
+    if getattr(args, "apply", False):
+        return _unlock_stop_agent(args, board, conn, caller, session, fail, tid)
+    if getattr(args, "notify", None):
+        return fail("usage", "stop: --notify goes with --apply (the card path tells nobody)")
     try:
         out = mu.stop_judge(board, args.spec, args.scope, reason=args.reason, conn=conn,
                             caller=caller, run=args.run)
@@ -1054,6 +1058,97 @@ def _unlock_stop(args, board, conn: dict, caller: str, session: str, fail) -> in
     _emit(args, {"ok": True, "result": "posted", "thread": tid, "message": mid, **out},
           f"{out['scope'] or args.scope}: stop card for {out['run']} posted to {tid}"
           + (f" ({mid})" if mid else "") + " -- the person's press stops it")
+    return 0
+
+
+def _unlock_stop_agent(args, board, conn: dict, caller: str, session: str, fail,
+                       tid: str) -> int:
+    """``unlock stop --apply`` (claunch-5snza): the calling agent session
+    stops the run itself (caller_kind agent, gds6-0qw1.78), with no card.
+    Once gds6 has written the stop: a one-line report into ``--thread``,
+    ``STOPPED`` on the scope's issue, and a notice to the waiting sessions
+    (:func:`milestone_unlock.waiting_sessions`). The stop cannot be undone, so
+    a step after it that fails is printed and does not change the exit. Exit 0
+    stopped, 1 refused (409 job running/queued, stale, run_ended; 403 the
+    permission is off) with nothing posted, 2 unreachable, 64 usage (no
+    claunch session)."""
+    from . import daemon_client, milestone_unlock as mu, permissions, planner_scheduler as ps
+    from .cli_spec import _actor
+    from .planner_http import Refused, Unreachable
+    if not session:
+        return fail("usage", "stop --apply: run it from a claunch session -- the stop is sent as "
+                             "that agent session (CLAUNCH_SESSION is not set)")
+    # gds6 cannot read claunch's permission table, so it is checked here,
+    # before anything is sent (gds6-0qw1.78).
+    allowed, why = permissions.allows("milestone.run.stop.agent", _actor())
+    if not allowed:
+        if args.json:
+            print(json.dumps({"ok": False, "result": "denied", "error": why}, ensure_ascii=False, indent=2))
+        print(f"error: {why}", file=sys.stderr)
+        return 9
+    try:
+        out = mu.stop_apply(board, args.spec, args.scope, reason=args.reason, conn=conn,
+                            caller=caller, run=args.run, request_id=args.request_id)
+    except Unreachable as exc:
+        return fail("unreachable", str(exc) or "no answer")
+    except Refused as exc:
+        code = ps.code_of(exc)
+        exit_, meaning = ps.AGENT_STOP_REFUSALS.get(code, (1, ""))
+        result = "usage" if exit_ == 64 else "refused"
+        lost = ps.agent_stop_result(exc.body)["lost"] if code == "job_active" else None
+        return fail(result, f"gds6 did not stop the run: {exc}" + (f" [{code}]" if code else "")
+                    + (f" -- {meaning}" if meaning else ""),
+                    code=code, body=exc.body, **({"lost": lost} if lost else {}))
+    except ValueError as exc:
+        return fail("usage", str(exc))
+    except milestone.MilestoneError as exc:
+        return fail("refused", str(exc))
+    if not out["result"]["written"]:
+        return fail("refused", f"gds6 answered without writing the stop of {out['run']}",
+                    answer=out["answer"])
+    report = mu.agent_stop_report(out, session, args.reason.strip())
+    steps: dict = {"thread_post": "", "board": "", "notified": [], "not_notified": {}}
+    client, why = daemon_client.connect_with_diagnosis()
+    if client is None:
+        steps["thread_post"] = f"failed: cannot reach the claunch daemon: {daemon_client.unreachable_reason(why)}"
+    else:
+        try:
+            posted = client.post(f"/api/threads/{tid}/messages", {"session": session, "text": report})
+            mid = (posted.get("message") or {}).get("id") if isinstance(posted, dict) else None
+            steps["thread_post"] = f"posted {mid}" if mid else "posted"
+        except daemon_client.DaemonClientError as exc:
+            steps["thread_post"] = f"failed: {exc}"
+    if out["scope"]:
+        try:
+            board.comment(out["scope"], mu.agent_stopped_text(out, session, args.reason.strip()))
+            steps["board"] = "written"
+        except Exception as exc:  # noqa: BLE001 -- the stop is written; the note is not
+            steps["board"] = f"failed: {exc}"
+    try:
+        names = mu.waiting_sessions(board, out["scope"], session, args.notify)
+    except Exception as exc:  # noqa: BLE001 -- the board could not be read: only --notify
+        steps["board_read"] = f"failed: {exc}"
+        names = [n for n in dict.fromkeys(args.notify) if n and n != session]
+    notice = mu.notice_text(out, session)
+    for name in names:
+        if client is None:
+            steps["not_notified"][name] = "the claunch daemon is unreachable"
+            continue
+        try:
+            client.post(f"/api/sessions/{name}/deliver", {"text": notice, "defer": True})
+            steps["notified"].append(name)
+        except daemon_client.DaemonClientError as exc:
+            steps["not_notified"][name] = str(exc)
+    lines = [report,
+             f"thread {tid}: {steps['thread_post']}",
+             f"STOPPED on {out['scope']}: {steps['board']}" if out["scope"] else
+             "STOPPED: no scope named, no issue note",
+             "notified: " + (", ".join(steps["notified"]) or "nobody")]
+    lines += [f"not notified: {n} ({w})" for n, w in steps["not_notified"].items()]
+    _emit(args, {"ok": True, "result": "stopped", "thread": tid, "run": out["run"],
+                 "scope": out["scope"], "frame": out["frame"], "stop": out["result"],
+                 "answer": out["answer"], "report": report, **steps},
+          "\n".join(lines))
     return 0
 
 
@@ -1715,7 +1810,9 @@ def register(sub) -> None:
              "1 refused, 2 unreachable, 3 the user decides (nothing written), 64 usage. "
              "Nothing here answers a decision. stop <scope|frame> --reason --thread: "
              "gds6 judges whether the run may be stopped and a card goes to the thread; "
-             "only the person's press on it stops the run (claunch-px83d)")
+             "only the person's press on it stops the run (claunch-px83d). "
+             "stop --apply: the calling agent session stops the run itself and "
+             "reports it (claunch-5snza)")
     s.add_argument("op", choices=("abandon", "move-after", "defer", "revert", "actions",
                                   "candidates", "stop"))
     s.add_argument("scope", nargs="?", default="",
@@ -1738,4 +1835,13 @@ def register(sub) -> None:
     s.add_argument("--limit", type=int, default=0, help="actions: how many")
     s.add_argument("--before", default="", help="actions: the cursor (next) to page from")
     s.add_argument("--thread", default="",
-                   help="stop: the thread (th-...) the person's stop card is posted to")
+                   help="stop: the thread (th-...) the person's stop card is posted to; "
+                        "with --apply, where the agent's stop is reported")
+    s.add_argument("--apply", action="store_true",
+                   help="stop: stop the run now as this agent session (caller_kind agent, "
+                        "gds6-0qw1.78; refused outside a claunch session) -- no card: the "
+                        "stop is reported in --thread, STOPPED goes on the scope issue and "
+                        "the waiting sessions are told (claunch-5snza)")
+    s.add_argument("--notify", nargs="+", default=[],
+                   help="stop --apply: more sessions to tell (beside the scope issue's "
+                        "assignee and the sessions JOINED to it)")

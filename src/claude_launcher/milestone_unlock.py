@@ -1459,3 +1459,97 @@ def stop_judge(board, name: str, target_id: str, *, reason: str, conn: dict, cal
     if not embed[card.NAME].get("frame") and found["frame"]:
         embed[card.NAME]["frame"] = found["frame"]
     return {"run": found["run"], "scope": found["scope"], "judgement": judgement, "embed": embed}
+
+
+# -- an agent's stop (claunch-5snza) ------------------------------------------ #
+
+#: The issue-comment prefix of a session joined to an issue it does not hold
+#: (daemon/beads.py writes ``JOINED: session <name> was created on ...``).
+_JOINED = re.compile(r"^JOINED: session (\S+) ")
+
+
+def stop_apply(board, name: str, target_id: str, *, reason: str, conn: dict, caller: str,
+               run: str = "", request_id: str = "", client=planner_scheduler,
+               opener=None) -> dict:
+    """Stop ``target_id``'s run as the calling agent session (gds6-0qw1.78):
+    no judgement first and no person's card. ``{run, scope, frame, answer,
+    result}`` where ``result`` is :func:`planner_scheduler.agent_stop_result`
+    of gds6's ``answer``. A refusal (409 job running or queued, stale,
+    run_ended; 403 the permission is off) raises ``planner_http.Refused``."""
+    reason = planner_scheduler.check_reason(reason)
+    found = stop_run_of(board, name, target_id, conn=conn, run=run, opener=opener)
+    kw = {"opener": opener} if opener is not None else {}
+    answer = client.stop_by_agent(conn, found["run"], caller=caller, reason=reason,
+                                  request_id=request_id or planner_scheduler.new_request_id(caller),
+                                  **kw)
+    return {"run": found["run"], "scope": found["scope"], "frame": found["frame"],
+            "answer": answer, "result": planner_scheduler.agent_stop_result(answer)}
+
+
+def _count(value) -> str:
+    if isinstance(value, list):
+        return str(len(value))
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return "알 수 없음"
+
+
+def _job(lost: dict) -> str:
+    """``<status> <attempts>`` of the run's last job (``abandoned 3/3``),
+    ``없음`` when gds6 sent ``null``, ``알 수 없음`` when it sent nothing."""
+    value = lost.get("last_job")
+    if isinstance(value, dict):
+        attempts = value.get("attempts")
+        if isinstance(attempts, dict):
+            attempts = "/".join(str(attempts.get(k)) for k in ("used", "max") if attempts.get(k) is not None)
+        parts = [str(x) for x in (value.get("status"), attempts) if x not in (None, "")]
+        return " ".join(parts) or str(value.get("job_id") or "알 수 없음")
+    if value is None:
+        return "없음" if lost.get("last_job_sent") else "알 수 없음"
+    return str(value)
+
+
+def agent_stop_report(out: dict, session: str, reason: str) -> str:
+    """The one-line report of an agent's stop, for the thread, in the form
+    gds6-0qw1.78 gives -- ``run.<id> 중단(agent: sched, 이유: ...) -- 열린 질문
+    2, 고른 답 1, 마지막 job abandoned 3/3`` -- with the run's scope and frame
+    when known (s1433)."""
+    where = ", ".join(x for x in (f"scope {out['scope']}" if out.get("scope") else "",
+                                  f"frame {out['frame']}" if out.get("frame") else "") if x)
+    lost = out["result"]["lost"]
+    return (f"run.{out['run']} 중단(agent: {session}, 이유: {reason})"
+            + (f" [{where}]" if where else "")
+            + f" -- 열린 질문 {_count(lost.get('open_questions'))}, "
+              f"고른 답 {_count(lost.get('chosen_answers'))}, "
+              f"마지막 job {_job(lost)}")
+
+
+def agent_stopped_text(out: dict, session: str, reason: str) -> str:
+    """The ``STOPPED`` comment on the scope's issue, in the person path's
+    form (:func:`thread_cards_gds6stop.stopped_text`) with ``agent:<session>``
+    as the one who stopped it."""
+    from . import thread_cards_gds6stop as card
+    return (f"{card.STOPPED}: run {out['run']} action {out['result']['action_id'] or '-'} "
+            f"by agent:{session} — {reason}")
+
+
+def notice_text(out: dict, session: str) -> str:
+    """What a waiting session is told."""
+    return f"run.{out['run']} 중단됨 (agent: {session})"
+
+
+def waiting_sessions(board, scope: str, caller_session: str, extra=()) -> List[str]:
+    """The sessions told of an agent's stop: the scope issue's assignee and
+    the sessions JOINED to it (claunch-5snza), then ``extra`` (``--notify``),
+    without the caller and without repeats. No scope names only ``extra``."""
+    names: List[str] = []
+    if scope:
+        row = board.show(scope)
+        if row.get("assignee"):
+            names.append(str(row["assignee"]))
+        for c in row.get("comments") or []:
+            m = _JOINED.match(str(c.get("text") or ""))
+            if m:
+                names.append(m.group(1))
+    names += [str(n).strip() for n in extra if str(n).strip()]
+    return [n for n in dict.fromkeys(names) if n != caller_session]
