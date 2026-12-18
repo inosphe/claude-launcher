@@ -41,7 +41,7 @@ def test_each_definition_compiles(name):
 def test_the_scheduler_has_its_steps_and_a_wake_race():
     nodes = chart("milestone-scheduler-v2").nodes
     assert {"locate", "prepare", "dispatch", "woke", "confirm", "stopped"} <= set(nodes)
-    assert nodes["wake"].type == "par"
+    assert nodes["wake"].type == "concurrent"
 
 
 def test_the_worker_side_has_no_choice_and_calls_only_the_scope_run():
@@ -102,7 +102,7 @@ def test_the_scheduler_builds_confirms_lands_and_freezes_after_integration():
     gds6 freeze. No ledger sync step (CHANGED 2026-11-16)."""
     nodes = chart("milestone-scheduler-v2").nodes
     assert {"build", "land", "land-woke", "freeze"} <= set(nodes)
-    assert nodes["landing"].type == "loop" and nodes["land-wait"].type == "par"
+    assert nodes["landing"].type == "loop" and nodes["land-wait"].type == "concurrent"
     assert nodes["land-wait.stop"].props["criteria"] == ["silent"]
 
 
@@ -211,7 +211,7 @@ def test_every_result_comes_in_by_worker_ref_and_an_exact_fetch():
 def test_the_host_sub_lead_spawns_its_own_workers_and_only_relays():
     nodes = chart("milestone-host-v2").nodes
     assert {"ready", "relay", "woke", "stopped"} <= set(nodes)
-    assert nodes["wake"].type == "par"
+    assert nodes["wake"].type == "concurrent"
     assert nodes["wake.stop"].props["criteria"] == ["silent"]
 
 
@@ -240,7 +240,7 @@ def test_the_host_sub_lead_has_no_choice_but_its_silent_stop():
 def test_the_request_side_run_compiles_and_is_declared_by_the_scheduler():
     nodes = chart("milestone-request-v2").nodes
     assert {"pick", "classify", "answered", "poll", "notify"} <= set(nodes)
-    assert nodes["request-wake"].type == "par"
+    assert nodes["request-wake"].type == "concurrent"
     assert chart("milestone-scheduler-v2").meta["sides"] == {"request": "milestone-request-v2"}
 
 

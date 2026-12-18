@@ -146,7 +146,7 @@ body:
             max: 500
             do:
               - id: request-wake
-                par:
+                concurrent:
                   settle: race
                   branches:
                     # 기한 확인을 겸한 주기적 재조회. seconds 는 리터럴이다.

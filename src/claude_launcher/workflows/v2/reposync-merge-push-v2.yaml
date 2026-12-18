@@ -250,7 +250,7 @@ body:
                             id: approval-window
                             # 5분 타이머와 optional gate가 경쟁한다. race 갈래의 choose는 런을
                             # 세우지 않는다(runtime.optional_choice, claunch-hbmhk).
-                            par:
+                            concurrent:
                               settle: race
                               branches:
                                 timer:

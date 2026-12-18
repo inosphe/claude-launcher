@@ -207,7 +207,7 @@ def test_a_node_id_reference_wins_over_a_shown_label(tmp_path):
                 call: confirm
         body:
           seq:
-            - par:
+            - concurrent:
                 branches:
                   own: {id: start-decision, call: confirm}
                   nested: {call: both}

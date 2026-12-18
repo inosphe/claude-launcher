@@ -116,7 +116,7 @@ def test_probe_now_forces_only_the_plan_wait(tmp_path):
     is what that probe measures."""
     chart = frontend.compile_text("cflow: 2\nname: t\n" + textwrap.dedent("""
         body:
-          par:
+          concurrent:
             branches:
               x:
                 - wait: {probe: "check plan", poll: 30}

@@ -63536,7 +63536,7 @@ function cflowPickEntry(value, all) {
 }
 
 const CFLOW2_ICONS = {
-  seq: "→", par: "∥", loop: "↻", try: "⚑", choose: "◇", task: "•",
+  seq: "→", concurrent: "∥", loop: "↻", try: "⚑", choose: "◇", task: "•",
   wait: "⏳", group: "⧉", scope: "ƒ", cond: "?", timeout: "⏱", control: "↩",
 };
 
@@ -64488,13 +64488,13 @@ function cflow2LayoutControls(root, cols, main, chart, host) {
 
 /* ---- the chart's graph view (claunch-g6uma) -----------------------------
    The callstack lists a run's frames in the order they were entered. What it
-   cannot show is the shape of the definition: that a `par` runs its branches
+   cannot show is the shape of the definition: that a `concurrent` block runs its branches
    at once, that a `choose` takes one of them, or that two `call`s of one
    procedure are the same body compiled twice — the frontend inlines every
    call, so each site gets node ids of its own.
 
    This view lays the same chart out as a flow. Down is a `seq`; side by side
-   is a branch group (`par`, `group`, `cond`, `choose`, `try`, `timeout`),
+   is a branch group (`concurrent`, `group`, `cond`, `choose`, `try`, `timeout`),
    forked above and joined below; every `loop` is a box around its body with
    the retry running back up; and every `call` is a node of its own, whose
    body is drawn once where it is shared and referenced from the rest.

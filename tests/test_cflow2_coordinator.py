@@ -81,7 +81,7 @@ def test_packaged_chart_checks_and_preserves_worker_default():
     findings = check.check(c)
     assert not [f for f in findings if f.level == "error"]
     assert {(f.code, f.node) for f in findings if f.level == "warning"} <= {
-        ("unbounded-visits", None), ("par-write-overlap", "coordination")}
+        ("unbounded-visits", None), ("concurrent-write-overlap", "coordination")}
     assert c.meta["default_child_cflow"] == "improv-worker-v2"
     assert c.meta.get("default_role") is None
     # Shared round data must never leak between dynamic issue members.

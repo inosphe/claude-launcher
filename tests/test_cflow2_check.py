@@ -87,7 +87,7 @@ body:
 
 
 def test_cfg_par_all_runs_every_branch_and_race_picks_one():
-    base = SIMPLE + "body:\n  - par: {branches: {x: a, y: b}, settle: %s}\n  - c\n"
+    base = SIMPLE + "body:\n  - concurrent: {branches: {x: a, y: b}, settle: %s}\n  - c\n"
     succ = check.cfg(C(base % "all"))
     assert succ["START"] == ["a"] and succ["a"] == ["b"] and succ["b"] == ["c"]
     succ = check.cfg(C(base % "race"))
@@ -235,23 +235,23 @@ nodes:
   y: {{prompt: y, effects: [fs.write], {pb}}}
   r: {{prompt: r, effects: [fs.read]}}
 body:
-  par: {{branches: {{one: x, two: y, three: r}}}}
+  concurrent: {{branches: {{one: x, two: y, three: r}}}}
 """)
     disjoint = chart_with('paths: ["src/a/**"]', 'paths: ["src/b/**"]')
-    assert findings(disjoint, "par-write-overlap") == []
+    assert findings(disjoint, "concurrent-write-overlap") == []
     overlap = chart_with('paths: ["src/**"]', 'paths: ["src/b/x.py"]')
-    found = findings(overlap, "par-write-overlap")
+    found = findings(overlap, "concurrent-write-overlap")
     assert len(found) == 1 and found[0].level == "warning" and "one and two" in found[0].message
     undeclared = chart_with('paths: ["src/a/**"]', "needs: []")
-    assert "without declared paths" in findings(undeclared, "par-write-overlap")[0].message
+    assert "without declared paths" in findings(undeclared, "concurrent-write-overlap")[0].message
     read_only = C("""
 nodes:
   x: {prompt: x, effects: [fs.read]}
   y: {prompt: y, effects: [test.run]}
 body:
-  par: {branches: {one: x, two: y}}
+  concurrent: {branches: {one: x, two: y}}
 """)
-    assert findings(read_only, "par-write-overlap") == []
+    assert findings(read_only, "concurrent-write-overlap") == []
 
 
 def test_group_member_writes_warn():
@@ -264,7 +264,7 @@ procedures:
 body:
   group: {run: member, do: lead}
 """)
-    assert "par-write-overlap" in codes(chart, "warning")
+    assert "concurrent-write-overlap" in codes(chart, "warning")
 
 
 def test_unknown_capability():

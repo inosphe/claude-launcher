@@ -181,7 +181,7 @@ nodes:
   work: {title: Work, prompt: do work}
   skipped: {title: Skipped, prompt: record the skip}
 body:
-  par:
+  concurrent:
     settle: race
     branches:
       tests:

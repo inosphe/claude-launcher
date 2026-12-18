@@ -612,7 +612,7 @@ def test_a_block_spliced_into_a_par_branch_cannot_reach_the_call_sites_loop():
           fan:
             params: {b: {type: block}}
             body:
-              par:
+              concurrent:
                 branches: {one: {splice: b}, two: t}
         body:
           id: outer
@@ -688,7 +688,7 @@ def test_r3_continue_across_a_par_branch_is_refused_written_or_spliced():
         nodes:
           w: {prompt: W}
         body:
-          loop: {max: 2, while: "true", do: {par: {branches: {a: [w, {continue: null}]}}}}
+          loop: {max: 2, while: "true", do: {concurrent: {branches: {a: [w, {continue: null}]}}}}
     """)
     assert "outside any loop" in err("""
         nodes:
@@ -697,7 +697,7 @@ def test_r3_continue_across_a_par_branch_is_refused_written_or_spliced():
         procedures:
           p:
             params: {b: {type: block}}
-            body: {par: {branches: {a: {splice: b}, c: x}}}
+            body: {concurrent: {branches: {a: {splice: b}, c: x}}}
         body:
           id: L
           loop: {max: 2, while: "true", do: {call: p, with: {b: [w, {continue: L}]}}}

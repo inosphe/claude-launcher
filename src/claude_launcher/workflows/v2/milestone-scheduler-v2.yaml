@@ -1137,7 +1137,7 @@ body:
                         then: {break: schedule}
                       - else:
                           id: wake
-                          par:
+                          concurrent:
                             settle: race
                             branches:
                               # 주기적 재조회. wait 의 seconds 는 리터럴이라 입력으로 받지 않는다.
@@ -1219,7 +1219,7 @@ body:
               then: {break: landing}
             - else:
                 id: land-wait
-                par:
+                concurrent:
                   settle: race
                   branches:
                     # backoff(claunch-2ybw3.3): land 결과가 같은 바퀴마다 간격이 두 배(최대 3000초).

@@ -772,7 +772,7 @@ def test_the_same_name_in_another_scope_or_in_else_is_not_nesting():
 def test_par_branches_taking_fixed_names_in_opposite_orders_are_refused():
     with pytest.raises(frontend.FrontendError, match="mutex-order"):
         _compile("""
-- par:
+- concurrent:
     branches:
       left:
         - mutex: {name: a, wait: 5, do: [{mutex: {name: b, wait: 5, do: [t]}}]}
@@ -783,7 +783,7 @@ def test_par_branches_taking_fixed_names_in_opposite_orders_are_refused():
 
 def test_par_branches_taking_one_name_each_or_in_one_order_compile():
     _compile("""
-- par:
+- concurrent:
     branches:
       left:
         - mutex: {name: a, wait: 5, do: [{mutex: {name: b, wait: 5, do: [t]}}]}

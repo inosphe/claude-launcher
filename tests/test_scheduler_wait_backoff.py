@@ -49,7 +49,7 @@ body:
       do:
         - d
         - id: wake
-          par:
+          concurrent:
             settle: race
             branches:
               timer:

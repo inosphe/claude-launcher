@@ -67,7 +67,7 @@ BLOCK_START = "── beads(br) 규칙 — 공통 ──"
 BLOCK_END = "것만은 금지다."
 
 # The findings the checker reports. They are accepted, with these reasons:
-#   (the `found` and `slices` groups that used to warn par-write-overlap here
+#   (the `found` and `slices` groups that used to warn concurrent-write-overlap here
 #   moved with the work task into improv-work-v2, claunch-5h24e.2 -- their
 #   reasons are kept in tests/test_cflow2_round_mode.py, which checks that
 #   definition)
@@ -82,7 +82,13 @@ ACCEPTED_WARNINGS = {
                      # merging node and must be argued for, not added.
                      ("never-effect-when", "round/land/self-merge-run.try/self-merge-apply"),
                      ("never-effect-when", "round/land/self-merge-run.try/self-merge-apply#2"),
-                     ("never-effect-when", "round/land/self-merge-run.try/self-merge-apply#3")}
+                     ("never-effect-when", "round/land/self-merge-run.try/self-merge-apply#3"),
+                     # claunch-u7zh7.2: the three wrapup bookkeeping branches
+                     # (category-refresh, knowledge-record, glossary-draft) write
+                     # to the board through the wrapup store (sqlite WAL, busy
+                     # timeout 30 s) and declare no filesystem paths; the runtime
+                     # isolates or serializes writers that declare none.
+                     ("concurrent-write-overlap", "round/bookkeeping")}
 
 # Every v1 step id -> the v2 labels that carry it.
 V1_TO_V2 = {
@@ -5880,7 +5886,7 @@ def test_the_launch_owner_is_named_in_one_place():
     # both measurement procedures start with tests-launch and then join the
     # wait with review (settle: all)
     joins = [n for n in chart.nodes.values()
-             if n.type == "par" and n.get("settle") == "all"
+             if n.type == "concurrent" and n.get("settle") == "all"
              and set(n.get("branches") or {}) == {"tests-wait", "review"}]
     assert len(joins) == 2, joins
     for join in joins:
@@ -8667,6 +8673,47 @@ def test_an_engine_task_value_is_checked_against_returns(tmp_path, monkeypatch):
     res = st["result"]["bad"]
     assert res["outcome"] == "fail" and "refused" in res["value"]["reason"]
     assert "must be int" in res["value"]["reason"]
+
+
+def test_an_engine_task_value_resolves_commit_fields(tmp_path, monkeypatch):
+    """claunch-u7zh7.1: a commit-typed field in a value map is resolved to the
+    full hash the checkout names, the way a report's value is (_check_report)."""
+    import subprocess
+
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    d = tmp_path / "run"
+    d.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=d, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    (d / "a.txt").write_text("a\n", encoding="utf-8")
+    git("add", "a.txt")
+    git("commit", "-q", "-m", "one")
+    full = git("rev-parse", "HEAD")
+    doc = {
+        "cflow": 2, "name": "engine-value-commit",
+        "data": {"seed": {"short": full[:10]}},
+        "nodes": {
+            "join": {"title": "join", "executor": ["engine"],
+                     "returns": {"ok": {"tip": "commit"}},
+                     "value": {"tip": "$data.seed.short"}},
+            "after": {"prompt": "after"},
+        },
+        "body": ["join", "after"],
+    }
+    chart = frontend.compile_text(json.dumps(doc), resolve_include=layers.resolver())
+    kw = {"cwd": str(d), "scope": "evc", "now": 1.0}
+    runtime.start(chart, caps={}, **kw)
+    st = runtime.status(**kw)
+    assert st["result"]["join"] == {"outcome": "ok", "value": {"tip": full}}, st
+    assert [t["label"] for t in st["tasks"]] == ["after"]
 
 
 def test_value_is_refused_for_a_task_the_agent_reports():

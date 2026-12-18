@@ -622,7 +622,7 @@ def node_view(node: ir.Node, prompts: bool = False) -> dict:
         out["chooser"] = ir.chooser_name(node)
         out["choosers"] = sorted(ir.chooser_set(node))
         out["options"] = [o.get("name") for o in node.get("options") or []]
-    elif t in (ir.T_PAR, ir.T_GROUP):
+    elif t in (ir.T_CONCURRENT, ir.T_GROUP):
         out["settle"] = node.get("settle")
         if t == ir.T_GROUP:
             out["limit"] = node.get("limit")
@@ -678,7 +678,7 @@ def _child_roles(chart: ir.Chart, node: ir.Node) -> List[Tuple[str, str]]:
     elif t == ir.T_CHOOSE:
         out += [(o["child"], f"option {o['name']}") for o in node.get("options") or []
                 if o.get("child")]
-    elif t == ir.T_PAR:
+    elif t == ir.T_CONCURRENT:
         out += [(c, f"branch {n}") for n, c in (node.get("branches") or {}).items()]
     elif t == ir.T_LOOP:
         out.append((node.get("child"), "do"))
@@ -1075,7 +1075,7 @@ NODE_HOW = {
                  "option's guard decides whether it is offered now.",
     ir.T_LOOP: "Repeats its body while the guard holds (or over a list), up to 'max'. "
                "Reaching max asks a person to extend or stop the loop.",
-    ir.T_PAR: "Runs its branches at once; 'settle' says when the whole is done "
+    ir.T_CONCURRENT: "Runs its branches concurrently; 'settle' says when the whole is done "
               "(all, any, ...).",
     ir.T_TIMEOUT: "Runs its body with a deadline; when it passes, the body is cancelled "
                   "and the node ends 'timeout'.",
@@ -1100,7 +1100,7 @@ NODE_HOW = {
                  "takes the result. 'fail: value' passes a callee failure on as ok "
                  "{ok: false, reason}, shown on the session rail.",
     ir.T_AWAIT: "Waits for the named 'invoke async' handles of its block; 'settle' says "
-                "when it is done, like a par. Handles left open are cancelled.",
+                "when it is done, like a concurrent block. Handles left open are cancelled.",
 }
 
 

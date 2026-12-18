@@ -34,7 +34,7 @@ from claude_launcher.cflow2 import check, frontend, inputs, layers, runtime
 V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2"
 WORKER = V2 / "improv-worker-v2.yaml"
 
-#: The callees' accepted findings. par-write-overlap on a found group: its
+#: The callees' accepted findings. concurrent-write-overlap on a found group: its
 #: members (found-issue) write the board through `claunch beads` and spawn
 #: sessions; they do not write the worktree, so there is no path to declare.
 #: On slices: each member writes only the paths the implement task hands it at
@@ -42,9 +42,9 @@ WORKER = V2 / "improv-worker-v2.yaml"
 #: with `git status` before it commits. (These reasons moved here from
 #: tests/test_cflow2_improv_worker.py with the groups.)
 CALLEE_WARNINGS = {
-    "improv-work-v2": {("par-write-overlap", "work-group"), ("par-write-overlap", "slices")},
+    "improv-work-v2": {("concurrent-write-overlap", "work-group"), ("concurrent-write-overlap", "slices")},
     "improv-design-v2": set(),
-    "improv-investigation-v2": {("par-write-overlap", "investigate-group")},
+    "improv-investigation-v2": {("concurrent-write-overlap", "investigate-group")},
 }
 
 

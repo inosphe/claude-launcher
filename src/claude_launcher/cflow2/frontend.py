@@ -33,7 +33,7 @@ Decisions this module makes where the spec leaves room:
   nodes, body``; its tasks are the defining file's ``nodes:`` plus its own
   ``nodes:``. A separate file with ``kind: procedure`` is a procedure named
   after the file, found through ``resolve_include``.
-- ``par`` / ``group`` settle default to ``all`` / ``allSettled``.
+- ``concurrent`` (old key ``par``) / ``group`` settle default to ``all`` / ``allSettled``.
 - ``verify`` is stored as ``{run, timeout}`` (a string or argv list is the
   ``run``; ``command`` is accepted for ``run``); ``ask`` as ``{prompt, from,
   otherwise, default_option, timeout, on_decline, options}`` (see
@@ -393,9 +393,13 @@ MOMENTS = (MOMENT_ENTER, MOMENT_LEAVE)
 TRIGGER_ACTIONS = ("briefing", "checks", "enqueue-landing", "plan-round", "landing-nudge")
 TRIGGER_PUSH = "push"
 COMBINATORS = (
-    "seq", "waterfall", "cond", "choose", "foreach", "loop", "par", "retry",
+    "seq", "waterfall", "cond", "choose", "foreach", "loop", "concurrent", "retry",
     "timeout", "try", "call", "wait", "group", "invoke", "await", "mutex",
 )
+#: Old spellings of a combinator key that still compile to the same node
+#: (``par`` was renamed ``concurrent``; existing workflow files and overlays
+#: that still say ``par:`` keep parsing without an error).
+COMBINATOR_ALIASES = {"par": "concurrent"}
 CONTROLS = ("continue", "break", "raise", "return")
 #: Sibling keys a combinator/control takes besides the common ones.
 SIBLINGS = {
@@ -1967,7 +1971,7 @@ def _compile_mapping(ctx: _Ctx, sc: _Scope, m: Dict[str, Any], parent: Optional[
                      path_id: str, line: int) -> str:
     if SPLICE in m:
         return _compile_splice(ctx, sc, m, parent, path_id, line)
-    heads = [k for k in m if k in COMBINATORS or k in CONTROLS]
+    heads = [k for k in m if k in COMBINATORS or k in COMBINATOR_ALIASES or k in CONTROLS]
     if len(heads) != 1:
         if not heads:
             raise ctx.err(sc.file, line, "a tree mapping needs one combinator "
@@ -2838,14 +2842,18 @@ def _limit_hold(ctx, sc, spec, line) -> Tuple[Optional[Dict[str, Any]], Optional
 def _b_foreach(ctx, sc, node, value, m, line):
     node.type = ir.T_LOOP
     spec = _need_map(ctx, sc.file, value, "foreach", line)
-    _check_keys(ctx, sc.file, spec, ("in", "as", "do", "par", "max"), "foreach")
+    _check_keys(ctx, sc.file, spec, ("in", "as", "do", "concurrent", "par", "max"), "foreach")
     items = _expr_text(ctx, sc.file, _require(ctx, sc, spec, "in", "foreach", line), "foreach.in", line)
     as_name = spec.get("as", "item")
     if not isinstance(as_name, str) or not as_name:
         raise ctx.err(sc.file, line, "foreach.as must be a name")
-    par = spec.get("par", False)
+    parallel_keys = [k for k in ("concurrent", "par") if k in spec]
+    if len(parallel_keys) > 1:
+        raise ctx.err(sc.file, line, "foreach names both concurrent and par")
+    par = spec.get(parallel_keys[0], False) if parallel_keys else False
     if not isinstance(par, bool):
-        raise ctx.err(sc.file, line, "foreach.par must be true or false")
+        key = parallel_keys[0] if parallel_keys else "concurrent"
+        raise ctx.err(sc.file, line, f"foreach.{key} must be true or false")
     mx = _int(ctx, sc.file, spec.get("max", FOREACH_DEFAULT_MAX), "foreach.max", line, 1)
     node.props = _loop_props(mode=ir.LOOP_FOREACH, max=mx, items=items, as_name=as_name, parallel=par)
     body = _require(ctx, sc, spec, "do", "foreach", line)
@@ -2914,14 +2922,16 @@ def _settle(ctx, sc, value, default, what, line) -> str:
     return settle
 
 
-def _b_par(ctx, sc, node, value, m, line):
-    node.type = ir.T_PAR
-    spec = _need_map(ctx, sc.file, value, "par", line)
-    _check_keys(ctx, sc.file, spec, ("branches", "settle"), "par")
-    branches = _need_map(ctx, sc.file, _require(ctx, sc, spec, "branches", "par", line), "par.branches", line)
+def _b_concurrent(ctx, sc, node, value, m, line):
+    node.type = ir.T_CONCURRENT
+    spec = _need_map(ctx, sc.file, value, "concurrent", line)
+    _check_keys(ctx, sc.file, spec, ("branches", "settle"), "concurrent")
+    branches = _need_map(ctx, sc.file, _require(ctx, sc, spec, "branches", "concurrent", line),
+                         "concurrent.branches", line)
     if not branches:
-        raise ctx.err(sc.file, line, "par needs at least one branch")
-    node.props = {"branches": {}, "settle": _settle(ctx, sc, spec.get("settle"), ir.SETTLE_ALL, "par", line)}
+        raise ctx.err(sc.file, line, "concurrent needs at least one branch")
+    node.props = {"branches": {}, "settle": _settle(ctx, sc, spec.get("settle"), ir.SETTLE_ALL,
+                                                    "concurrent", line)}
     # A branch is its own region: loops/trys outside do not reach into it.
     bsc = _Scope(**{**sc.__dict__, "loops": (), "in_region": True})
     for name, tree in branches.items():
@@ -3552,7 +3562,8 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
 
 _BUILDERS: Dict[str, Callable[..., None]] = {
     "seq": _b_seq, "waterfall": _b_waterfall, "cond": _b_cond, "choose": _b_choose,
-    "foreach": _b_foreach, "loop": _b_loop, "par": _b_par, "retry": _b_retry,
+    "foreach": _b_foreach, "loop": _b_loop, "concurrent": _b_concurrent,
+    "par": _b_concurrent, "retry": _b_retry,
     "timeout": _b_timeout, "try": _b_try, "call": _b_call, "wait": _b_wait,
     "group": _b_group, "invoke": _b_invoke, "await": _b_await, "mutex": _b_mutex,
 }

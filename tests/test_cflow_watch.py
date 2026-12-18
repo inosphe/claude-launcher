@@ -679,7 +679,7 @@ nodes:
   a: {prompt: 'A task'}
 body:
   seq:
-    - par:
+    - concurrent:
         settle: race
         branches:
           resolved:
@@ -711,6 +711,18 @@ def test_a_gate_dropped_by_a_par_race_is_named_once():
     assert cflow_watch.closures_in(events[1:], events[:1]) == [
         "gate/ask-pose closed: another branch settled first"]
     assert cflow_watch.closures_in(events[1:]) == []
+
+
+def test_a_concurrent_settled_race_reason_is_understood():
+    """claunch-u7zh7.2 renamed par to concurrent; the runtime now writes
+    ``concurrent settled (race)`` and the watcher reads it too."""
+    why = "concurrent settled (race)"
+    events = [
+        {"event": "waiting", "kind": "ask", "node": "gate/ask-pose", "instance": "g@3", "ts": 1},
+        {"event": "left", "why": why, "node": "gate/ask-pose", "instance": "g@3", "ts": 5},
+    ]
+    assert cflow_watch.closures_in(events) == [
+        "gate/ask-pose closed: another branch settled first"]
 
 
 def test_a_withdrawn_ask_dropped_by_a_race_is_told_once():

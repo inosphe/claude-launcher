@@ -85,7 +85,7 @@ SCHED = """
                       then: {break: schedule}
                     - else:
                         id: wake
-                        par:
+                        concurrent:
                           settle: race
                           branches:
                             timer:
@@ -198,7 +198,7 @@ def test_parallel_items_count_apart(tmp_path):
         nodes:
           a: {prompt: A}
         body:
-          foreach: {in: "$data.inputs.xs", par: true, max: 5, do: a}
+          foreach: {in: "$data.inputs.xs", concurrent: true, max: 5, do: a}
     """)
     assert d.tasks() == ["a", "a", "a"], d.st.get("reason")
     assert not d.st.get("visit_limits")

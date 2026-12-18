@@ -12224,7 +12224,7 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .cf2-type.t-loop { color: #d2a8ff; }
 .cf2-type.t-try { color: #ffa198; }
 .cf2-type.t-choose, .cf2-type.t-cond { color: #e3b341; }
-.cf2-type.t-par, .cf2-type.t-group { color: #56d4dd; }
+.cf2-type.t-concurrent, .cf2-type.t-group { color: #56d4dd; }
 .cf2-type.t-scope { color: #7ee787; }
 .cf2-type.t-wait, .cf2-type.t-timeout { color: #f0883e; }
 .cf2-head { color: #c9d1d9; flex: none; }
@@ -12338,7 +12338,7 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .cf2g-node.t-task .cf2g-t { fill: #e6edf3; font-weight: 600; }
 .cf2g-node.t-scope rect, .cf2g-node.ref rect { stroke: #2ea043; }
 .cf2g-node.ref rect { stroke-dasharray: 5 4; }
-.cf2g-node.t-par rect, .cf2g-node.t-group rect { stroke: #56d4ddaa; }
+.cf2g-node.t-concurrent rect, .cf2g-node.t-group rect { stroke: #56d4ddaa; }
 .cf2g-node.t-choose rect, .cf2g-node.t-cond rect { stroke: #e3b341aa; }
 .cf2g-node.t-loop rect, .cf2g-node.t-try rect { stroke: #8957e5aa; }
 .cf2g-node.t-wait rect, .cf2g-node.t-timeout rect { stroke: #f0883eaa; }
