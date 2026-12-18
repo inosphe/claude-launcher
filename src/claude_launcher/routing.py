@@ -171,7 +171,9 @@ MARKER = "claunch-routing-shim"
 #: prefix; a protocol-1 shim answers that path with 404. 3: an optional
 #: ``~affinity/<family>`` segment carries a fork family's cache key while
 #: metering and required session headers keep naming the actual caller.
-SHIM_PROTOCOL = 3
+#: 4: live files carry ``live_format`` and ``active`` seconds per bin; a
+#: protocol-3 shim writes files without active seconds (claunch-3v27g.1).
+SHIM_PROTOCOL = 4
 
 # Ports are derived from the fingerprint (see module docstring). The window sits
 # in the registered range, below the ephemeral ports both Windows and Linux hand

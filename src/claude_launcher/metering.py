@@ -1301,6 +1301,12 @@ def attach(
 #: Width of one time bin, in seconds.
 LIVE_BIN_S = 0.5
 
+#: Version of the live file schema written by :meth:`LiveBoard.flush`.
+#: 2: ``live_format`` is present and ``active`` records active seconds per
+#: bin; files from older shims have no active record and cannot give a live
+#: rate without overestimating (claunch-3v27g.1).
+LIVE_FORMAT = 2
+
 #: How much history a live file keeps, in seconds (the chart's width).
 LIVE_SPAN_S = 30.0
 
@@ -1538,6 +1544,7 @@ class LiveBoard:
             doc = {
                 "session": session,
                 "fingerprint": self.fingerprint,
+                "live_format": LIVE_FORMAT,
                 "updated": round(now, 3),
                 "inflight": len(calls),
                 "waiting": sum(1 for c in calls if c["meter"].first_token is None),
@@ -1643,14 +1650,22 @@ def live_summary(
     bins: Dict[float, float] = {}
     active: Dict[float, float] = {}
     for doc in docs:
-        doc_tokens = _window_sum(doc.get("bins") or [], now)
+        doc_bins = doc.get("bins") or []
+        doc_tokens = _window_sum(doc_bins, now)
         if _doc_inflight(doc, now, doc_tokens):
             inflight += int(doc.get("inflight") or 0)
             waiting += int(doc.get("waiting") or 0)
             if doc.get("since") is not None:
                 since = float(doc["since"]) if since is None else min(since, float(doc["since"]))
             model = model or doc.get("model")
-        for pair in doc.get("bins") or []:
+        if not isinstance(doc.get("active"), list):
+            # A live file from a shim that predates active spans has token
+            # bins but no evidence of how long those tokens took. Counting
+            # its tokens over another file's active time overstates the rate,
+            # so its numeric series and rate stay out until a new shim writes
+            # the session (claunch-3v27g.1). Its in-flight state still counts.
+            continue
+        for pair in doc_bins:
             try:
                 t, v = float(pair[0]), float(pair[1])
             except (TypeError, ValueError, IndexError):
@@ -1743,35 +1758,21 @@ def _doc_active_bins(doc: dict, now: float) -> Dict[float, float]:
 
     New files carry ``active`` (the union of the active spans, written by
     :meth:`LiveBoard.flush`). A file from an older shim has no active record;
-    its token bins are the only evidence, and each occupied slot up to ``now``
-    is read as its active time -- the fallback keeps an old live file readable
-    by the same cumulative rule with no rewrite.
+    occupied token slots are not active time (a burst can put many tokens in
+    one slot), so that file contributes no active seconds and no live rate
+    until a current shim writes it (claunch-3v27g.1).
     """
     out: Dict[float, float] = {}
     raw = doc.get("active")
-    if isinstance(raw, list):
-        for pair in raw:
-            try:
-                t, v = float(pair[0]), float(pair[1])
-            except (TypeError, ValueError, IndexError):
-                continue
-            if v > 0:
-                out[t] = out.get(t, 0.0) + min(LIVE_BIN_S, v)
-        if out:
-            return out
-        # A new file flushed at the very instant its first token arrived has
-        # no elapsed active span yet; its token bins are the evidence that a
-        # call is active, the same fallback an old file uses.
-    for pair in doc.get("bins") or []:
+    if not isinstance(raw, list):
+        return out
+    for pair in raw:
         try:
-            t = float(pair[0])
+            t, v = float(pair[0]), float(pair[1])
         except (TypeError, ValueError, IndexError):
             continue
-        if t > now:
-            continue
-        covered = min(LIVE_BIN_S, max(0.0, now - t))
-        if covered > 0:
-            out[t] = out.get(t, 0.0) + covered
+        if v > 0:
+            out[t] = out.get(t, 0.0) + min(LIVE_BIN_S, v)
     return out
 
 
