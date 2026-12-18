@@ -418,3 +418,69 @@ def test_a_status_change_moves_updated_at_and_a_same_status_write_does_not(tmp_p
     assert answered[0] != waiting[0] and answered[1] == before[1]
     st.set_link_state(seq, {"status": "answered", "answer": {"option": "x"}, "gave_up": True})
     assert row()[0] != answered[0], "giving up shows on the card too"
+
+
+# -- a person's recheck (claunch-qssy1.2) --------------------------------------------
+
+def test_a_recheck_reads_one_card_now_and_records_it_as_a_pass_does(tmp_path):
+    st, tid = _store(tmp_path)
+    mid = st.post("s1", tid, "", link={"workspace": "ws", "path": ROUTE, "title": "결정",
+                                       "decision": "impl.44b7e02213e3",
+                                       "waiting_session": "s1-w3"})["message"]["id"]
+    plain = st.post("s1", tid, "그냥 글")["message"]["id"]
+    assert st.link_card_row(tid, plain) is None and st.link_card_row(tid, "m-nope") is None
+    clock, told, reads = _clock(st, {ROUTE: {"status": "waiting", "kind": "decision"}})
+    row = st.link_card_row(tid, mid)
+    assert row["poster"] == "s1" and row["card"]["path"] == ROUTE
+    assert clock.check_one(row, SERVER)["result"] == "changed"
+    assert reads == [(SERVER, "ws", [ROUTE])], "one card, one read"
+    assert clock.check_one(st.link_card_row(tid, mid), SERVER)["result"] == "unchanged"
+    clock.read = lambda server, ws, routes: {ROUTE: {"status": "answered", "kind": "decision",
+                                                     "answer": {"option": "extend-front-point"}}}
+    out = clock.check_one(st.link_card_row(tid, mid), SERVER)
+    assert out == {"result": "changed", "notified": 2}
+    assert [t[0] for t in told] == ["s1", "s1-w3"], "the same notice a pass sends"
+    assert st.open_link_cards() == []
+    assert clock.check_one(st.link_card_row(tid, mid), SERVER)["result"] == "unchanged", \
+        "a final card is still read on a press, and nothing is told again"
+    assert len(told) == 2
+
+
+def test_a_recheck_of_an_unknown_screen_or_an_unreachable_gds6_leaves_the_card(tmp_path):
+    st, tid = _store(tmp_path)
+    mid = st.post("s1", tid, "", link={"workspace": "ws", "path": ROUTE, "title": "결정"})["message"]["id"]
+    clock, told, _ = _clock(st, {})
+    assert clock.check_one(st.link_card_row(tid, mid), SERVER) == {"result": "unknown"}
+    clock, told, _ = _clock(st, OSError("down"))
+    assert clock.check_one(st.link_card_row(tid, mid), SERVER) == {"result": "unreachable", "why": "down"}
+    assert "state" not in st.link_card_row(tid, mid)["card"] and told == []
+
+
+def test_a_given_up_card_stays_given_up_while_it_waits_and_an_answer_ends_it(tmp_path):
+    st, tid = _store(tmp_path)
+    msg = st.post("s1", tid, "", link={"workspace": "ws", "path": ROUTE, "title": "결정"})["message"]
+    st.set_link_state(msg["seq"], {"status": "waiting", "kind": "decision", "gave_up": True,
+                                   "gave_up_at": "2026-12-25T00:00:00Z"})
+    clock, told, _ = _clock(st, {ROUTE: {"status": "waiting", "kind": "decision"}})
+    assert clock.check_one(st.link_card_row(tid, msg["id"]), SERVER)["result"] == "unchanged"
+    assert st.link_card_row(tid, msg["id"])["card"]["state"]["gave_up"] is True
+    clock.read = lambda server, ws, routes: {ROUTE: {"status": "answered", "kind": "decision"}}
+    assert clock.check_one(st.link_card_row(tid, msg["id"]), SERVER)["result"] == "changed"
+    state = st.link_card_row(tid, msg["id"])["card"]["state"]
+    assert state["status"] == "answered" and "gave_up" not in state and len(told) == 1
+
+
+def test_rechecks_of_one_card_are_at_least_the_gap_apart(tmp_path):
+    st, _ = _store(tmp_path)
+    t = [1000.0]
+    clock, _, _ = _clock(st, {}, now=lambda: t[0])
+    assert lcc.RECHECK_GAP == 10.0
+    assert clock.claim_recheck("th/a") == 0.0
+    assert clock.claim_recheck("th/a") == 10.0, "a second press at once waits the whole gap"
+    t[0] += 4
+    assert clock.claim_recheck("th/a") == 6.0
+    assert clock.claim_recheck("th/b") == 0.0, "another card has its own gap"
+    t[0] += 6
+    assert clock.claim_recheck("th/a") == 0.0
+    t[0] -= 100
+    assert clock.claim_recheck("th/a") == 0.0, "a wall clock that stepped back does not lock the card"

@@ -4529,3 +4529,125 @@ def test_the_first_link_card_after_a_start_waits_for_the_cold_server_table(tmp_p
             {"name": "gds6.example.com", "url": f"{server}/w/shelter-zero/plane/{route}"}]
 
     run(tmp_path, scenario)
+
+
+def test_a_person_rechecks_one_link_card_now_and_a_press_within_the_gap_is_refused(tmp_path, monkeypatch):
+    """claunch-qssy1.2: 다시 확인 reads the card's gds6 status now and
+    answers the card as a read draws it. Only the person presses it; the
+    same card is read at most once per gap; an unreachable gds6 is a 502
+    with the card unchanged."""
+    from claude_launcher import store as cfg_store
+    from claude_launcher import thread_cards_gds6 as G
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon import link_card_clock as lcc
+
+    server = "https://gds6.example.com"
+    monkeypatch.setattr(G, "SERVERS", G.ServerTable(lambda: {"shelter-zero": [server]}))
+    assert G.SERVERS.lookup("shelter-zero", 10.0)[0] == server
+    monkeypatch.setattr(cfg_store, "daemon_config", lambda: {})
+    route = "#/frames/f1?tab=delivery"
+    said = {"state": {"status": "waiting", "kind": "decision"}}
+    reads, told, now = [], [], [1000.0]
+
+    def read(srv, ws, routes):
+        reads.append((srv, ws, list(routes)))
+        if isinstance(said["state"], Exception):
+            raise said["state"]
+        return {r: said["state"] for r in routes}
+
+    clock = lcc.Clock(threads=S.ThreadStore(tmp_path / "threads.sqlite3"), server_for=lambda ws: server,
+                      read=read, notify=lambda s, k, x: told.append(s) or True, cfg={}, clock=lambda: now[0])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "gds6"}))["thread"]["id"]
+        mid = (await req("POST", f"/api/threads/{tid}/messages",
+                         {"session": "s1", "link": {"workspace": "shelter-zero", "path": route,
+                                                    "title": "t"}}))["message"]["id"]
+        plain = (await req("POST", f"/api/threads/{tid}/messages", {"text": "글"}))["message"]["id"]
+        path = f"/api/threads/{tid}/messages/{mid}/link-recheck"
+
+        await req("POST", path, {}, status=403, headers={actors.SESSION_HEADER: "s1"})
+        await req("POST", path, {"session": "s1"}, status=403)
+        await req("POST", path, {}, status=403, headers={"Authorization": "Bearer x"})
+        await req("POST", f"/api/threads/{tid}/messages/{plain}/link-recheck", {}, status=404)
+        assert reads == []
+
+        got = await req("POST", path, {})
+        assert got["result"] == "changed" and got["card"]["state"]["status"] == "waiting"
+        assert got["card"]["links"] == [{"name": "gds6.example.com",
+                                         "url": f"{server}/w/shelter-zero/plane/{route}"}]
+        assert got["checked_at"]
+        again = await req("POST", path, {}, status=429)
+        assert again["retry_after"] == 10 and len(reads) == 1, "a press within the gap does not read"
+
+        now[0] += 10
+        said["state"] = {"status": "answered", "kind": "decision", "answer": {"option": "x"}}
+        got = await req("POST", path, {})
+        assert got["result"] == "changed" and got["card"]["state"]["status"] == "answered"
+        assert told == ["s1"], "the answer's notice goes out once"
+        read_back = await req("GET", f"/api/threads/{tid}")
+        card = [m for m in read_back["messages"] if m["id"] == mid][0]["data"]["link_card"]
+        assert card["state"]["status"] == "answered"
+
+        now[0] += 10
+        said["state"] = OSError("connection refused")
+        down = await req("POST", path, {}, status=502)
+        assert down["result"] == "unreachable" and "connection refused" in down["error"]
+        now[0] += 10
+        said["state"] = {"status": "answered", "kind": "decision", "answer": {"option": "x"}}
+        assert (await req("POST", path, {}))["result"] == "unchanged"
+        assert told == ["s1"]
+
+    run(tmp_path, scenario, names=("s1",), auth=True, app_keys={"link_card_clock": clock})
+
+
+def test_a_recheck_never_waits_for_a_cold_server_table(tmp_path, monkeypatch):
+    """claunch-qssy1.2 (s1433's note): the post's cold wait (claunch-5ms4g)
+    is not the recheck's: with no table built yet the answer is a 503 at
+    once, and the press is not counted against the card's gap. A daemon
+    without the status clock answers 503 too."""
+    import threading
+    from claude_launcher import store as cfg_store
+    from claude_launcher import thread_cards_gds6 as G
+    from claude_launcher.daemon import link_card_clock as lcc
+
+    gate = threading.Event()
+
+    def build():
+        gate.wait(10)
+        return {"shelter-zero": ["https://gds6.example.com"]}
+
+    monkeypatch.setattr(G, "SERVERS", G.ServerTable(build))
+    monkeypatch.setattr(cfg_store, "daemon_config", lambda: {})
+    clock = lcc.Clock(threads=S.ThreadStore(tmp_path / "threads.sqlite3"), server_for=lambda ws: None,
+                      read=lambda *a: {}, notify=lambda *a: True, cfg={})
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "gds6"}))["thread"]["id"]
+        # posted through the store: the API's post would wait for the table
+        mid = S.ThreadStore(tmp_path / "threads.sqlite3").post(
+            "s1", tid, "", link={"workspace": "shelter-zero", "path": "#/frames/f1", "title": "t"})["message"]["id"]
+        assert G.SERVERS.cold
+        t0 = time.monotonic()
+        cold = await req("POST", f"/api/threads/{tid}/messages/{mid}/link-recheck", {}, status=503)
+        assert time.monotonic() - t0 < 3, "no cold wait"
+        assert "읽는 중" in cold["error"]
+        assert clock.rechecked == {}, "a refused press is not counted"
+        gate.set()
+
+    try:
+        run(tmp_path, scenario, names=("s1",), auth=True, app_keys={"link_card_clock": clock})
+    finally:
+        gate.set()
+
+    async def no_clock(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "x"}))["thread"]["id"]
+        mid = S.ThreadStore(other / "threads.sqlite3").post(
+            "s1", tid, "", link={"workspace": "shelter-zero", "path": "#/frames/f1", "title": "t"})["message"]["id"]
+        await req("POST", f"/api/threads/{tid}/messages/{mid}/link-recheck", {}, status=503)
+
+    other = tmp_path / "b"
+    other.mkdir()
+    monkeypatch.setattr(G, "SERVERS", G.ServerTable(lambda: {"shelter-zero": ["https://gds6.example.com"]}))
+    G.SERVERS.lookup("shelter-zero", 10.0)
+    run(other, no_clock, names=("s1",), auth=True)

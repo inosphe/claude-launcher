@@ -15515,6 +15515,13 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 }
 .th-link-open.th-link-off { opacity: .45; pointer-events: none; border-color: var(--line, #3338); color: inherit; }
 .th-link-why { opacity: .7; font-size: .9em; }
+.th-link-recheck {
+  padding: 2px 10px; border-radius: 4px; border: 1px solid var(--line, #3338);
+  background: transparent; color: inherit; cursor: pointer; font: inherit;
+}
+.th-link-recheck:disabled { opacity: .45; cursor: default; }
+.th-link-note { opacity: .7; font-size: .9em; }
+.th-link-note.th-link-note-err { color: #f85149; opacity: 1; }
 .th-link-path { margin-top: 4px; opacity: .55; font-size: .85em; font-family: var(--mono, monospace); overflow-wrap: anywhere; }
 
 .th-work {

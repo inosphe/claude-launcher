@@ -12,6 +12,10 @@
      safe     -- the link opens in a new tab with rel=noopener; a link that is
                  not http(s) is not used, and a card without links says why.
      body     -- the card stands in place of the body's text form.
+     recheck  -- 다시 확인 (claunch-qssy1.2) posts the card's link-recheck;
+                 a 200 redraws the card from the answer with a note, and the
+                 button stays off for the daemon's gap (or its retry_after);
+                 a refusal says why and keeps the card.
 
    The daemon side is measured in tests/test_thread_link_cards.py.
 */
@@ -53,6 +57,12 @@ class Node {
   append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } }
   appendChild(n) { n.parent = this; this.children.push(n); return n; }
   replaceChildren(...nodes) { this.children = nodes; for (const n of nodes) n.parent = this; }
+  replaceWith(n) {
+    const p = this.parent;
+    if (!p) return;
+    p.children[p.children.indexOf(this)] = n;
+    n.parent = p;
+  }
   remove() {
     this._removed = true;
     const p = this.parent;
@@ -104,6 +114,12 @@ const two = [{name: 'LAN', url: 'https://yusanghyun-d06:8443/t/gds6/w/shelter-ze
              {name: 'relay', url: 'https://relay.example/t/gds6/w/shelter-zero/plane/' + route}];
 const textForm = '**[gds6 링크] 결정 하나**\n- 질문: 앞점 연장?';
 const stored = {};
+// The recheck's answers, and the timers the card sets: held (not run) while
+// `holdTimers` is on, so the button's wait can be read and then run.
+const rechecks = [];
+let recheckAnswer = null;
+let holdTimers = false;
+const timers = [];
 
 const ctx = vm.createContext({
   document: { hidden: false, addEventListener: () => {}, createElement: t => new Node(t) },
@@ -112,11 +128,16 @@ const ctx = vm.createContext({
   URL, URLSearchParams, Date, Math, Number, String, JSON, Object, Array, Set, Map, Promise,
   setInterval: () => 1,
   clearInterval: () => {},
-  setTimeout: (fn) => { if (fn) fn(); return 0; },
+  setTimeout: (fn, ms) => { if (holdTimers) { timers.push({fn, ms}); return 0; } if (fn) fn(); return 0; },
   CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o && o.detail; } },
   dispatchEvent: () => true,
-  api: async (url) => {
+  api: async (url, opts = {}) => {
     const u = String(url);
+    if (u.endsWith('/link-recheck')) {
+      rechecks.push([opts.method, u]);
+      const [status, doc] = recheckAnswer;
+      return {ok: status === 200, status, json: async () => doc};
+    }
     if (u.startsWith('/api/threads?')) {
       return {ok: true, status: 200, json: async () => ({
         session: 's1', threads: [trow(tid, 's1')], guest_threads: [], asks: [],
@@ -218,6 +239,52 @@ const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
   await settle();
   assert.strictEqual(badge().length, 1, 'the re-read draws the badge');
   assert.strictEqual(badge()[0].textContent, '답함: extend-front-point');
+
+  // recheck (claunch-qssy1.2)
+  holdTimers = true;
+  const linkOf2 = () => host2.byClass('th-msg').find(b => b.dataset.mid === 'm-00000022').byClass('th-link')[0];
+  const press = async () => {
+    const b = linkOf2().byClass('th-link-recheck')[0];
+    b.listeners.click.forEach(fn => fn());
+    await settle();
+  };
+  assert.strictEqual(linkOf2().byClass('th-link-recheck')[0].textContent, '다시 확인');
+  assert.strictEqual(linkOf2().byClass('th-link-recheck')[0].tagName, 'BUTTON');
+  recheckAnswer = [200, {result: 'changed', checked_at: '2026-12-18T10:06:07.123Z',
+                         card: {...base, links: two, state: {status: 'gone', reason: '닫힌 결정'}}}];
+  await press();
+  assert.deepStrictEqual(rechecks, [['POST', `/api/threads/${tid}/messages/m-00000022/link-recheck`]]);
+  assert.strictEqual(linkOf2().byClass('th-link-state')[0].textContent, '사라짐: 닫힌 결정',
+                     'the card is redrawn from the answer');
+  assert.strictEqual(linkOf2().byClass('th-link-note')[0].textContent, '상태가 바뀌었습니다 10:06:07');
+  assert.strictEqual(linkOf2().byClass('th-link-recheck')[0].disabled, true, 'off for the gap');
+  assert.deepStrictEqual(timers.map(t => t.ms), [10000]);
+  timers.splice(0).forEach(t => t.fn());
+  assert.strictEqual(linkOf2().byClass('th-link-recheck')[0].disabled, false, 'on again after the gap');
+
+  recheckAnswer = [200, {result: 'unchanged', checked_at: '2026-12-18T10:07:00Z',
+                         card: {...base, links: two, state: {status: 'gone', reason: '닫힌 결정'}}}];
+  await press();
+  assert.strictEqual(linkOf2().byClass('th-link-note')[0].textContent, '변화 없음 10:07:00');
+  timers.splice(0).forEach(t => t.fn());
+
+  recheckAnswer = [429, {error: '이 카드는 7초 뒤에 다시 확인할 수 있다', retry_after: 7}];
+  await press();
+  const note = linkOf2().byClass('th-link-note')[0];
+  assert.strictEqual(note.textContent, '확인하지 못했습니다: 이 카드는 7초 뒤에 다시 확인할 수 있다');
+  assert.ok(note.classList.contains('th-link-note-err'));
+  assert.strictEqual(linkOf2().byClass('th-link-state')[0].textContent, '사라짐: 닫힌 결정', 'a refusal keeps the card');
+  assert.strictEqual(linkOf2().byClass('th-link-recheck')[0].disabled, true);
+  assert.deepStrictEqual(timers.map(t => t.ms), [7000], 'the wait is the daemon\'s retry_after');
+  timers.splice(0).forEach(t => t.fn());
+  assert.strictEqual(linkOf2().byClass('th-link-recheck')[0].disabled, false);
+
+  recheckAnswer = [503, {error: 'gds6 서버 목록을 읽는 중이다: 잠시 뒤 다시 확인한다'}];
+  await press();
+  assert.strictEqual(linkOf2().byClass('th-link-note')[0].textContent,
+                     '확인하지 못했습니다: gds6 서버 목록을 읽는 중이다: 잠시 뒤 다시 확인한다');
+  assert.strictEqual(rechecks.length, 4);
+  holdTimers = false;
 
   console.log('threadslinkcard_check ok');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -2740,6 +2740,60 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         except Exception:  # noqa: BLE001 -- no such session: no board
             return ""
 
+    async def h_link_recheck(request):
+        """``POST /api/threads/{id}/messages/{mid}/link-recheck``
+        (claunch-qssy1.2): a person's 「다시 확인」 on link card ``mid`` --
+        the card's gds6 status is read now and recorded as the status clock
+        records it (a new status moves the thread, an answer sends the
+        one-time notice). Answers ``{result, card, checked_at}``: ``result``
+        is ``changed``, ``unchanged`` or ``unknown`` (gds6 does not know the
+        screen), ``card`` the link card as a read draws it.
+
+        Only the person presses it (403 for an agent or a bearer request).
+        It never waits: a server table not built yet is a 503 at once
+        (claunch-5ms4g's cold wait is the post's only), a workspace with no
+        server a 503, an unreachable gds6 a 502 with the card unchanged. The
+        same card is read at most once per ``RECHECK_GAP`` seconds: a press
+        sooner is a 429 with ``retry_after``."""
+        from .. import thread_cards_gds6, thread_link_cards
+        from . import link_card_clock
+        body = await body_of(request)
+        actor = actors.for_request(request, body)
+        if actor.get("kind") != actors.USER or request.get(actors.AUTH_VIA_KEY) == actors.AUTH_BEARER:
+            return web.json_response({"error": "a link card's recheck is the person's, from the dashboard"},
+                                     status=403)
+        tid, mid = request.match_info["id"], request.match_info["mid"]
+        try:
+            row = await asyncio.to_thread(threads.link_card_row, tid, mid)
+        except thread_store.ThreadError as exc:
+            return store_error(exc)
+        if row is None:
+            return web.json_response({"error": f"message {mid} of {tid} is no link card"}, status=404)
+        clock = app.get("link_card_clock")
+        if clock is None:
+            return web.json_response({"error": "이 데몬에서 링크 카드 상태 확인이 돌고 있지 않다"}, status=503)
+        ws = str(row["card"].get("workspace") or "")
+        server, why = await asyncio.to_thread(thread_link_cards.server_for, ws, 0.0)
+        if not server:
+            if thread_cards_gds6.SERVERS.cold:
+                why = "gds6 서버 목록을 읽는 중이다: 잠시 뒤 다시 확인한다"
+            return web.json_response({"error": why}, status=503)
+        wait = clock.claim_recheck(f"{tid}/{mid}")
+        if wait > 0:
+            secs = max(1, int(wait + 0.999))
+            return web.json_response({"error": f"이 카드는 {secs}초 뒤에 다시 확인할 수 있다",
+                                      "retry_after": secs}, status=429, headers={"Retry-After": str(secs)})
+        out = await asyncio.to_thread(clock.check_one, row, server)
+        if out["result"] == "unreachable":
+            return web.json_response({"error": f"gds6에 닿지 못했다: {out.get('why') or ''}".rstrip(": "),
+                                      "result": "unreachable"}, status=502)
+        msg = await asyncio.to_thread(threads.by_mid, tid, mid)
+        messages = [msg] if msg else []
+        await asyncio.to_thread(thread_link_cards.attach_links, messages, 0.0)
+        card = ((messages[0].get("data") or {}).get("link_card") if messages else None) or row["card"]
+        return web.json_response({"result": out["result"], "card": card,
+                                  "checked_at": link_card_clock._now_iso()})
+
     async def h_card_action(request):
         """``POST /api/threads/{id}/messages/{mid}/cards/{n}`` (claunch-gi2ru):
         a person's click on the ``n``-th embed card of message ``mid`` --
@@ -3154,6 +3208,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_post("/api/threads/{id}/messages/{seq}/resend", h_resend)
     r.add_post("/api/threads/{id}/messages/{seq}/revert", h_revert)
     r.add_post("/api/threads/{id}/messages/{mid}/cards/{n}", h_card_action)
+    r.add_post("/api/threads/{id}/messages/{mid}/link-recheck", h_link_recheck)
     r.add_post("/api/threads/{id}/asks", h_ask)
     r.add_post("/api/threads/{id}/asks/{seq}/answer", h_answer)
     r.add_post("/api/threads/{id}/asks/{seq}/withdraw", h_withdraw)

@@ -42,6 +42,9 @@ MAX_INTERVAL = 3600.0
 GIVE_UP = 7 * 86400.0
 MIN_GIVE_UP = 3600.0
 MAX_GIVE_UP = 30 * 86400.0
+#: Seconds between two rechecks of the same card (claunch-qssy1.2): a
+#: person's button, so presses closer than this are refused, not queued.
+RECHECK_GAP = 10.0
 
 
 def _bounded(raw: Any, default: float, low: float, high: float) -> float:
@@ -96,6 +99,7 @@ class Clock:
         self.cfg, self.clock, self.initial = cfg, clock, initial
         self.task: Optional[asyncio.Task] = None
         self.last: Optional[Dict[str, Any]] = None
+        self.rechecked: Dict[str, float] = {}
 
     def start(self) -> None:
         if self.task is None:
@@ -162,6 +166,42 @@ class Clock:
                 if state is not None:
                     self._apply(row, state, record)
         return record
+
+    def claim_recheck(self, key: str) -> float:
+        """A person's recheck of card ``key`` (claunch-qssy1.2): 0.0 when it
+        may go now (and the press is recorded), else the seconds until it
+        may. Called on the event loop, so two presses cannot both pass."""
+        now = self.clock()
+        last = self.rechecked.get(key)
+        if last is not None and 0 <= now - last < RECHECK_GAP:
+            return RECHECK_GAP - (now - last)
+        self.rechecked = {k: t for k, t in self.rechecked.items() if 0 <= now - t < RECHECK_GAP}
+        self.rechecked[key] = now
+        return 0.0
+
+    def check_one(self, row: dict, server: str) -> Dict[str, Any]:
+        """Read one card's status now (claunch-qssy1.2) and record it as a
+        pass would: a new status is written, and ``answered``/``gone`` sends
+        the same one-time notice. A final or given-up card is read too; a
+        given-up card that is still waiting stays given up, so the next pass
+        does not mark it again. ``{result: changed|unchanged|unknown}``, or
+        ``{result: unreachable, why}`` when gds6 did not answer (the card is
+        left as it was)."""
+        card = row["card"]
+        ws, route = str(card.get("workspace") or ""), str(card.get("path") or "")
+        try:
+            got = self.read(server, ws, [route])
+        except Exception as exc:  # noqa: BLE001 -- the person is told; the card stays
+            return {"result": "unreachable", "why": str(exc)}
+        state = got.get(route)
+        if state is None:
+            return {"result": "unknown"}
+        old = card.get("state") if isinstance(card.get("state"), dict) else {}
+        if old.get("gave_up") and state.get("status") not in ("answered", "gone"):
+            state = {**state, "gave_up": True, **({"gave_up_at": old["gave_up_at"]} if old.get("gave_up_at") else {})}
+        record: Dict[str, Any] = {"changed": 0, "notified": 0}
+        self._apply(row, state, record)
+        return {"result": "changed" if record["changed"] else "unchanged", "notified": record["notified"]}
 
     def _apply(self, row: dict, state: dict, record: Dict[str, Any]) -> None:
         card = row["card"]
