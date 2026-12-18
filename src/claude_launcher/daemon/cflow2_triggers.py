@@ -343,7 +343,13 @@ def _names_record_repo(where: str, want: str) -> bool:
     Undecidable is not a mismatch: a checkout whose remotes name no
     repository at all (no remote, local-path remotes) keeps the old answer."""
     slugs = _checkout_repo_slugs(where)
-    return not slugs or want in slugs
+    if not slugs or want in slugs:
+        return True
+    # ``want`` may leave the host out (``owner/repo``, the spelling ``gh -R``
+    # takes): only the host may be missing. The same rule as
+    # gates/landed_check._same_repo, which the probe applies (claunch-qyl62).
+    return want.count("/") == 1 and any(
+        s.split("/", 1)[-1] == want for s in slugs)
 
 
 def _candidate_checkouts(record: Dict[str, Any], state: Dict[str, Any]) -> List[str]:

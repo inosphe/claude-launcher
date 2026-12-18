@@ -266,6 +266,18 @@ def test_a_record_pointing_at_another_repository_is_ignored(repos, monkeypatch):
     assert api._measured_checkout("/session", "w1") == "/session"
 
 
+def test_a_record_without_the_host_is_the_worktrees_own_repository(repos, monkeypatch):
+    """claunch-qyl62: ``owner/repo`` (no host) names the worktree's
+    ``host/owner/repo``; another owner is still another repository."""
+    _session, land = repos
+    _remote(land, "git@github.ncsoft.com:RnIAgentDev/claunch.git")
+    _patch_state(monkeypatch, _record(land, "RnIAgentDev/claunch"))
+    assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
+
+    _patch_state(monkeypatch, _record(land, "fork/claunch"))
+    assert cflow2_triggers.landing_checkout("/session", "w1") == ""
+
+
 def test_an_undecidable_record_keeps_the_old_answer(repos, monkeypatch):
     """No remote on the worktree, and no ``repo`` in the record, are both
     "cannot tell" -- not "another repository". The path is used as before.
