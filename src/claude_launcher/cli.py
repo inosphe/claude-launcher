@@ -127,6 +127,7 @@ SUBCOMMAND_MODULES = (
     ("cli_search", ("rag", "search")),
     ("cli_transcript", ("transcript",)),
     ("cli_plugins", ("apply", "plugin", "shared")),
+    ("cli_fastsh", ("fastsh",)),
     ("cli_report", ("report",)),
     ("cli_gate", ("gate",)),
     ("cli_deploy", ("deploy",)),

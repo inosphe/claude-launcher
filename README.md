@@ -196,6 +196,7 @@ claunch run work:dsh-tui                 # dsh-tui terminal UI
 | `plugin [list\|install\|uninstall\|marketplace]` | Declare [plugins and marketplaces](#plugins--shared-settings-every-profile) for every profile, and install them. |
 | `shared [KEY=VALUE ...]` | Show the `settings.json` keys every profile carries (`--unset KEY`). A dotted `KEY` writes inside a nested object, e.g. `shared permissions.defaultMode=auto` — the value claunch ships as a default. |
 | `apply [name]`         | Converge profiles onto the shared declaration (`--dry-run`, `--check`). |
+| `fastsh install\|uninstall\|status [--profile NAME]` | Register or remove the [fastsh](#fastsh-mcp-shell-runner) MCP shell runner, its `Bash\|PowerShell` hook, allow rule and rules file in a Claude profile (default: this shell's profile; `--binary`, `--no-hooks`, `--dry-run`). |
 | `data-apply measure\|propose\|run <def>` | Apply changes to real sqlite data by the standard procedure: measure on a copy, one 적용/보류 card, backup + integrity_check, per-step compare, stop and restore on a mismatch, result comment (see [docs/apply-run.md](docs/apply-run.md)). |
 | `prune [--dry-run]`    | Delete local profile dirs not declared in `~/.claude-launcher/.claunch.yaml`. |
 | `sync [--mode ...]`    | Reconcile `~/.claude-launcher/.claunch.yaml` with the sync server (`merge`/`up`/`down`). |
@@ -2213,6 +2214,42 @@ their config dir.
 
 Values given to `shared` parse as JSON when they can, so `autoCompactEnabled=false`
 stores a boolean and anything unparseable stays a string.
+
+## fastsh (MCP shell runner)
+
+`claunch fastsh install` registers [fastsh](https://github.com/QwinkleTee/fastsh)
+in one Claude Code profile. It writes four pieces into the profile's
+`CLAUDE_CONFIG_DIR` and nothing outside it:
+
+- `.claude.json`: `mcpServers.fastsh = {"command": <fastsh.exe>, "args": ["mcp"]}`
+- `settings.json`: a `PreToolUse` entry for `Bash|PowerShell` running
+  `"<fastsh.exe>" hook claude-code`, and `mcp__fastsh` in `permissions.allow`
+- `rules/fastsh.md`: the usage rule fastsh's own installer writes for Claude Code
+
+The target profile is `--profile NAME`, or the profile this shell runs in
+(`CLAUDE_CONFIG_DIR`). The executable comes from `--binary PATH`, `FASTSH_EXE`,
+`PATH`, then `%LOCALAPPDATA%\fastsh\fastsh.exe`; claunch does not download or
+build it. `--no-hooks` skips the `PreToolUse` entry, and `--dry-run` previews
+the three files.
+
+`claunch fastsh uninstall` reverses only those four edits: it removes the
+`fastsh` MCP server, only fastsh hook commands (other `PreToolUse` entries and
+their matchers stay), `mcp__fastsh` from `permissions.allow`, and
+`rules/fastsh.md` when it is fastsh's rule. `claunch fastsh status [--json]`
+shows which pieces are present. Restart running sessions so Claude Code picks
+up the MCP server and hook.
+
+The dashboard exposes the same state and writes: **Settings ▸ Profiles**
+(`#/settings/profiles`) has a `fastsh` column showing installed (green) or not
+installed (yellow) plus a one-click Install/Uninstall button (`POST
+/api/profiles/fastsh`). A Claude Code session's detail panel shows the same
+installed/not-installed row, with a `profile settings` link to that page.
+
+With the hook active, a built-in `Bash`/`PowerShell` command is denied unless
+it includes `# allow-shell`, sets `run_in_background: true`, or is a fastsh CLI
+call; the denial tells the model to use `mcp__fastsh__run`, `run_batch`, or
+`session`. Separate sessions only share the profile, so this affects every
+session launched on that profile.
 
 ## Configuration source of truth
 

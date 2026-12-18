@@ -418,6 +418,23 @@ check("a protected session gets no keep-alive row in the facts list",
 check("nor does an unprotected one",
       "keep-alive" in rowsOf({ ...FULL, name: "plain" }), false);
 
+/* ---- fastsh status row (a profile common setting) ----------------------- */
+const fsInstalled = rowsOf({ ...FULL, name: "fastsh-on",
+  fastsh: { installed: true, profile: "nc" } }).fastsh;
+check("the detail panel shows fastsh installed as positive",
+      fsInstalled && [fsInstalled.text, fsInstalled.className],
+      ["installed · ", "profile-ok"]);
+check("...with a link to profile settings",
+      fsInstalled && fsInstalled.kids.map((k) => [k.tag, k.text, k.href]),
+      [["a", "profile settings", "#/settings/profiles"]]);
+const fsMissing = rowsOf({ ...FULL, name: "fastsh-off",
+  fastsh: { installed: false, profile: "nc" } }).fastsh;
+check("...and not installed as negative",
+      fsMissing && [fsMissing.text, fsMissing.className],
+      ["not installed · ", "profile-pending"]);
+check("a harness without a fastsh view gets no row",
+      "fastsh" in rowsOf(FULL), false);
+
 /* ---- the chip has to be drawable --------------------------------------- */
 /* An unfamiliar id from a gateway can be long, and the row is a flex line:
    without a cap it would push the count off the row it is supposed to

@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from claude_launcher import install, plugins, profile, providers, settings, store
+from claude_launcher import fastsh, install, plugins, profile, providers, settings, store
 from claude_launcher.daemon import api, profile_facts
 
 MODE = "permissions.defaultMode"
@@ -1068,3 +1069,112 @@ def test_the_listing_does_not_build_the_whole_provider_table(home, monkeypatch):
     body = json.loads(asyncio.run(api.h_profiles(_Warm())).text)
     assert body["profile_details"], "the listing produced no rows"
     assert not calls, f"listing rebuilt the provider table {len(calls)} times"
+
+
+# --------------------------------------------------------------------------- #
+# fastsh: installed status on the row, and the one-click toggle
+# --------------------------------------------------------------------------- #
+def _default_rows(body):
+    return {
+        row["profile"]: row
+        for row in body["profile_details"]
+        if row.get("explicit") is False
+    }
+
+
+def fastsh_post(payload):
+    return asyncio.run(api.h_profiles_fastsh(_Request(payload)))
+
+
+def test_the_listing_reports_fastsh_status_for_claude_profiles_only(home, tmp_path):
+    work = profile.create("work")
+    profile.create("cx")
+    store.update(
+        lambda doc: doc.setdefault("profiles", {}).setdefault("cx", {}).update(
+            {"harness": "codex"}
+        )
+    )
+    binary = tmp_path / "fastsh.exe"
+    binary.write_bytes(b"MZ")
+    fastsh.install(work, binary)
+
+    rows = _default_rows(listing())
+    state = rows["work"]["fastsh"]
+    assert state["installed"] is True
+    assert state["mcp"]["command"] == str(binary.resolve())
+    assert len(state["hooks"]) == 1
+    assert state["allowed"] is True
+    assert state["rule"] is True
+    # Another harness never reads fastsh's Claude Code config.
+    assert rows["cx"]["fastsh"] is None
+
+
+def test_fastsh_install_and_uninstall_endpoint_toggle(home, tmp_path, monkeypatch):
+    work = profile.create("work")
+    binary = tmp_path / "fastsh.exe"
+    binary.write_bytes(b"MZ")
+    monkeypatch.setenv("FASTSH_EXE", str(binary))
+
+    response = fastsh_post({"profile": "work", "action": "install"})
+    assert response.status == 200
+    body = json.loads(response.text)
+    assert body["action"] == "install"
+    assert body["fastsh"]["installed"] is True
+    assert (work.config_dir / "rules" / "fastsh.md").is_file()
+    assert _default_rows(listing())["work"]["fastsh"]["installed"] is True
+
+    response = fastsh_post({"profile": "work", "action": "uninstall"})
+    assert response.status == 200
+    body = json.loads(response.text)
+    assert body["fastsh"]["installed"] is False
+    assert not (work.config_dir / "rules" / "fastsh.md").exists()
+    assert _default_rows(listing())["work"]["fastsh"]["installed"] is False
+
+
+def test_fastsh_endpoint_refuses_bad_input_and_non_claude_profiles(
+    home, tmp_path, monkeypatch
+):
+    profile.create("work")
+    profile.create("cx")
+    store.update(
+        lambda doc: doc.setdefault("profiles", {}).setdefault("cx", {}).update(
+            {"harness": "codex"}
+        )
+    )
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty"))
+    monkeypatch.delenv("FASTSH_EXE", raising=False)
+    monkeypatch.setenv("PATH", "")
+
+    missing_binary = fastsh_post({"profile": "work", "action": "install"})
+    assert missing_binary.status == 400
+    assert "no fastsh executable found" in json.loads(missing_binary.text)["error"]
+    assert fastsh_post({"profile": "work", "action": "toggle"}).status == 400
+    assert fastsh_post({"profile": "cx", "action": "install"}).status == 400
+    assert fastsh_post({"profile": "nope", "action": "install"}).status == 400
+    assert fastsh_post({}).status == 400
+
+
+def test_a_corrupt_profile_config_is_reported_on_its_fastsh_row(home):
+    work = profile.create("work")
+    (work.config_dir / ".claude.json").write_text("{broken", encoding="utf-8")
+    state = _default_rows(listing())["work"]["fastsh"]
+    assert state["installed"] is False
+    assert "not valid JSON" in state["error"]
+
+
+def test_a_claude_sessions_fastsh_view_reads_its_profile(home, tmp_path):
+    work = profile.create("work")
+    binary = tmp_path / "fastsh.exe"
+    binary.write_bytes(b"MZ")
+    fastsh.install(work, binary)
+    facts = profile_facts.ProfileFacts(interval=0)
+
+    claude = SimpleNamespace(sdef=SimpleNamespace(profile="work", harness="claude"))
+    view = api._session_fastsh_view(claude, facts)
+    assert view["installed"] is True
+    assert view["profile"] == "work"
+
+    codex = SimpleNamespace(sdef=SimpleNamespace(profile="work", harness="codex"))
+    assert api._session_fastsh_view(codex, facts) is None
+    unknown = SimpleNamespace(sdef=SimpleNamespace(profile="nope", harness="claude"))
+    assert api._session_fastsh_view(unknown, facts) is None
