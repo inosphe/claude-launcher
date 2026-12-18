@@ -342,25 +342,35 @@ def test_warm_starts_one_build_without_waiting_and_a_lookup_joins_it():
 def test_after_a_build_that_raised_the_next_cold_lookup_waits_for_the_new_build(caplog):
     outcomes = [RuntimeError("board unreadable"), "slow"]
     gate = _threading.Event()
+    now = [1000.0]
+    builds = []
 
     def build():
+        builds.append(now[0])
         what = outcomes.pop(0)
         if isinstance(what, Exception):
             raise what
         gate.wait(5)
         return {"ws": [SERVER]}
 
-    table = G.ServerTable(build)
+    table = G.ServerTable(build, clock=lambda: now[0], backoff=30.0)
     with caplog.at_level("WARNING", logger="claunch.thread_cards_gds6"):
         server, why = table.lookup("ws", wait=5)
         assert server is None and "아직 읽지 못했다" in why and "다시 시도" in why
         _deadline = _time.monotonic() + 5
         while table._running is not None and _time.monotonic() < _deadline:
             _time.sleep(0.01)
+        # within the backoff no build starts, and a cold lookup answers at once
+        now[0] += 29
+        t0 = _time.monotonic()
+        assert table.lookup("ws", wait=5)[0] is None and _time.monotonic() - t0 < 1
+        assert len(builds) == 1 and table._running is None, "no new build within the backoff"
     assert [r.getMessage() for r in caplog.records] == [
         "gds6 card server table: build failed: board unreadable"], "one line per failed build"
+    now[0] += 2
     _threading.Timer(0.3, gate.set).start()
-    assert table.lookup("ws", wait=10) == (SERVER, ""), "the second cold lookup waited for its build"
+    assert table.lookup("ws", wait=10) == (SERVER, ""), "after the backoff a cold lookup waits for its build"
+    assert len(builds) == 2
 
 
 def test_warm_skips_a_daemon_with_no_registered_workspace(monkeypatch):
@@ -393,6 +403,34 @@ def test_the_clock_warms_the_table_once_after_its_delay_even_when_disabled(tmp_p
     asyncio.run(go())
     assert len(warmed) == 1
     assert lcc.INITIAL >= 20, "the warm-up waits for session restore"
+
+
+def test_a_warm_that_raises_is_logged_and_the_clock_goes_on(tmp_path, caplog):
+    import asyncio
+    st, _tid = _store(tmp_path)
+    passes = []
+
+    class Threads:
+        def open_link_cards(self):
+            passes.append(1)
+            return []
+
+    def warm():
+        raise RuntimeError("boards gone")
+
+    clock = lcc.Clock(threads=Threads(), server_for=lambda ws: None, read=lambda *a: {},
+                      notify=lambda *a: True, cfg={"link_card_clock": True}, initial=0.01, warm=warm)
+
+    async def go():
+        clock.start()
+        await asyncio.sleep(0.3)
+        await clock.shutdown()
+
+    with caplog.at_level("WARNING", logger="claunch.daemon.link_card_clock"):
+        asyncio.run(go())
+    assert passes, "the first pass ran after the warm-up raised"
+    assert [r.getMessage() for r in caplog.records] == [
+        "link card: warming the gds6 server table failed: boards gone"]
 
 
 # -- an open pane sees the new status (claunch-f2vpy) ---------------------------------

@@ -4651,3 +4651,45 @@ def test_a_recheck_never_waits_for_a_cold_server_table(tmp_path, monkeypatch):
     monkeypatch.setattr(G, "SERVERS", G.ServerTable(lambda: {"shelter-zero": ["https://gds6.example.com"]}))
     G.SERVERS.lookup("shelter-zero", 10.0)
     run(other, no_clock, names=("s1",), auth=True)
+
+
+def test_a_link_card_post_waits_the_cold_wait_and_a_table_still_unread_is_a_503(tmp_path, monkeypatch):
+    """s1433-bl's review of claunch-5ms4g: the post looks the server up
+    with POST_COLD_WAIT (measured here, not inferred from a fast fake), and
+    a server list that is still unread after it is a 503 that says so, not a
+    400 that calls the workspace unknown."""
+    from claude_launcher import store as cfg_store
+    from claude_launcher import thread_cards_gds6 as G
+    from claude_launcher import thread_link_cards as tlc
+
+    monkeypatch.setattr(cfg_store, "daemon_config", lambda: {})
+    waits = []
+    real = tlc.server_for
+
+    def spy(ws, wait=0.0):
+        waits.append(wait)
+        return real(ws, 0.0)
+
+    monkeypatch.setattr(tlc, "server_for", spy)
+
+    def build():
+        raise RuntimeError("boards unreadable")
+
+    monkeypatch.setattr(G, "SERVERS", G.ServerTable(build))
+    route = "#/frames/f1"
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "gds6"}))["thread"]["id"]
+        cold = await req("POST", f"/api/threads/{tid}/messages",
+                         {"session": "s1", "link": {"workspace": "shelter-zero", "path": route, "title": "t"}},
+                         status=503)
+        assert waits == [tlc.POST_COLD_WAIT]
+        assert "아직 읽지 못했다" in cold["error"] and "not a known" not in cold["error"]
+        monkeypatch.setattr(G, "SERVERS", G.ServerTable(lambda: {"shelter-zero": ["https://gds6.example.com"]}))
+        G.SERVERS.lookup("shelter-zero", 10.0)
+        unknown = await req("POST", f"/api/threads/{tid}/messages",
+                            {"session": "s1", "link": {"workspace": "nowhere", "path": route, "title": "t"}},
+                            status=400)
+        assert "not a known gds6 planner workspace" in unknown["error"]
+
+    run(tmp_path, scenario)

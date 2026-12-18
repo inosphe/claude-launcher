@@ -1748,8 +1748,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     def link_card_refusal(raw):
         """A 400 for a link card whose form is wrong or whose workspace no
-        planner block names (claunch-qssy1), else None."""
-        from .. import thread_link_cards
+        planner block names (claunch-qssy1), a 503 while the gds6 server list
+        has not been read yet (the post waited ``POST_COLD_WAIT`` for it,
+        claunch-5ms4g), else None."""
+        from .. import thread_cards_gds6, thread_link_cards
         try:
             card = thread_store.link_card(raw)
         except thread_store.ThreadError as exc:
@@ -1757,6 +1759,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if card is None:
             return None
         server, why = thread_link_cards.server_for(card["workspace"], thread_link_cards.POST_COLD_WAIT)
+        if not server and why == thread_cards_gds6.COLD_WHY:
+            return web.json_response({"error": why}, status=503)
         if not server:
             return web.json_response(
                 {"error": f"link.workspace {card['workspace']!r} is not a known gds6 planner workspace: {why}"},
@@ -2775,7 +2779,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         ws = str(row["card"].get("workspace") or "")
         server, why = await asyncio.to_thread(thread_link_cards.server_for, ws, 0.0)
         if not server:
-            if thread_cards_gds6.SERVERS.cold:
+            if why == thread_cards_gds6.COLD_WHY:
                 why = "gds6 서버 목록을 읽는 중이다: 잠시 뒤 다시 확인한다"
             return web.json_response({"error": why}, status=503)
         wait = clock.claim_recheck(f"{tid}/{mid}")
