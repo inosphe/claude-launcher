@@ -113,13 +113,17 @@ const refusal = { ok: false, status: 403, json: async () => ({ error: "approvals
     { kind: "request", id: "tr-1", terminal: "pc1", reason: "lfs check" },
     { kind: "grant", id: "tg-1", terminal: "pc2", online: true, expiry: "session",
       running: 1, pool_lease_active: true },
-    { kind: "grant", id: "tg-2", terminal: "pc3", online: false, expiry: "forever" },
+    { kind: "grant", id: "tg-2", terminal: "pc3", online: false, expiry: "forever",
+      before_forever: "1h" },
+    { kind: "grant", id: "tg-3", terminal: "pc4", online: true, expiry: "1h",
+      expires_at_iso: "2026-12-18T06:00:00+00:00" },
   ];
   const v = build(ok({ session: "s1", rows }));
   await v.ctx.refresh();
   assert(!v.box.has("hidden"), "the line shows while the session has rows");
   const lines = v.box.find("tr-line");
-  same(lines.map((n) => n.className), ["tr-line tr-request", "tr-line tr-grant", "tr-line tr-grant"]);
+  same(lines.map((n) => n.className),
+    ["tr-line tr-request", "tr-line tr-grant", "tr-line tr-grant", "tr-line tr-grant"]);
   assert(lines[0].text().includes("waiting for your approval") && lines[0].text().includes("lfs check"));
   same(lines[0].find("wf-btn").map((b) => b.textContent),
     ["1 hour", "until session ends", "no limit", "Reject"]);
@@ -127,13 +131,22 @@ const refusal = { ok: false, status: 403, json: async () => ({ error: "approvals
   same(lines[1].find("tr-lease").map((n) => n.textContent), ["pool lease in progress"]);
   assert.strictEqual(lines[2].find("tr-lease").length, 0, "no lease, no mark");
   assert(lines[2].text().includes("terminal offline") && lines[2].text().includes("no time limit"));
-  same(lines[2].find("wf-btn").map((b) => b.textContent), ["Revoke"]);
+  // Grant verbs (th-f92092): Extend only on an hour grant, Forever on or off.
+  same(lines[1].find("wf-btn").map((b) => b.textContent), ["Forever on", "Revoke"]);
+  same(lines[2].find("wf-btn").map((b) => b.textContent), ["Forever off", "Revoke"]);
+  same(lines[3].find("wf-btn").map((b) => b.textContent), ["Extend 1h", "Forever on", "Revoke"]);
 
   // A button posts the verb with its expiry.
   await lines[0].find("wf-btn")[1].listeners.click();
   same(v.posts.at(-1), { path: "/api/terminal-requests/tr-1/approve", body: { expiry: "session" } });
   await v.box.find("tr-line")[1].find("wf-btn")[0].listeners.click();
+  same(v.posts.at(-1), { path: "/api/terminal-grants/tg-1/extend", body: { expiry: "forever" } });
+  await v.box.find("tr-line")[1].find("wf-btn")[1].listeners.click();
   same(v.posts.at(-1), { path: "/api/terminal-grants/tg-1/revoke", body: {} });
+  await v.box.find("tr-line")[2].find("wf-btn")[0].listeners.click();
+  same(v.posts.at(-1), { path: "/api/terminal-grants/tg-2/extend", body: { expiry: "1h" } });
+  await v.box.find("tr-line")[3].find("wf-btn")[0].listeners.click();
+  same(v.posts.at(-1), { path: "/api/terminal-grants/tg-3/extend", body: { expiry: "1h" } });
 
   // A refused decision is shown on the line as well as a notice.
   let refuse = false;

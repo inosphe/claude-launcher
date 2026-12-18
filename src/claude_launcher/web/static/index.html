@@ -489,6 +489,7 @@
       <a href="#/chart" data-page="chart"><span>☰</span>Chart</a>
       <a href="#/hive" data-page="hive"><span>⬢</span>Hive</a>
       <a href="#/vm" data-page="vm"><span>▭</span>VM<span id="vm-nav-badge" class="chat-badge-count" hidden></span></a>
+      <a href="#/terminals" data-page="terminals"><span>&gt;</span>Terminals<span id="terminals-nav-badge" class="chat-badge-count" hidden></span></a>
       <a href="#/pr" data-page="pr"><span>⇄</span>PR</a>
       <a href="#/plan" data-page="plan"><span>☷</span>Plan</a>
       <a href="#/knowledge" data-page="knowledge"><span>◆</span>Knowledge</a>
@@ -2308,6 +2309,9 @@
     <!-- The daemon's VM panel (vm.html) in a frame, built on entering the tab
          and removed on leaving it (vm-page.js). -->
     <div id="vm-view" class="hidden"></div>
+    <!-- Remote terminals: enrolment, session grants and the command history
+         (terminals-page.js, claunch-supqt.2). -->
+    <div id="terminals-view" class="hidden"></div>
 
     <!-- Pull requests the sessions recorded, per project and on a date
          timeline, each row naming the session that opened it; drawn by
@@ -2489,6 +2493,7 @@
 <script src="static/chart-page.js"></script>
 <script src="static/hive-page.js"></script>
 <script src="static/vm-page.js"></script>
+<script src="static/terminals-page.js"></script>
 <script src="static/vm-session-pane.js"></script>
 <script src="static/merge-status.js"></script>
 <script src="static/pr-page.js"></script>

@@ -55,12 +55,14 @@ def _client():
 
 #: Where each person's verb is clicked in the dashboard.
 _DASHBOARD_PLACE = {
-    "approve": "the terminal's enrolment notice card",
-    "reject": "the terminal's enrolment notice card",
-    "revoke": "the terminals list",
-    "grant": "the requesting session's terminal line, or the notice card",
-    "deny": "the requesting session's terminal line, or the notice card",
-    "revoke-grant": "the session's terminal line",
+    "approve": "the Terminals page (#/terminals) or the enrolment notice card",
+    "reject": "the Terminals page (#/terminals) or the enrolment notice card",
+    "revoke": "the Terminals page (#/terminals)",
+    "grant": "the Terminals page (#/terminals), the requesting session's terminal line, "
+             "or the notice card",
+    "deny": "the Terminals page (#/terminals), the requesting session's terminal line, "
+            "or the notice card",
+    "revoke-grant": "the Terminals page (#/terminals) or the session's terminal line",
 }
 
 
