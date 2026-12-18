@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any, Dict
 
@@ -50,11 +51,35 @@ def kw(tmp_path, monkeypatch):
     return {"cwd": str(tmp_path), "scope": "wsrestore", "now": T0}
 
 
-def _start(kw):
+def _stub_restore(doc, cwd, locations):
+    """``workspace-restore``는 engine 태스크다(claunch-u7zh7): 엔진이
+    ``claunch workspace location``을 실행한다. 테스트에서는 그 명령을
+    정해진 값 목록을 시도마다 차례로 내는 스텁으로 바꾼다."""
+    script = cwd / "location_stub.py"
+    script.write_text(
+        "import json, pathlib, sys\n"
+        "p = pathlib.Path(sys.argv[1]); n = p.with_suffix('.n')\n"
+        "i = int(n.read_text()) if n.exists() else 0\n"
+        "vals = json.loads(p.read_text(encoding='utf-8'))\n"
+        "n.write_text(str(i + 1))\n"
+        "print(json.dumps(vals[min(i, len(vals) - 1)]))\n",
+        encoding="utf-8",
+    )
+    data = cwd / "locations.json"
+    data.write_text(json.dumps(list(locations)), encoding="utf-8")
+    doc["nodes"]["workspace-restore"]["do"][0]["run"]["cmd"] = [
+        f"'{Path(sys.executable).as_posix()}'",
+        f"'{script.as_posix()}'",
+        f"'{data.as_posix()}'",
+    ]
+
+
+def _start(kw, locations=(LOCATION,)):
     doc = _doc()
     doc.pop("spec", None)
     # verify 명령은 스텁: 검증 결과는 단계 보고(ok | fail)가 대신한다.
     doc["nodes"]["workspace-restore-check"].pop("verify", None)
+    _stub_restore(doc, Path(kw["cwd"]), locations)
     # 프로시저 다음에 서는 스텁 작업이 bind된 값을 프롬프트로 보여 준다.
     doc["nodes"]["after-restore"] = {"title": "after", "prompt": "MOVE=${data.workspace_move}",
                                      "done_when": "x", "returns": {"ok": {}}, "effects": []}
@@ -74,10 +99,8 @@ def _moved(st):
     return json.loads(prompt.split("MOVE=", 1)[1].replace("None", "null").replace("'", '"'))
 
 
-def _pair(st, kw, check_ok: bool, t: float, location=LOCATION):
-    """복원 보고(ok) 뒤 검증을 ok 또는 fail로 보고한다."""
-    assert _labels(st) == ["workspace-restore"], _labels(st)
-    st = runtime.report(st["tasks"][0]["instance"], "ok", location, **{**kw, "now": t})
+def _pair(st, kw, check_ok: bool, t: float):
+    """엔진이 복원한 뒤 선 검증 단계를 ok 또는 fail로 보고한다."""
     assert _labels(st) == ["workspace-restore-check"], _labels(st)
     return runtime.report(st["tasks"][0]["instance"], "ok" if check_ok else "fail",
                           {} if check_ok else {"reason": "verify-location exit 2"},
@@ -92,12 +115,12 @@ def _three_failed_pairs(kw):
 
 
 def test_a_pair_that_passes_after_failures_continues_the_round(kw):
-    st = _start(kw)
+    st = _start(kw, (LOCATION, LOCATION, LAST))
     st = _pair(st, kw, False, T0 + 10)
     st = _pair(st, kw, False, T0 + 20)
     assert st["status"] == "running" and not st.get("asks")
-    # 마지막 시도만 다른 값을 보고한다 — bind된 값이 마지막 시도의 것이어야 한다.
-    st = _pair(st, kw, True, T0 + 30, LAST)
+    # 마지막 시도만 다른 값을 낸다 — bind된 값이 마지막 시도의 것이어야 한다.
+    st = _pair(st, kw, True, T0 + 30)
     assert _labels(st) == ["after-restore"], _labels(st)
     assert _moved(st) == LAST
 
@@ -124,7 +147,8 @@ def test_retry_restore_runs_the_pair_again_and_continues_when_it_passes(kw):
     runtime.report(st["tasks"][0]["instance"], "ok", {"brief": BRIEF}, **kw)
     runtime.approve(None, decision="retry-restore", reason="도구를 고쳤다", **kw)
     st = runtime.status(**kw)
-    assert st["status"] == "running" and _labels(st) == ["workspace-restore"]
+    # retry-restore는 쌍을 다시 돈다: 엔진이 복원을 실행하고 검증 단계가 선다.
+    assert st["status"] == "running" and _labels(st) == ["workspace-restore-check"]
     st = _pair(st, kw, True, T0 + 100)
     assert _labels(st) == ["after-restore"] and _moved(st) == LOCATION
 
@@ -163,10 +187,11 @@ def test_the_check_has_a_done_when():
     assert check.get("done_when"), "done_when is missing for the check"
 
 
-def _start_with_check(kw):
+def _start_with_check(kw, locations=(LOCATION,)):
     """_start와 같되 검증 노드의 verify를 남긴다 — 검증이 받는 env를 잰다."""
     doc = _doc()
     doc.pop("spec", None)
+    _stub_restore(doc, Path(kw["cwd"]), locations)
     doc["nodes"]["after-restore"] = {"title": "after", "prompt": "MOVE=${data.workspace_move}",
                                      "done_when": "x", "returns": {"ok": {}}, "effects": []}
     doc["body"] = [{"call": "workspace-restore-attempts", "bind": "workspace_move"},
@@ -185,9 +210,9 @@ def test_the_check_reads_the_location_this_attempt_restored(kw):
     저장된 작업 위치가 있으면 복원은 그 위치를 보고하는데, 검증이 호출 뒤의 bind를
     기다리면 null과 저장 위치를 비교해 세 번 모두 실패한다. 검증하는 동안
     workspace_move는 아직 바뀌지 않는다 — 통과한 값만 호출부가 옮긴다."""
-    st = _start_with_check(kw)
-    seen = []
     first = {**LOCATION, "worktree": "/wt/first"}
+    st = _start_with_check(kw, (first, LAST))
+    seen = []
 
     def runner(command, cwd, env, timeout):
         attempt = json.loads(env["CFLOW_DATA_WORKSPACE_RESTORE"])
@@ -197,7 +222,6 @@ def test_the_check_reads_the_location_this_attempt_restored(kw):
 
     # 둘째 시도가 앞 시도의 bind 값이 아니라 자기 복원값을 읽는지도 본다.
     for reported in (first, LAST):
-        st = runtime.report(st["tasks"][0]["instance"], "ok", reported, **kw)
         assert _labels(st) == ["workspace-restore-check"], _labels(st)
         check = st["tasks"][0]["instance"]
         runtime.report(check, "ok", {}, verify_runner=runner, **kw)
@@ -218,8 +242,8 @@ def test_a_restore_that_never_passes_leaves_workspace_move_as_it_was(kw):
     workspace_move는 시작 값 그대로이고, to-settle 뒤에는 호출부의 bind가 프로시저의
     fail 결과를 쓴다 — 어느 쪽에서도 검증에 실패한 위치가 작업 위치로 읽히지 않는다."""
     from claude_launcher.cflow2.store import RunStore
-    st = _start_with_check(kw)
     bad = {**LOCATION, "worktree": "/wt/unverified"}
+    st = _start_with_check(kw, (bad,))
 
     def data():
         return json.loads(RunStore(kw["cwd"], kw["scope"]).state_path.read_text(encoding="utf-8"))["data"]
@@ -228,7 +252,7 @@ def test_a_restore_that_never_passes_leaves_workspace_move_as_it_was(kw):
         return 1, "error: run data does not match the saved work location", False
 
     for _ in range(3):
-        st = runtime.report(st["tasks"][0]["instance"], "ok", bad, **kw)
+        assert _labels(st) == ["workspace-restore-check"], _labels(st)
         check = st["tasks"][0]["instance"]
         runtime.report(check, "ok", {}, verify_runner=runner, **kw)
         runtime.verify_join(30)  # verify는 백그라운드 스레드에서 돈다

@@ -357,15 +357,15 @@ def test_the_split_chain_resolves_the_join_value(tmp_path):
     value = {k: plan[k] for k in ("branch", "base", "base_hash", "worktree",
                                   "shared", "mode")}
     st = runtime.report(task["instance"], "ok", value, **kw)
-    [task] = st["tasks"]
-    assert task["label"].endswith("branch-setup")
-    st = runtime.report(task["instance"], "ok", value, **kw)
+    # branch-setup은 engine 태스크다(claunch-u7zh7): 경로 노드 결과를 값으로
+    # 합쳐 에이전트 보고 없이 끝나고 다음 노드가 바로 선다.
     [task] = st["tasks"]
     assert task["label"].endswith("after")
     assert "branch=w1-x" in task["prompt"]
     from claude_launcher.cflow2 import store
     persisted = store.RunStore(kw["cwd"], kw["scope"]).load_state()
-    assert persisted["result"]["branch-setup"] == {"outcome": "ok", "value": value}
+    assert persisted["result"]["branch-setup"] == {
+        "outcome": "ok", "value": {**value, "covers": None}}
 
 
 # -- the move the activate verify asks for (E) ---------------------------------

@@ -1,6 +1,7 @@
 """Exercise the real workspace decision routes in the v2 worker graph."""
 
 import json
+import sys
 from pathlib import Path
 
 import yaml
@@ -278,9 +279,9 @@ def test_restore_must_pass_verification_before_workspace(tmp_path):
                                                resolve_include=layers.resolver()), {})
     kw = {"cwd": str(tmp_path), "scope": "p", "now": 1.0}
     state = runtime.start(chart, caps={}, **kw)
-    empty = {key: None for key in ("worktree", "repository", "branch", "base", "base_hash",
-                                    "board_cwd", "run_cwd")}
-    state = runtime.report(state["tasks"][0]["instance"], "ok", empty, **kw)
+    # workspace-restore는 engine 태스크다(claunch-u7zh7): 엔진이 복원을 실행하고
+    # 바로 검증 단계가 선다(격리된 테스트 홈에는 저장된 위치가 없어 null 복원).
+    assert state["tasks"][0]["label"].endswith("workspace-restore-check")
     check = state["tasks"][0]["instance"]
     runtime.report(check, "ok", {}, verify_runner=lambda *args: (1, "mismatch"), **kw)
     runtime.verify_join(30)
@@ -297,17 +298,21 @@ def test_stack_only_restores_location_before_selecting_work(tmp_path):
     doc = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=frontend._Loader)
     doc["body"] = [n for n in doc["procedures"]["worker-round"]["body"]
                    if isinstance(n, dict) and n.get("id") == "round-start"][0]["cond"][0]["then"]
+    selected = str(tmp_path / "selected")
+    move = {"worktree": selected, "repository": str(tmp_path), "branch": "s-feature",
+            "base": "main", "base_hash": "a" * 40,
+            "board_cwd": str(tmp_path), "run_cwd": str(tmp_path)}
+    # workspace-restore는 engine 태스크다(claunch-u7zh7): 명령이 낼 값을 스텁으로 준다.
+    script = tmp_path / "loc.py"
+    script.write_text(f"import json\nprint({json.dumps(move)!r})\n", encoding="utf-8")
+    doc["nodes"]["workspace-restore"]["do"][0]["run"]["cmd"] = [
+        f"'{Path(sys.executable).as_posix()}'", f"'{script.as_posix()}'"]
     doc.pop("spec", None)
     chart = inputs.apply(frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                                resolve_include=layers.resolver()), {})
     kw = {"cwd": str(tmp_path), "scope": "p", "now": 1.0}
     state = runtime.start(chart, caps={}, **kw)
-    selected = str(tmp_path / "selected")
-    move = {"worktree": selected, "repository": str(tmp_path), "branch": "s-feature",
-            "base": "main", "base_hash": "a" * 40,
-            "board_cwd": str(tmp_path), "run_cwd": str(tmp_path)}
-    assert state["tasks"][0]["label"].endswith("workspace-restore")
-    state = runtime.report(state["tasks"][0]["instance"], "ok", move, **kw)
+    assert state["tasks"][0]["label"].endswith("workspace-restore-check")
     runtime.report(state["tasks"][0]["instance"], "ok", {},
                    verify_runner=lambda *args: (0, "verified"), **kw)
     runtime.verify_join(30)
