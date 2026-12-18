@@ -366,6 +366,9 @@ const HEADER_VERBS = {
   "term-resume": (name, host, btn) =>
     host === "canvas" ? respawnSession(name) : resumeAttachedSession(name, btn),
   "term-pin": (name) => toggleSessionPin(name),
+  // The terminal's tool-call pulse effect (claunch-01zv7): one viewer toggle
+  // for the whole page, so both hosts flip the same remembered choice.
+  "term-fx": () => toggleTermFx(),
   // The session screen copies what its title shows, as it always has; a
   // tile copies its own session's name.
   "term-title": (name, host) => copyTermTitle(host === "canvas" ? name : undefined),
@@ -23625,6 +23628,11 @@ $("term-kill").addEventListener("click", () => runHeaderVerb("term-kill", curren
 if ($("term-pin")) {
   $("term-pin").addEventListener("click", () => runHeaderVerb("term-pin", currentName));
 }
+// The tool-call pulse toggle (claunch-01zv7). Guarded like the pin chip: the
+// harnesses that slice this region build a header without the chip.
+if ($("term-fx")) {
+  $("term-fx").addEventListener("click", () => runHeaderVerb("term-fx", currentName));
+}
 
 /* Pause: the same ending as kill, filed as a pause. No wind-down and no
    two-step — a pause is what somebody reaches for when a session is looping
@@ -25160,6 +25168,9 @@ function syncTermLife({ exited, paused, held, failed, archived }, find = $) {
    on whether the tile is the one being read. The answer says whether what
    was painted changed the bar's height, so the tile refits its grid. */
 function paintHeaderState(name, status, find = $, host = "session", opts = null) {
+  // A tile's header copy is made by canvas-page.js after boot, so its fx
+  // toggle (a page-wide choice) is lit here, with the rest of the state.
+  if (typeof termFxSyncButtons === "function") termFxSyncButtons();
   const badge = find("term-status");
   // Every session is archivable — a live one is ended by the press (see
   // archiveSession). An archived record keeps resume while archive itself
@@ -29315,14 +29326,22 @@ function renderTermWindow(v) {
   termWindowView = v;
   const rows = termWindowRows(v);
   const kwRow = typeof termKeepwarmRow === "function" ? termKeepwarmRow(v, Date.now() / 1000) : null;
-  const show = (rows.length > 0 || !!kwRow) && currentPage === "terminal" && !!currentName;
-  const sig = show ? rows.map((r) => r.kind).concat(kwRow ? ["kw"] : []).join(",") : "hidden";
+  // The pulse line (claunch-01zv7) keeps the strip up on its own while the
+  // header's fx toggle is on; guarded so a check that slices this function
+  // without the fx code still renders the strip the old way.
+  const fxOn = typeof termFxWanted === "function" && termFxWanted();
+  const show = (rows.length > 0 || !!kwRow || fxOn) && currentPage === "terminal" && !!currentName;
+  const sigParts = rows.map((r) => r.kind);
+  if (kwRow) sigParts.push("kw");
+  if (fxOn) sigParts.push("fx");
+  const sig = show ? sigParts.join(",") : "hidden";
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
   if (!show) {
     if (globalThis.StatusRow && typeof StatusRow.hide === "function") StatusRow.hide(box);
     else box.classList.add("hidden");
     box.innerHTML = "";
+    if (typeof termFxPause === "function") termFxPause();
     if (termWindowTick) { clearInterval(termWindowTick); termWindowTick = null; }
     if (changed) refitSoon(60);
     return;
@@ -29336,6 +29355,7 @@ function renderTermWindow(v) {
     box.classList.remove("hidden");
   }
   box.innerHTML = "";
+  if (fxOn && typeof termFxLine === "function") box.appendChild(termFxLine());
   for (const r of rows) {
     // The row is the link to the Window page; the verdict buttons sit beside
     // it, not inside it (a button inside a button is not clickable).
@@ -29372,6 +29392,8 @@ function renderTermWindow(v) {
   if (rows.length) box.appendChild(el("div", "tw-load", termWindowLoad(v)));
   if (kwRow) box.appendChild(keepwarmLine(kwRow, currentName, Date.now() / 1000));
   box.classList.remove("hidden");
+  if (fxOn && typeof termFxKick === "function") termFxKick();
+  else if (typeof termFxPause === "function") termFxPause();
   if (!termWindowTick) {
     termWindowTick = setInterval(() => renderTermWindow(termWindowView), 1000);
   }
@@ -29392,6 +29414,139 @@ async function refreshTermWindow() {
   if (name !== currentName || currentPage !== "terminal") return;
   renderTermWindow(v);
 }
+
+/* ---- tool-call pulse line (#term-fx-line in #term-window, claunch-01zv7) ----
+   The header's fx toggle turns on one extra line inside the measurement
+   window strip: a canvas (term-fx.js) that draws the attached session's tool
+   calls as light. GET /api/sessions/<name>/tool-pulse hands back the call
+   times over the trailing window, and while the line is on screen the page
+   asks it every 400ms, so a call lights a pulse within a fraction of a
+   second. Off (the default), the strip is what it was: only the session's
+   test window rows and the keep-warm line. The canvas element is kept across
+   the strip's 1s repaint (termFxLine moves the same node in), so the
+   animation and its bitmap survive; leaving the terminal or turning the
+   toggle off pauses both the animation and the poll. */
+const TERM_FX_KEY = "claunch.termFx";
+const TERM_FX_POLL_MS = 400;
+const TERM_FX_WINDOW_S = 30;
+let termFxOn = false;
+try { termFxOn = localStorage.getItem(TERM_FX_KEY) === "1"; } catch { termFxOn = false; }
+let termFxLineEl = null;
+let termFxCanvas = null;
+let termFxStats = null;
+let termFxController = null;
+let termFxPollTimer = null;
+let termFxPollBusy = false;
+let termFxGone = false;          // older daemon: no tool-pulse route
+let termFxSession = null;        // the session the controller was last fed for
+
+function termFxWanted() {
+  return termFxOn && currentPage === "terminal" && !!currentName;
+}
+
+function termFxSyncButtons() {
+  const on = termFxOn;
+  let buttons = [];
+  try { buttons = [...document.querySelectorAll('#term-fx, [data-sh="term-fx"]')]; }
+  catch { buttons = []; }
+  for (const btn of buttons) {
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.classList.toggle("fx-on", on);
+    btn.title = on
+      ? "tool-call pulse effect on the term-window line: on (click to turn off)"
+      : "tool-call pulse effect on the term-window line: off (click to turn on)";
+  }
+}
+
+/* The one persistent canvas line. renderTermWindow moves it into #term-window
+   on every paint instead of rebuilding it, so the animation keeps running. */
+function termFxLine() {
+  if (!termFxLineEl) {
+    const line = el("div", "tw-fx-line");
+    line.id = "term-fx-line";
+    termFxCanvas = el("canvas", "tw-fx-canvas");
+    termFxCanvas.id = "term-fx-canvas";
+    termFxCanvas.setAttribute("aria-hidden", "true");
+    termFxStats = el("span", "tw-fx-stats");
+    termFxStats.id = "term-fx-stats";
+    termFxStats.title =
+      "tool calls over the last 30 seconds, and the current chain of back-to-back calls";
+    line.appendChild(termFxCanvas);
+    line.appendChild(termFxStats);
+    termFxLineEl = line;
+  }
+  return termFxLineEl;
+}
+
+function termFxControllerFor() {
+  if (!globalThis.TermFx) return null;
+  if (!termFxController) {
+    termFxController = globalThis.TermFx.create({
+      canvas: termFxCanvas, stats: termFxStats,
+    });
+  }
+  return termFxController;
+}
+
+/* Flip the effect on or off, remember the choice per browser, and repaint
+   the strip with or without the line. */
+function toggleTermFx() {
+  termFxOn = !termFxOn;
+  try { localStorage.setItem(TERM_FX_KEY, termFxOn ? "1" : "0"); } catch { /* private mode */ }
+  termFxSyncButtons();
+  if (!termFxOn) termFxPause();
+  renderTermWindow(termWindowView);
+  if (termFxWanted()) termFxKick();
+}
+
+/* Run the animation while the line is on screen: called by renderTermWindow
+   after it placed the line, and by the toggle. */
+function termFxKick() {
+  if (!termFxWanted() || !termFxLineEl) { termFxPause(); return; }
+  if (termFxSession !== currentName) {
+    termFxSession = currentName;
+    if (termFxController) termFxController.reset();
+    termFxGone = false;
+  }
+  const ctl = termFxControllerFor();
+  if (ctl) ctl.setRunning(true);
+  if (!termFxGone && !termFxPollTimer) {
+    termFxPollTimer = setInterval(termFxTick, TERM_FX_POLL_MS);
+    termFxTick();
+  }
+}
+
+/* Stop the animation and the poll: the strip hides, or the toggle goes off. */
+function termFxPause() {
+  if (termFxPollTimer) { clearInterval(termFxPollTimer); termFxPollTimer = null; }
+  if (termFxController) termFxController.setRunning(false);
+}
+
+async function termFxTick() {
+  if (!termFxWanted() || termFxGone) { termFxPause(); return; }
+  if (typeof document !== "undefined" && document.hidden === true) return;
+  if (termFxPollBusy) return;
+  const name = currentName;
+  termFxPollBusy = true;
+  try {
+    const resp = await api(
+      `/api/sessions/${encodeURIComponent(name)}/tool-pulse?window=${TERM_FX_WINDOW_S}`);
+    if (resp.status === 404) { termFxGone = true; termFxPause(); return; }
+    if (!resp.ok) return;
+    const doc = await resp.json();
+    if (name !== currentName || !termFxWanted()) return;
+    const ctl = termFxControllerFor();
+    if (!ctl) return;
+    if (doc && doc.available === false) ctl.markUnavailable();
+    else ctl.feed((doc && doc.times) || [], (doc && doc.now) || Date.now() / 1000);
+  } catch {
+    /* offline: the health poll owns saying so; the line keeps its last state */
+  } finally {
+    termFxPollBusy = false;
+  }
+}
+
+termFxSyncButtons();
 
 /* ---- remote terminal line (#term-remote, claunch-supqt) ----
    A session's requests for a remote terminal (daemon/terminal_hub.py,

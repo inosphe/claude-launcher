@@ -51,7 +51,7 @@ globalThis.Toolbar = (() => {
   // control never pushes a named one out of its place. The title never
   // moves; `details` floats in its own lane and only iconifies.
   const MINIMIZE_ORDER = [
-    "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro",
+    "term-goto", "term-pin", "term-fx", "term-fork", "term-merge", "term-reparent", "term-retro",
     "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
     "term-conn",
     "term-zoom", "term-view", "term-life",
@@ -118,7 +118,7 @@ globalThis.Toolbar = (() => {
     "term-kill": "×", "term-archive": "▣",
     // The pane buttons are the pane list's sources and never on the row
     // (claunch-u7mcb.6); the one panes button is the row's.
-    "term-reviewreq": "⚖", "term-retro": "⟲", "term-procsbtn": "⚙", "term-landingqbtn": "⌛", "term-size": "⤢", "term-details": "ⓘ", "term-defupdate": "⇧", "term-panesbtn": "▦",
+    "term-reviewreq": "⚖", "term-retro": "⟲", "term-procsbtn": "⚙", "term-landingqbtn": "⌛", "term-size": "⤢", "term-details": "ⓘ", "term-defupdate": "⇧", "term-panesbtn": "▦", "term-fx": "✦",
     "term-zoom-level": "A",
     // Already one character: described like the rest, but no glyph -- the
     // fixed glyph width would make them wider, not narrower.

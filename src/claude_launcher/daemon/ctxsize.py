@@ -978,6 +978,28 @@ def count_tool_calls(times: Optional[List[float]],
     return sum(1 for t in times if at - t <= TOOL_WINDOW)
 
 
+#: Default seconds of tool-call times :func:`tool_pulse` returns. The terminal's
+#: pulse line (#term-fx-line, claunch-01zv7) polls it a few times a second and
+#: only draws the last half minute.
+TOOL_PULSE_WINDOW = 30.0
+
+
+def tool_pulse(times: Optional[List[float]], now: Optional[float] = None,
+               window: float = TOOL_PULSE_WINDOW) -> List[float]:
+    """The tool-call times within ``window`` seconds of ``now``, oldest first.
+
+    ``times`` is what :func:`tool_times_for_session` keeps (newest first, the
+    last :data:`TOOL_WINDOW` seconds). ``[]`` when there is no reading at all;
+    the caller reports whether ``times`` was ``None`` (unknown) separately, so
+    "no transcript" never reads as "no calls".
+    """
+    if not times:
+        return []
+    at = time.time() if now is None else now
+    floor = at - max(0.0, float(window))
+    return sorted(t for t in times if floor <= t <= at)
+
+
 def _utf16_units(text: str) -> List[int]:
     data = str(text).encode("utf-16-le", "surrogatepass")
     return [int.from_bytes(data[i:i + 2], "little") for i in range(0, len(data), 2)]

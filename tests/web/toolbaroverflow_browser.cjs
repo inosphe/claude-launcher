@@ -305,7 +305,7 @@ const header = headerMarkup(html);
     // (user decision line-width ④), checked on its own below
     // (claunch-mlarx.1.3).
     const ORDER = [
-      "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro",
+      "term-goto", "term-pin", "term-fx", "term-fork", "term-merge", "term-reparent", "term-retro",
       "term-landing",
       "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
       "term-conn",

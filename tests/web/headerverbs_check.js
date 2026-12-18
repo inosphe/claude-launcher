@@ -28,7 +28,7 @@ function check(label, ok, detail) {
 
 const VERBS = [
   "term-kill", "term-idle-hold", "term-pause", "term-archive", "term-resume",
-  "term-pin", "term-title", "term-details", "term-goto", "term-fork",
+  "term-pin", "term-fx", "term-title", "term-details", "term-goto", "term-fork",
   "term-merge", "term-reviewreq", "term-retro", "term-observer", "term-webdebug",
   // the viewer's controls that act the same on both hosts (claunch-1ltfz.3)
   "term-zoom-out", "term-zoom-in", "term-zoom-level",
@@ -52,7 +52,8 @@ const stubs = {
   killSession: rec("killSession"), holdSession: rec("holdSession"),
   pauseSession: rec("pauseSession"), archiveSession: rec("archiveSession"),
   respawnSession: rec("respawnSession"), resumeAttachedSession: rec("resumeAttachedSession"),
-  toggleSessionPin: rec("toggleSessionPin"), copyTermTitle: rec("copyTermTitle"),
+  toggleSessionPin: rec("toggleSessionPin"), toggleTermFx: rec("toggleTermFx"),
+  copyTermTitle: rec("copyTermTitle"),
   openDetail: rec("openDetail"), gotoSessionCardFromHeader: rec("gotoSessionCardFromHeader"),
   openQuickForkModal: rec("openQuickForkModal"), requestHandoff: rec("requestHandoff"),
   requestSessionReview: rec("requestSessionReview"), sendRetrospective: rec("sendRetrospective"),
@@ -96,6 +97,8 @@ const EXPECT = {
   "term-archive": { session: ["archiveSession", "name"], canvas: ["archiveSession", "name"] },
   "term-resume": { session: ["resumeAttachedSession", "name"], canvas: ["respawnSession", "name"] },
   "term-pin": { session: ["toggleSessionPin", "name"], canvas: ["toggleSessionPin", "name"] },
+  // the tool-call pulse line (claunch-01zv7): one toggle for the whole page
+  "term-fx": { session: ["toggleTermFx", undefined], canvas: ["toggleTermFx", undefined] },
   "term-title": { session: ["copyTermTitle", undefined], canvas: ["copyTermTitle", "name"] },
   "term-details": { session: ["openDetail", "name"], canvas: ["openDetail", "name"] },
   "term-goto": { session: ["gotoSessionCardFromHeader", undefined], canvas: ["gotoSessionCardFromHeader", "name"] },
@@ -176,7 +179,7 @@ for (const id of VERBS.filter((v) => !v.startsWith("term-zoom-") && !PAINTER_WIR
 // The tile routes the same fifteen ids to hooks.verb.
 const set = /const TILE_VERBS = new Set\(\[([\s\S]*?)\]\);/.exec(canvas);
 const tileIds = set ? set[1].match(/"term-[a-z-]+"/g).map((s) => s.slice(1, -1)).sort() : [];
-check("canvas tile: TILE_VERBS is the same twenty-six ids",
+check("canvas tile: TILE_VERBS is the same ids as VERBS",
       JSON.stringify(tileIds) === JSON.stringify(VERBS.slice().sort()), tileIds);
 check("canvas tile: a verb press calls hooks.verb with the tile's session",
       /hooks\.verb\(name, sessionName, el\)/.test(canvas));

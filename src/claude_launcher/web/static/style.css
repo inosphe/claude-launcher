@@ -3253,6 +3253,11 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 .term-btn.split-btn[aria-pressed="true"] {
   box-shadow: inset 0 -2px #58a6ff;
 }
+/* The tool-call pulse toggle (claunch-01zv7): lit while the line is on. A
+   class rule, so a canvas tile's header copy is lit the same way. */
+.term-btn.fx-on {
+  background: #10203a; color: #79c0ff; border-color: #1f6feb;
+}
 /* The session wrote in a thread since this browser last showed them. */
 #term-threadsbtn.has-news { border-color: #d29922; color: #e3b341; }
 #term-threadsbtn.has-news::after { content: " ●"; color: #d29922; }
@@ -3909,6 +3914,22 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 #term-window .tw-skip { color: #3fb950; }
 #term-window .tw-reject { color: #f85149; }
 #term-window .tw-error { color: #f85149; padding: 0 14px 3px; font-size: 11px; }
+/* The tool-call pulse line (claunch-01zv7): one canvas row inside the
+   measurement window strip, drawn by term-fx.js while the header's fx toggle
+   is on. It keeps its own dark band so the motion-blur trails fade into the
+   strip's colour, with the rate reading at the right. */
+#term-window .tw-fx-line {
+  display: flex; align-items: center; gap: 8px;
+  padding: 2px 14px 2px 0; background: #0c1a2b;
+}
+#term-window .tw-fx-canvas {
+  flex: 1; min-width: 0; height: 20px; display: block;
+  background: #0c1a2b;
+}
+#term-window .tw-fx-stats {
+  flex: none; color: #a5d6ff; font-size: 11px; font-variant-numeric: tabular-nums;
+  white-space: nowrap; min-width: 84px; text-align: right;
+}
 /* The session's timer line (claunch-7dzae): one chip per countdown, the
    part already elapsed drawn as a fill behind the text (--tt-pct). Neutral
    grey: a timer is ordinary waiting. A held pick is blue (something is

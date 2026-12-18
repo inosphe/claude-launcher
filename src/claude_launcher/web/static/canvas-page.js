@@ -899,7 +899,7 @@ globalThis.CanvasPage = (() => {
      functions the session screen runs on its session (claunch-1ltfz.1). */
   const TILE_VERBS = new Set([
     "term-kill", "term-idle-hold", "term-pause", "term-archive", "term-resume",
-    "term-pin", "term-title", "term-details", "term-goto", "term-fork",
+    "term-pin", "term-fx", "term-title", "term-details", "term-goto", "term-fork",
     "term-merge", "term-reviewreq", "term-retro", "term-observer", "term-webdebug",
     // The viewer's controls that act the same on both hosts (claunch-1ltfz.3):
     // the page's one text size, and the procs and landing lines' fold.

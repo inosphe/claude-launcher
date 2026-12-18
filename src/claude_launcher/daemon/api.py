@@ -2393,6 +2393,10 @@ def build_app(
     r.add_post("/api/sessions/{name}/window-keepwarm", h_session_window_keepwarm)
     r.add_post("/api/sessions/{name}/keepwarm-timer", h_session_keepwarm_timer)
     r.add_get("/api/sessions/{name}/timers", h_session_timers)
+    # The terminal's tool-call pulse line (#term-fx-line, claunch-01zv7): the
+    # session's tool-call times over a short trailing window, polled a few
+    # times a second while the effect is on.
+    r.add_get("/api/sessions/{name}/tool-pulse", h_session_tool_pulse)
     # Creating the one kind the API owns: a report timer the agent set for
     # itself (daemon/agent_timers.py). The GET above reads every source.
     r.add_post("/api/sessions/{name}/timers", h_session_timer_add)
@@ -22294,6 +22298,39 @@ async def h_session_timers(request: web.Request) -> web.Response:
     data = await asyncio.to_thread(
         session_timers.collect, session.sdef.name, _session_cwd(session), app=request.app)
     return json_response(data)
+
+
+async def h_session_tool_pulse(request: web.Request) -> web.Response:
+    """The session's tool-call times over a short trailing window.
+
+    The terminal's tool-call pulse line (#term-fx-line, claunch-01zv7) polls
+    this a few times a second while the effect is on: each call the times
+    show by way of its timestamp lights a pulse, and the count over the
+    window sets the speed. ``times`` are epoch seconds, oldest first, from
+    the same incremental transcript reading the rail grades a busy dot with
+    (:func:`ctxsize.tool_times_for_session`). ``available`` is false when
+    there is no transcript to read; an older daemon has no such route and
+    answers 404, which the page treats as "no effect for this daemon".
+    """
+    session = _session(request)
+    raw = request.query.get("window", "")
+    try:
+        window = ctxsize.TOOL_PULSE_WINDOW if raw == "" else float(raw)
+    except (TypeError, ValueError):
+        return json_error(400, "'window' must be a number of seconds")
+    if not (0 < window <= ctxsize.TOOL_WINDOW):
+        return json_error(
+            400, f"'window' must be greater than 0 and at most {int(ctxsize.TOOL_WINDOW)}")
+    sdef = getattr(session, "sdef", None)
+    times = await asyncio.to_thread(ctxsize.tool_times_for_session, sdef)
+    now = time.time()
+    return json_response({
+        "session": session.sdef.name,
+        "available": times is not None,
+        "window": window,
+        "now": now,
+        "times": ctxsize.tool_pulse(times, now=now, window=window),
+    })
 
 
 async def h_session_timer_add(request: web.Request) -> web.Response:

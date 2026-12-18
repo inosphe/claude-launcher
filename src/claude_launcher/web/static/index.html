@@ -725,6 +725,14 @@
       <button id="term-pin" class="term-btn pin-chip" type="button"
               aria-pressed="false"
               title="pin this session as a tab">📌</button>
+      <!-- The terminal's tool-call pulse effect (claunch-01zv7): a viewer
+           toggle. While on, #term-window carries one canvas line that draws
+           the attached session's tool calls as light, the stream's speed
+           following the call rate (term-fx.js, renderTermWindow in app.js).
+           Remembered per browser; off by default. Owned by toggleTermFx(). -->
+      <button id="term-fx" class="term-btn fx-chip" type="button"
+              aria-pressed="false"
+              title="tool-call pulse effect on the term-window line: off">fx</button>
       <span id="term-status" class="badge"></span>
       <!-- This session's aggregated throughput and state moved from the
            header into the PTY overlay (#term-tps-overlay), where the badge
@@ -2533,6 +2541,7 @@
 <script src="static/profile-usage.js"></script>
 <script src="static/sysperf-page.js"></script>
 <script src="static/status-line.js"></script>
+<script src="static/term-fx.js"></script>
 <script src="static/render-meter.js"></script>
 <script src="static/p2p.js"></script>
 <script src="static/float-pool.js"></script>

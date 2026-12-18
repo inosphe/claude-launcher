@@ -1247,6 +1247,76 @@ def test_attach_carries_tool_calls_only_when_known(home, tmp_path):
     assert "tool_calls" not in ctxsize.attach(Fake(bare))
 
 
+# --------------------------------------------------------------------------- #
+# tool pulse: the tool-call times over a short trailing window (claunch-01zv7)
+# --------------------------------------------------------------------------- #
+def test_tool_pulse_keeps_the_window_oldest_first():
+    now = 1000.0
+    times = [now - 90, now - 5, now - 40, now - 1, now - 20]
+    assert ctxsize.tool_pulse(times, now=now, window=30) == [
+        now - 20, now - 5, now - 1]
+    assert ctxsize.tool_pulse([], now=now, window=30) == []
+    assert ctxsize.tool_pulse(None, now=now, window=30) == []
+    # A call stamped ahead of `now` is not yet in the window.
+    assert ctxsize.tool_pulse([now + 5, now - 10], now=now) == [now - 10]
+
+
+def test_session_tool_pulse_api(home, tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    times = [time.time() - 90, time.time() - 4, time.time() - 1]
+
+    def fake_times(sdef):
+        return list(times) if sdef.name == "a" else None
+
+    monkeypatch.setattr(ctxsize, "tool_times_for_session", fake_times)
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        known = {
+            "a": SimpleNamespace(sdef=SimpleNamespace(name="a", cwd=str(tmp_path))),
+            "b": SimpleNamespace(sdef=SimpleNamespace(name="b", cwd=str(tmp_path))),
+        }
+        real_get = manager.get
+        manager.get = lambda name: known[name] if name in known else real_get(name)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        headers = {"Authorization": "Bearer secret"}
+        try:
+            assert (await client.get("/api/sessions/a/tool-pulse")).status == 401
+            resp = await client.get("/api/sessions/a/tool-pulse?window=30",
+                                    headers=headers)
+            assert resp.status == 200
+            body = await resp.json()
+            assert body["session"] == "a" and body["available"] is True
+            assert len(body["times"]) == 2
+            assert body["times"] == sorted(body["times"])
+            assert all(abs(body["now"] - t) <= 31 for t in body["times"])
+            # No transcript: a reading, just an empty one.
+            resp = await client.get("/api/sessions/b/tool-pulse", headers=headers)
+            body = await resp.json()
+            assert body["available"] is False and body["times"] == []
+            # Bad window values are refused.
+            for bad in ("soon", "0", "9999"):
+                assert (await client.get(
+                    f"/api/sessions/a/tool-pulse?window={bad}",
+                    headers=headers)).status == 400
+            missing = await client.get("/api/sessions/zz/tool-pulse", headers=headers)
+            assert missing.status == 400
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_an_append_is_read_from_where_the_last_read_stopped(home, tmp_path, monkeypatch):
     """A transcript that only grew costs the appended lines, not the tail
     again (claunch-0ephi.22): a session that keeps writing used to have up to
