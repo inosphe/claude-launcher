@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import logging
 import re
 import threading
 import time
@@ -59,6 +60,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import planner_http
 from .thread_cards import EMBED_EXCERPT, CardKind, EmbedError, ReadContext, register
+
+log = logging.getLogger("claunch.thread_cards_gds6")
 
 SYNTAX = "gds6:<ws>/<run>/<key>"
 _SEG = r"[A-Za-z0-9_.:\-]{1,120}"
@@ -166,7 +169,10 @@ class ServerTable:
     def _refresh(self) -> None:
         try:
             table = self._build()
-        except Exception:  # noqa: BLE001 -- keep the old table
+        except Exception as exc:  # noqa: BLE001 -- keep the old table
+            # One line per failed build (claunch-5ms4g): a build runs at most
+            # once per TTL, or once per cold lookup, so this cannot spam.
+            log.warning("gds6 card server table: build failed: %s", exc)
             table = None
         with self._lock:
             if table is not None:
@@ -179,8 +185,23 @@ class ServerTable:
             stale = self._table is None or self._clock() - self._at > self._ttl
             if not stale or self._running is not None:
                 return
+            if self._table is None:
+                # A cold lookup waits for THIS build: after a build that
+                # raised, the event is still set from it (claunch-5ms4g).
+                self._ready.clear()
             self._running = threading.Thread(target=self._refresh, name="gds6-card-servers", daemon=True)
             self._running.start()
+
+    def warm(self) -> None:
+        """Start a build now if the table is cold or stale, without waiting
+        for it: the daemon calls this shortly after start (claunch-5ms4g), so
+        the first card posted after a restart finds the table built."""
+        self._kick()
+
+    @property
+    def cold(self) -> bool:
+        """No table has been built yet."""
+        return self._table is None
 
     def lookup(self, ws: str, wait: float = 0.0) -> Tuple[Optional[str], str]:
         """``(server, "")`` or ``(None, why)``."""
@@ -189,7 +210,8 @@ class ServerTable:
             self._ready.wait(wait)
         table = self._table
         if table is None:
-            return None, "gds6 서버 목록(마일스톤 에픽의 planner 블록)을 아직 읽지 못했다"
+            return None, ("gds6 서버 목록(마일스톤 에픽의 planner 블록)을 아직 읽지 못했다: "
+                          "데몬 시작 뒤 첫 읽기가 진행 중이면 잠시 뒤 다시 시도한다")
         servers = table.get(ws) or []
         if not servers:
             return None, f"워크스페이스 {ws!r}를 가리키는 gds6 planner 블록(마일스톤 에픽)이 없다"
@@ -208,6 +230,15 @@ SERVERS = ServerTable(lambda: collect_servers(_board_dirs(), _planners_of))
 
 def server_for(ws: str, wait: float = 0.0) -> Tuple[Optional[str], str]:
     return SERVERS.lookup(ws, wait)
+
+
+def warm() -> bool:
+    """Start building the server table in the background when there is a
+    board to read; False (nothing started) with no registered workspace."""
+    if not _board_dirs():
+        return False
+    SERVERS.warm()
+    return True
 
 
 # -- the calls -------------------------------------------------------------------

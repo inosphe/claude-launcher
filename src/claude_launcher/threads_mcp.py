@@ -99,7 +99,7 @@ from __future__ import annotations
 import urllib.parse
 from pathlib import Path
 
-from . import daemon_client, mcp_rpc, store
+from . import daemon_client, mcp_rpc, store, thread_link_cards
 from .threads import store as thread_store
 from .threads.store import WORK_MAX_ITEMS, WORK_MAX_SESSIONS, WORK_STATES
 from claude_launcher import request_context
@@ -912,8 +912,11 @@ def _write(c, me: str, name: str, args: dict) -> dict:
             tid = str(((opened or {}).get("thread") or {}).get("id") or "")
             if not tid:
                 raise ThreadMcpError("the thread was not opened: the daemon's answer names no thread id")
+        # The daemon may wait for its gds6 server table on the first post
+        # after a restart (claunch-5ms4g): the client waits longer than that.
         res = _masked(c.post(f"/api/threads/{urllib.parse.quote(tid, safe='')}/messages",
-                             {"session": me, "text": args.get("text") or "", "link": link}))
+                             {"session": me, "text": args.get("text") or "", "link": link},
+                             timeout=thread_link_cards.POST_CLIENT_TIMEOUT))
         if opened is not None and isinstance(res, dict):
             res["opened"] = True
         return res

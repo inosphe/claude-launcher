@@ -3356,9 +3356,15 @@ class ThreadStore:
 
     def set_link_state(self, seq: int, state: dict) -> Optional[dict]:
         """Record what the gds6 status read said about link card ``seq``
-        (``data.link_card.state``). The thread's ``updated_at`` is not
-        moved: a status the daemon read is not a message. None when the
-        message is gone or is no link card."""
+        (``data.link_card.state``). None when the message is gone or is no
+        link card.
+
+        The thread's ``updated_at`` moves only when the card's ``status`` or
+        ``gave_up`` changes (claunch-f2vpy): an open pane re-reads a
+        conversation whose ``updated_at`` moved while ``last_seq`` did not
+        (the in-place path of claunch-etw0s), so that is how the badge
+        changes without a reload. That happens once or twice per card; a
+        write that changes nothing the card shows does not move it."""
         with self._write() as db:
             r = db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone()
             if r is None or not r["data"]:
@@ -3367,8 +3373,11 @@ class ThreadStore:
             card = data.get("link_card") if isinstance(data, dict) else None
             if not isinstance(card, dict):
                 return None
+            was = card.get("state") if isinstance(card.get("state"), dict) else {}
             data["link_card"] = {**card, "state": dict(state)}
             db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
+            if (was.get("status"), bool(was.get("gave_up"))) != (state.get("status"), bool(state.get("gave_up"))):
+                db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), r["thread"]))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
 
     def record_delivery(self, owner: str, seq: int, *, resent: bool = False, reverted: bool = False) -> dict:

@@ -82,8 +82,14 @@ class Node {
 }
 
 const host = new Node('div');
+// The daemon records a card's new status in place and moves the thread's
+// updated_at, not its last_seq (claunch-f2vpy): `stamp` and `firstState` are
+// what the fake daemon answers now.
+let stamp = '2026-12-18T10:00:00+00:00';
+let firstState = undefined;
+let rev = 'r1';
 const trow = (id, session) => ({
-  id, session, title: `title ${id}`, status: 'open', updated_at: '2026-12-18T10:00:00+00:00',
+  id, session, title: `title ${id}`, status: 'open', updated_at: stamp,
   last_seq: 4, agent_read: 4, user_read: 4, user_unread: 0, agent_unread: 0,
   open_asks: 0, open_ask_seq: null, open_ask_id: null, messages: 4, excerpt: 'x', last: null,
 });
@@ -114,14 +120,14 @@ const ctx = vm.createContext({
     if (u.startsWith('/api/threads?')) {
       return {ok: true, status: 200, json: async () => ({
         session: 's1', threads: [trow(tid, 's1')], guest_threads: [], asks: [],
-        open: 1, agent_seq: 4, hold: null, rev: 'r1',
+        open: 1, agent_seq: 4, hold: null, rev,
       })};
     }
     return {ok: true, status: 200, json: async () => ({
       thread: trow(tid, 's1'),
       messages: [
         msg(1, 'm-00000021', tid, '리드\n\n' + textForm,
-            {data: {link_card: {...base, lead: '리드', links: [two[0]]}}}),
+            {data: {link_card: {...base, lead: '리드', links: [two[0]], state: firstState}}}),
         msg(2, 'm-00000022', tid, textForm,
             {data: {link_card: {...base, links: two, state: {status: 'answered', answer: {option: 'extend-front-point'}}}}}),
         msg(3, 'm-00000023', tid, textForm,
@@ -198,6 +204,20 @@ const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
   const again = host2.byClass('th-msg').find(b => b.dataset.mid === 'm-00000022').byClass('th-link')[0];
   assert.strictEqual(again.byClass('th-link-open')[0].href, two[1].url, 'the kept address is chosen');
   assert.strictEqual(again.byClass('th-link-addr')[0].value, '1');
+
+  // in place (claunch-f2vpy): the daemon records 'answered' on the first card
+  // and moves updated_at only; the open pane reads the thread again and the
+  // badge changes without a reload.
+  const badge = () => host2.byClass('th-msg').find(b => b.dataset.mid === 'm-00000021')
+    .byClass('th-link')[0].byClass('th-link-state');
+  assert.strictEqual(badge().length, 0, 'a card with no state shows no badge');
+  firstState = {status: 'answered', answer: {option: 'extend-front-point'}};
+  stamp = '2026-12-18T10:05:00+00:00';
+  rev = 'r2';
+  pane.refresh();
+  await settle();
+  assert.strictEqual(badge().length, 1, 'the re-read draws the badge');
+  assert.strictEqual(badge()[0].textContent, '답함: extend-front-point');
 
   console.log('threadslinkcard_check ok');
 })().catch((e) => { console.error(e); process.exit(1); });

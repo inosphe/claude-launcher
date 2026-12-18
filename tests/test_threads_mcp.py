@@ -982,7 +982,7 @@ class WorkClient:
     def __init__(self):
         self.calls = []
 
-    def post(self, path, body):
+    def post(self, path, body, **kw):
         self.calls.append(("POST", path, body))
         if path == "/api/threads":
             return {"thread": {"id": "th-new", "status": "open", "title": body["title"]}}
@@ -1147,3 +1147,20 @@ def test_thread_link_card_opens_a_thread_only_for_a_card_the_store_takes(monkeyp
     tool = next(t for t in threads_mcp.TOOLS if t["name"] == "thread_link_card")
     assert tool["inputSchema"]["required"] == ["workspace", "path", "title"]
     assert "thread_link_card" in threads_mcp.INSTRUCTIONS
+
+
+def test_thread_link_card_waits_longer_than_the_daemons_cold_table_wait(monkeypatch):
+    from claude_launcher import thread_link_cards
+    seen = []
+
+    class Client(WorkClient):
+        def post(self, path, body, **kw):
+            seen.append(kw.get("timeout"))
+            return super().post(path, body)
+
+    monkeypatch.setattr(threads_mcp, "_client", lambda: Client())
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    threads_mcp.call_tool("thread_link_card", {"thread_id": "th-1", "workspace": "ws", "path": LINK_ROUTE,
+                                               "title": "t"})
+    assert seen == [thread_link_cards.POST_CLIENT_TIMEOUT]
+    assert thread_link_cards.POST_CLIENT_TIMEOUT > thread_link_cards.POST_COLD_WAIT

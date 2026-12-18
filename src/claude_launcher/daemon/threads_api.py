@@ -1756,7 +1756,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return store_error(exc)
         if card is None:
             return None
-        server, why = thread_link_cards.server_for(card["workspace"], thread_link_cards.POST_WAIT)
+        server, why = thread_link_cards.server_for(card["workspace"], thread_link_cards.POST_COLD_WAIT)
         if not server:
             return web.json_response(
                 {"error": f"link.workspace {card['workspace']!r} is not a known gds6 planner workspace: {why}"},
