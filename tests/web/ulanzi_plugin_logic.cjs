@@ -218,15 +218,24 @@ async function testApp(home, daemon) {
     const shown = (text) => srv.texts().some((t) => t.cmd === "state" &&
       t.param.statelist[0].textData === text);
     await until(() => shown("◀ Prev\ns8") && shown("Running\n5"), 8000);
+    // one press may arrive as run and keyup both: it acts once
     srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    srv.send({ cmd: "keyup", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
     await until(() => daemon.posts.length === 1);
     assert.deepStrictEqual(daemon.posts[0], { target: "auto", action: "session_prev", args: {} });
+    await sleep(700);
+    assert.strictEqual(daemon.posts.length, 1, "the keyup of the same press is dropped");
+    // a press that arrives as keyup alone (Ulanzi Studio 3.1.9) acts
+    srv.send({ cmd: "keyup", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    await until(() => daemon.posts.length === 2);
+    await sleep(700);
     // nobody took the command: the dashboard is opened in a new tab
     daemon.delivered = false;
     srv.send({ cmd: "run", uuid: `${PFX}.status`, key: "0_1", actionid: "s" });
     const opened = await until(() => srv.texts().find((t) => t.cmd === "openurl"));
     assert.strictEqual(opened.url, `http://127.0.0.1:${daemon.port}/#/`);
     // prev with nobody to take it: an alert, no new tab
+    await sleep(700);
     srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
     await until(() => srv.texts().some((t) => t.cmd === "showAlert"));
   } catch (err) {

@@ -3,8 +3,8 @@
   "Name": "claunch",
   "Description": "claunch daemon status and dashboard control",
   "Category": "claunch",
-  "CategoryIcon": "assets/category.svg",
-  "Icon": "assets/category.svg",
+  "CategoryIcon": "assets/category.png",
+  "Icon": "assets/category.png",
   "Version": "0.1.0",
   "UUID": "com.ulanzi.ulanzistudio.claunch",
   "Type": "JavaScript",
@@ -12,13 +12,13 @@
   "Actions": [
     {
       "Name": "Waiting count",
-      "Icon": "assets/status.svg",
+      "Icon": "assets/status.png",
       "UUID": "com.ulanzi.ulanzistudio.claunch.status",
       "Tooltip": "Shows approvals, QA questions or running sessions; press opens the first one",
       "States": [
         {
           "Name": "Default",
-          "Image": "assets/status.svg"
+          "Image": "assets/status.png"
         }
       ],
       "Controllers": [
@@ -30,13 +30,13 @@
     },
     {
       "Name": "Daemon",
-      "Icon": "assets/daemon.svg",
+      "Icon": "assets/daemon.png",
       "UUID": "com.ulanzi.ulanzistudio.claunch.daemon",
       "Tooltip": "Switches the active claunch daemon",
       "States": [
         {
           "Name": "Default",
-          "Image": "assets/daemon.svg"
+          "Image": "assets/daemon.png"
         }
       ],
       "Controllers": [
@@ -47,13 +47,13 @@
     },
     {
       "Name": "Target browser",
-      "Icon": "assets/browser.svg",
+      "Icon": "assets/browser.png",
       "UUID": "com.ulanzi.ulanzistudio.claunch.browser",
       "Tooltip": "Switches which browser the keys drive (Auto = this PC)",
       "States": [
         {
           "Name": "Default",
-          "Image": "assets/browser.svg"
+          "Image": "assets/browser.png"
         }
       ],
       "Controllers": [
@@ -64,13 +64,13 @@
     },
     {
       "Name": "Previous session",
-      "Icon": "assets/prev.svg",
+      "Icon": "assets/prev.png",
       "UUID": "com.ulanzi.ulanzistudio.claunch.prev",
       "Tooltip": "Opens the previous session in the target browser's recent list",
       "States": [
         {
           "Name": "Default",
-          "Image": "assets/prev.svg"
+          "Image": "assets/prev.png"
         }
       ],
       "Controllers": [
@@ -81,13 +81,13 @@
     },
     {
       "Name": "Next session",
-      "Icon": "assets/next.svg",
+      "Icon": "assets/next.png",
       "UUID": "com.ulanzi.ulanzistudio.claunch.next",
       "Tooltip": "Opens the next session in the target browser's recent list",
       "States": [
         {
           "Name": "Default",
-          "Image": "assets/next.svg"
+          "Image": "assets/next.png"
         }
       ],
       "Controllers": [
@@ -98,13 +98,13 @@
     },
     {
       "Name": "Open pane",
-      "Icon": "assets/pane.svg",
+      "Icon": "assets/pane.png",
       "UUID": "com.ulanzi.ulanzistudio.claunch.pane",
       "Tooltip": "Opens a pane (threads, run, ...) of the session on screen",
       "States": [
         {
           "Name": "Default",
-          "Image": "assets/pane.svg"
+          "Image": "assets/pane.png"
         }
       ],
       "Controllers": [

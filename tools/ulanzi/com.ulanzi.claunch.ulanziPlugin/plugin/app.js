@@ -151,7 +151,19 @@ host.on("clear", (m) => {
   for (const item of m.param || []) contexts.delete(item.context);
   schedule();
 });
-host.on("run", (m) => { run(m.context).catch((err) => host.log(String(err && err.stack || err), "error")); });
+// The SDK's main entry is `run`, but Ulanzi Studio 3.1.9 was seen logging
+// only keydown/keyup for a press. Take whichever of run/keyup comes first
+// and drop the other one of the same press.
+const PRESS_MS = 600;
+const lastPress = new Map();
+function press(m) {
+  const now = Date.now();
+  if (now - (lastPress.get(m.context) || 0) < PRESS_MS) return;
+  lastPress.set(m.context, now);
+  run(m.context).catch((err) => host.log(String(err && err.stack || err), "error"));
+}
+host.on("run", press);
+host.on("keyup", press);
 host.on("didReceiveGlobalSettings", (m) => {
   const s = (m && (m.settings || m.param)) || {};
   if (typeof s.daemon === "string" && s.daemon) prefs.daemon = s.daemon;
