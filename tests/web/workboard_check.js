@@ -602,4 +602,10 @@ const createdFavNode = page.layoutRow(createdFavRow)
 assert.strictEqual(createdFavNode.event.favorite, true);
 assert.strictEqual(page.nodeClass(createdFavNode.event, false).includes('favorite'), true);
 
+// ---- one factory, many views: the session work pane makes its own instance ---
+assert.strictEqual(typeof page.create, 'function');
+const panePage = page.create({ pane: true, session: 's1' });
+assert.strictEqual(panePage.layoutRow(relRow).columns, page.layoutRow(relRow).columns);
+assert.strictEqual(typeof panePage.arrangeGroups, 'function');
+
 console.log('workboard_check: ok');

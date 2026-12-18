@@ -441,7 +441,8 @@ const HEADER_PANES = {
   "term-chartbtn": "chart", "term-rebrief": "packs", "term-subprocbtn": "subprocs",
   "term-clibtn": "cli", "term-vmbtn": "vm", "term-wrapupbtn": "wrapup",
   "term-planbtn": "plan", "term-chatbtn": "chat", "term-qabtn": "qa",
-  "term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",
+  "term-threadsbtn": "threads", "term-workbtn": "work",
+  "term-beadstreebtn": "beadstree",
   "term-fleetbtn": "fleet", "term-brief": "briefing",
 };
 
@@ -31369,8 +31370,8 @@ const DETAIL_WIN = "detail";
    three modes, so they are one kind too. */
 const FLOAT_PANE_KINDS = [
   "run", "sims", "category", "chart", "packs", "subprocs", "cli",
-  "vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing", "beadstree",
-  "fleet",
+  "vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing", "work",
+  "beadstree", "fleet",
 ];
 
 /* The Details panel's sub-tabs: `all` draws every section in one column,
@@ -31512,6 +31513,14 @@ const SPLIT_PANES = {
     on: "close the sub procedure pane — the terminal takes the column back",
     off: "the sub procedures this session's run can call — call one, and install packs or edit their role filter",
   },
+  // The /#/work virtual groups this session is related to (work-pane.js over
+  // workboard-page.js, claunch-7oy1d): the same group headers, rows, flow
+  // canvases, detail panels and favorites as the work board.
+  work: {
+    btn: "term-workbtn", title: "◈ work",
+    on: "close the work pane — the terminal takes the column back",
+    off: "the work-board groups this session belongs to — the same rows, flows and events as #/work",
+  },
   // The issues this session and its child sessions hold, as one forest
   // (beads-tree-pane.js, daemon/beads.py session_tree, claunch-e8nos). A lead
   // reads what its children are on without opening each of them; each row
@@ -31552,7 +31561,7 @@ function sessLayoutFor(name) {
     const b = { w: pxLen(v.w), h: pxLen(v.h), right: pxLen(v.right), bottom: pxLen(v.bottom) };
     return b.w == null && b.h == null && b.right == null && b.bottom == null ? null : b;
   };
-  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "chat", "qa", "threads", "both", "beadstree", "fleet"].includes(raw.pane)
+  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "chat", "qa", "threads", "both", "work", "beadstree", "fleet"].includes(raw.pane)
     ? raw.pane : "run";
   const rawFloats = raw.floats && typeof raw.floats === "object" && !Array.isArray(raw.floats)
     ? raw.floats : null;
@@ -35971,6 +35980,9 @@ function openSplit(name, kind = "run", opts) {
   // And the session's plan (plan-pane.js); a decision there relights ☰ plan
   // at once.
   if (kind === "plan") { globalThis.PlanPane?.mount(body, name, { onChange: () => refreshPlanRail() }); return rec; }
+  // And the /#/work virtual groups this session is related to
+  // (work-pane.js over workboard-page.js).
+  if (kind === "work") { globalThis.WorkPane?.mount(body, name); return rec; }
   // And the session's beads tree (beads-tree-pane.js): the issues it and its
   // children hold. Read-only, so there is no change callback to wire.
   if (kind === "beadstree") { globalThis.BeadsTreePane?.mount(body, name); return rec; }
@@ -36099,6 +36111,7 @@ function closeSplitKind(kind) {
   if (kind === "vm") globalThis.VmSessionPane?.unmount();
   if (kind === "wrapup") globalThis.WrapupPane?.unmount();
   if (kind === "plan") globalThis.PlanPane?.unmount();
+  if (kind === "work") globalThis.WorkPane?.unmount();
   if (kind === "beadstree") globalThis.BeadsTreePane?.unmount();
   if (kind === "fleet") globalThis.FleetPane?.unmount();
   if (kind === "chat") globalThis.ChatMode?.unmount();
@@ -36119,8 +36132,8 @@ function closeSplit() {
 const PANE_INSTANCE_MODULES = {
   sims: "SimPane", category: "CategoryPane", packs: "PacksPane",
   subprocs: "SubprocPane", cli: "CliPane", vm: "VmSessionPane",
-  wrapup: "WrapupPane", plan: "PlanPane", beadstree: "BeadsTreePane",
-  chat: "ChatMode",
+  wrapup: "WrapupPane", plan: "PlanPane", work: "WorkPane",
+  beadstree: "BeadsTreePane", chat: "ChatMode",
 };
 function paneInstanceKinds() {
   return ["run", "chart", "threads", "qa", "both", "briefing", "fleet",
@@ -36314,6 +36327,7 @@ $("term-planbtn").addEventListener("click", () => openHeaderPane("term-planbtn",
 $("term-chatbtn").addEventListener("click", () => openHeaderPane("term-chatbtn", currentName));
 $("term-qabtn").addEventListener("click", () => openHeaderPane("term-qabtn", currentName));
 $("term-threadsbtn").addEventListener("click", () => openHeaderPane("term-threadsbtn", currentName));
+$("term-workbtn").addEventListener("click", () => openHeaderPane("term-workbtn", currentName));
 $("term-beadstreebtn").addEventListener("click", () => openHeaderPane("term-beadstreebtn", currentName));
 $("term-fleetbtn").addEventListener("click", () => openHeaderPane("term-fleetbtn", currentName));
 $("term-panesbtn").addEventListener("click", () =>

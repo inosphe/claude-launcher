@@ -318,12 +318,14 @@ def test_the_pane_is_reachable_from_the_session_header():
     assert (STATIC / "beads-tree-pane.js").is_file()
     assert 'btn: "term-beadstreebtn", title: "🗂 beads"' in app
     assert '  beadstree: {\n' in app
-    assert '"vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing", "beadstree",' in app
-    assert '"chat", "qa", "threads", "both", "beadstree", "fleet"]' in app   # pane allow-list
+    assert '"vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing", "work",' in app
+    assert '"beadstree", "fleet",' in app
+    assert '"chat", "qa", "threads", "both", "work", "beadstree", "fleet"]' in app   # pane allow-list
     assert 'if (kind === "beadstree") { globalThis.BeadsTreePane?.mount(body, name); return rec; }' in app
     assert 'if (kind === "beadstree") globalThis.BeadsTreePane?.unmount();' in app
     # The button opens its pane through the header's pane table (claunch-1ltfz.2).
-    assert '"term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",' in app
+    assert '"term-threadsbtn": "threads", "term-workbtn": "work",' in app
+    assert '"term-beadstreebtn": "beadstree",' in app
     assert '$("term-beadstreebtn").addEventListener("click", () => openHeaderPane("term-beadstreebtn", currentName));' in app
     # The header's pane buttons are the sources of its one pane list
     # (claunch-u7mcb.6): the button sits in #term-pane-src, so the list offers

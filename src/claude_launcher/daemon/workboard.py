@@ -550,6 +550,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
           nudges: Iterable[Mapping[str, Any]] = (),
           favorites: Iterable[Mapping[str, Any]] = (),
           now: Optional[float] = None, project: str = "",
+          session: str = "",
           group_mode: str = "auto", min_purity: float = 0.0) -> dict:
     """The board from session rows, decisions and the issue graph.
 
@@ -571,6 +572,10 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     ``FAVORITE_EVENT_WEIGHT`` to the row's favorite score, which sorts first.
     ``project``: keep only rows filed under it (``"default"`` matches no
     project).
+    ``session``: keep only virtual groups related to this session (its name
+    is in the group key or on one of the group's member rows) and the rows of
+    those groups; the groups are still computed from the whole board so the
+    session page sees the same groups as the board page.
     ``group_mode``: virtual group key source (``auto``, ``creator``,
     ``thread``, ``working``, ``union``). ``min_purity``: optional minimum
     overlap ratio for a row joining a group key.
@@ -1310,6 +1315,19 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
             if rid in row_by_id:
                 row_by_id[rid]["group"] = brief
 
+    if session:
+        keep_groups = set()
+        for g in groups:
+            if session in (g.get("key") or ()):
+                keep_groups.add(g["id"])
+                continue
+            if any(session in row_sessions.get(rid, ()) for rid in g["row_ids"]):
+                keep_groups.add(g["id"])
+        groups = [g for g in groups if g["id"] in keep_groups]
+        rows = [r for r in rows
+                if r.get("group") and r["group"]["id"] in keep_groups]
+        projects = sorted({r["project"] for r in rows})
+
     attention: List[dict] = []
     for r in rows:
         for e in r["events"]:
@@ -1342,6 +1360,7 @@ def build(sessions: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str
     return {
         "generated_at": now,
         "project": project or None,
+        "session": session or None,
         "projects": projects,
         "counts": {
             "rows": len(rows),
@@ -1589,7 +1608,8 @@ def _path_name(value: Any) -> str:
 
 
 async def collect(app: Mapping[str, Any], *, project: str = "",
-                  group_mode: str = "auto", min_purity: float = 0.0,
+                  session: str = "", group_mode: str = "auto",
+                  min_purity: float = 0.0,
                   now: Optional[float] = None) -> dict:
     """Read every source and build the work board."""
     now = time.time() if now is None else float(now)
@@ -1632,7 +1652,8 @@ async def collect(app: Mapping[str, Any], *, project: str = "",
         pins=gathered["pins"], plans=gathered["plans"], threads=gathered["threads"],
         messages=gathered["messages"], nudges=gathered["nudges"],
         favorites=gathered["favorites"],
-        now=now, project=project, group_mode=group_mode, min_purity=min_purity,
+        now=now, project=project, session=session, group_mode=group_mode,
+        min_purity=min_purity,
     )
     result["sources"] = sources
     return result
@@ -1645,14 +1666,15 @@ async def collect(app: Mapping[str, Any], *, project: str = "",
 
 async def h_workboard(request: web.Request) -> web.Response:
     project = str(request.query.get("project") or "").strip()
+    session = str(request.query.get("session") or "").strip()
     group_mode = str(request.query.get("group") or "auto").strip()
     try:
         min_purity = float(request.query.get("purity") or 0.0)
     except ValueError:
         min_purity = 0.0
     min_purity = max(0.0, min(1.0, min_purity))
-    board = await collect(request.app, project=project, group_mode=group_mode,
-                          min_purity=min_purity)
+    board = await collect(request.app, project=project, session=session,
+                          group_mode=group_mode, min_purity=min_purity)
     return web.json_response(board)
 
 

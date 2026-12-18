@@ -179,8 +179,11 @@ claunch-29dda의 작업 트리 보드를 대체했다. 옛 주소 `#/timeline`·
   병목·favorite 가중치 합). 그룹 정렬은 구성원 favorite 가중치 합 내림차순 → 구성원 고정
   여부 → 결정 대기 합 → 실행 세션 합 → 최근 활동 → id 순이다. 보드 `counts.groups`가
   그룹 수이고, `grouping`은 `{requested, selected, min_purity, metrics}`다.
-  `GET /api/workboard`는 `?group=auto|creator|thread|working|union`
-  과 `?purity=0..1`을 받는다.
+  `GET /api/workboard`는 `?group=auto|creator|thread|working|union`,
+  `?purity=0..1`, `?session=<name>`을 받는다. `session`을 주면 그룹은 전체 보드에서 먼저
+  계산한 뒤 그 세션과 관련된 그룹(그룹 키에 세션이 있거나, 구성원 행의 세션 집합에
+  세션이 있음)과 그 구성원 행만 남긴다. 응답의 `session`은 그 이름 또는 `null`이고
+  `groups`·`rows`·`counts`·`attention`·`favorites`는 남은 행 기준이다.
 
 ## 5. interest pin과 favorite
 
@@ -350,6 +353,14 @@ title, at}]}`이고 `counts.favorite_rows`·`counts.favorite_events`가 수를 �
   작업 보드 응답은 크고 데몬이 바쁠 때 수 초가 걸리므로, 이 읽기는 공유 `api()`의 30초
   제한 대신 자체 120초 제한(`REQUEST_TIMEOUT_MS`)을 쓰고 `noBatch`로 다른 화면 읽기와
   같은 배치에 묶이지 않게 보낸다. 실패하면 5초 뒤(`RETRY_MS`) 다시 읽는다.
+- 세션 페이지의 work 패널(`work-pane.js`, `WorkPane`): 세션 헤더의 `◈ work`
+  (`term-workbtn`) 버튼으로 여는 세션 패널이다. `WorkboardPage.create({host, session,
+  pane: true})`로 페이지와 같은 렌더러의 별도 인스턴스를 만들고, `GET
+  /api/workboard?session=<세션>&group=auto`를 읽는다. 패널은 관련 그룹 수·행 수와
+  새로 읽기 버튼을 머리에 두고, 각 관련 그룹을 페이지와 같은 `groupSection`(그룹 헤더,
+  행, 흐름 그래프, 상세 패널, favorite, closed 접기)으로 그린다. 관련 그룹이 없으면
+  빈 상태 안내를 보여 준다. 패널은 도킹·플로팅 창·캔버스 패널 창에서 같은 인스턴스
+  규칙(`mount`/`unmount`/`create`)을 쓴다.
 
 ## 7. 이 회차에서 하지 않은 것
 
@@ -357,3 +368,5 @@ title, at}]}`이고 `counts.favorite_rows`·`counts.favorite_events`가 수를 �
 - 일감의 담당 이동·상태 변경. 그 일은 beads 보드와 `claunch beads update`가 맡는다.
 - pin 해제의 자동 만료. 일이 끝나면 세션이 `work_unpin`을 부른다.
 - favorite의 MCP 도구와 CLI 명령. 지금은 페이지의 별 버튼과 HTTP 경로만 제공한다.
+- 세션 work 패널의 독립 필터·그룹 방식 선택. 패널은 자동 그룹(`auto`)과 세션 관련
+  그룹만 보여 준다.

@@ -191,7 +191,8 @@ const PANES = {
   "term-chartbtn": "chart", "term-rebrief": "packs", "term-subprocbtn": "subprocs",
   "term-clibtn": "cli", "term-vmbtn": "vm", "term-wrapupbtn": "wrapup",
   "term-planbtn": "plan", "term-chatbtn": "chat", "term-qabtn": "qa",
-  "term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",
+  "term-threadsbtn": "threads", "term-workbtn": "work",
+  "term-beadstreebtn": "beadstree",
   "term-fleetbtn": "fleet", "term-brief": "briefing",
 };
 const pa = src.indexOf("const HEADER_PANES = {");

@@ -37,6 +37,10 @@
    reads again every 15 seconds while visible and stops when another page
    opens. */
 globalThis.WorkboardPage = (() => {
+  function createBoard(opts = {}) {
+  const fixedHost = opts.host || null;
+  const paneMode = !!opts.pane;
+  const paneSession = String(opts.session || "");
   const POLL_MS = 15000;
   const RETRY_MS = 5000;
   /* The board read is a large answer (every open row and its events) and is
@@ -115,8 +119,11 @@ globalThis.WorkboardPage = (() => {
   let pendingScroll = false;
   let focus = null;
 
-  const view = () => (typeof document !== "undefined" && document.getElementById
-    ? document.getElementById("work-view") : null);
+  const view = () => {
+    if (fixedHost) return fixedHost;
+    return typeof document !== "undefined" && document.getElementById
+      ? document.getElementById("work-view") : null;
+  };
 
   const node = (tag, cls, text) => {
     const n = document.createElement(tag);
@@ -2198,6 +2205,31 @@ globalThis.WorkboardPage = (() => {
     return head;
   }
 
+  /* One virtual group card, shared by the board page and a session's work
+     pane so both surfaces draw the same header, rows, flows and details. */
+  function groupSection(group, rows, nowS) {
+    const gid = group && group.id || "";
+    const collapsed = collapsedGroups.has(gid);
+    const groupFavored = rows.reduce(
+      (n, r) => n + rowFavoriteWeight(r), 0) > 0;
+    const sec = node("section", "wb-group"
+      + (collapsed ? " collapsed" : "")
+      + (groupFavored ? " favored" : ""));
+    sec.dataset.group = gid;
+    sec.appendChild(groupHead(group, rows, nowS));
+    if (!collapsed) {
+      const body = node("div", "wb-group-rows");
+      for (const row of rows) {
+        const el = rowView(row, nowS);
+        el.classList.add("in-group");
+        el.dataset.group = gid;
+        body.appendChild(el);
+      }
+      sec.appendChild(body);
+    }
+    return sec;
+  }
+
   function attentionBox(items, nowS) {
     const box = node("div", "wb-attention");
     const head = node("div", "wb-attention-head");
@@ -2237,9 +2269,94 @@ globalThis.WorkboardPage = (() => {
     }
   }
 
+  function renderPane(host) {
+    const scroll = host.scrollTop;
+    const nowS = Date.now() / 1000;
+    saveFocus();
+    host.querySelectorAll(".wb-flow").forEach((f) => {
+      if (f.dataset.row) flowScroll.set(f.dataset.row, f.scrollLeft);
+    });
+    host.replaceChildren();
+    const wrap = node("div", "wb-pane");
+    const head = node("div", "wb-pane-head");
+    head.appendChild(node("span", "wb-pane-title",
+      `세션 ${paneSession} 관련 그룹`));
+    let paneCounts = null;
+    if (data) {
+      paneCounts = node("span", "wb-pane-counts", "");
+      head.appendChild(paneCounts);
+    }
+    const again = node("button", "wb-refresh", loading ? "읽는 중…" : "새로 읽기");
+    again.type = "button";
+    again.disabled = loading;
+    again.addEventListener("click", () => load());
+    head.appendChild(again);
+    if (data && data.generated_at) {
+      head.appendChild(node("span", "wb-when",
+        `${new Date(data.generated_at * 1000).toLocaleTimeString()} 기준`));
+    }
+    wrap.appendChild(head);
+    if (error) wrap.appendChild(node("div", "wb-error", `읽기 실패: ${error}`));
+    if (!data) {
+      if (!error) wrap.appendChild(node("div", "wb-empty", "읽는 중…"));
+      host.appendChild(wrap);
+      host.scrollTop = scroll;
+      return;
+    }
+    const rows = data.rows || [];
+    const byGroup = new Map();
+    for (const row of rows) {
+      const gid = row && row.group && row.group.id;
+      if (!gid) continue;
+      if (!byGroup.has(gid)) byGroup.set(gid, []);
+      byGroup.get(gid).push(row);
+    }
+    const groups = (data.groups || []).filter((g) => {
+      if (data.session === paneSession) return true;
+      const sessions = Array.isArray(g.sessions) ? g.sessions
+        : (Array.isArray(g.key) ? g.key : []);
+      return !paneSession || sessions.includes(paneSession);
+    });
+    if (!groups.length) {
+      wrap.appendChild(node("div", "wb-empty",
+        "이 세션과 관련된 가상 그룹이 없습니다."));
+    } else {
+      const list = node("div", "wb-rows grouped wb-pane-groups");
+      let shownGroups = 0;
+      let shownRows = 0;
+      for (const g of groups) {
+        const members = byGroup.get(g.id) || [];
+        if (!members.length) continue;
+        shownGroups += 1;
+        shownRows += members.length;
+        list.appendChild(groupSection(g, members, nowS));
+      }
+      if (paneCounts) {
+        paneCounts.textContent = `그룹 ${shownGroups} · 일감 ${shownRows}`;
+      }
+      if (list.childNodes.length) wrap.appendChild(list);
+    }
+    if (paneCounts && !groups.length) {
+      paneCounts.textContent = "그룹 0 · 일감 0";
+    }
+    host.appendChild(wrap);
+    host.querySelectorAll(".wb-flow").forEach((f) => {
+      const id = f.dataset.row;
+      if (!id) return;
+      f.scrollLeft = flowScroll.has(id) ? (flowScroll.get(id) || 0) : f.scrollWidth;
+    });
+    host.scrollTop = scroll;
+    restoreFocus();
+    if (pendingScroll) {
+      pendingScroll = false;
+      scrollToSelected();
+    }
+  }
+
   function render() {
     const host = view();
     if (!host) return;
+    if (paneMode) { renderPane(host); return; }
     const scroll = host.scrollTop;
     const nowS = Date.now() / 1000;
     saveFocus();
@@ -2380,26 +2497,7 @@ globalThis.WorkboardPage = (() => {
       for (const part of arranged) {
         if (part.kind === "group") {
           flushSolo();
-          const gid = part.group && part.group.id || "";
-          const collapsed = collapsedGroups.has(gid);
-          const groupFavored = part.rows.reduce(
-            (n, r) => n + rowFavoriteWeight(r), 0) > 0;
-          const sec = node("section", "wb-group"
-            + (collapsed ? " collapsed" : "")
-            + (groupFavored ? " favored" : ""));
-          sec.dataset.group = gid;
-          sec.appendChild(groupHead(part.group, part.rows, nowS));
-          if (!collapsed) {
-            const body = node("div", "wb-group-rows");
-            for (const row of part.rows) {
-              const el = rowView(row, nowS);
-              el.classList.add("in-group");
-              el.dataset.group = gid;
-              body.appendChild(el);
-            }
-            sec.appendChild(body);
-          }
-          list.appendChild(sec);
+          list.appendChild(groupSection(part.group, part.rows, nowS));
         } else {
           solo.push(part.row);
         }
@@ -2441,13 +2539,15 @@ globalThis.WorkboardPage = (() => {
 
   async function load() {
     const host = view();
-    if (!host || host.classList.contains("hidden")) return;
+    if (!host) return;
+    if (!fixedHost && host.classList.contains("hidden")) return;
     const seq = ++sequence;
     loading = true; render();
     let retry = false;
     try {
       const qp = [];
       if (project) qp.push(`project=${encodeURIComponent(project)}`);
+      if (paneSession) qp.push(`session=${encodeURIComponent(paneSession)}`);
       qp.push(`group=${encodeURIComponent(groupMode)}`);
       const q = `?${qp.join("&")}`;
       const response = await fetchBoard(`/api/workboard${q}`);
@@ -2487,4 +2587,8 @@ globalThis.WorkboardPage = (() => {
     isClosedRow, arrangeGroups, relatedRelations,
     COL_W, NODE_W, LANE_H, GUTTER,
   };
+  }
+  const page = createBoard();
+  page.create = createBoard;
+  return page;
 })();
