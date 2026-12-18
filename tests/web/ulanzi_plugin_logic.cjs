@@ -17,6 +17,7 @@ const { WsClient, encodeFrame, decodeFrames } = require(P("ws.js"));
 const { UlanziHost } = require(P("host.js"));
 const claunch = require(P("claunch.js"));
 const keys = require(P("keys.js"));
+const render = require(P("render.js"));
 const SCRATCH = process.argv[2];
 assert.ok(SCRATCH && fs.existsSync(SCRATCH), "pass a scratch directory");
 
@@ -166,6 +167,21 @@ async function testClaunch(home, daemon) {
   assert.strictEqual(live[0].webUrl("#/s/x"), `http://127.0.0.1:${daemon.port}/#/s/x`);
 }
 
+function testRender() {
+  const url = render.keyImage("Approve\n12", "#3a2b2b");
+  assert.ok(url.startsWith("data:image/png;base64,"));
+  const png = Buffer.from(url.split(",")[1], "base64");
+  assert.strictEqual(png.readUInt32BE(16), 144, "144 wide");
+  assert.strictEqual(png.readUInt32BE(20), 144, "144 high");
+  // the IHDR chunk's CRC is the standard one
+  assert.strictEqual(render.crc32(png.subarray(12, 29)), png.readUInt32BE(29));
+  assert.notStrictEqual(url, render.keyImage("Approve\n13", "#3a2b2b"), "the text changes the image");
+  assert.deepStrictEqual(render.fit("12", 5), { line: "12", scale: 5 });
+  const cut = render.fit("s1469-qf1-promises-long", 3);
+  assert.strictEqual(cut.scale, 2);
+  assert.ok(cut.line.endsWith("\u2026") && Array.from(cut.line).length <= 11, cut.line);
+}
+
 function testKeys() {
   assert.strictEqual(keys.actionOf(`${PFX}.prev`), "prev");
   assert.strictEqual(keys.actionOf(`${PFX}.nope`), "");
@@ -215,9 +231,11 @@ async function testApp(home, daemon) {
     await until(() => srv.texts().some((t) => t.cmd === "connected"));
     srv.send({ cmd: "add", uuid: `${PFX}.prev`, key: "0_0", actionid: "p", param: {} });
     srv.send({ cmd: "add", uuid: `${PFX}.status`, key: "0_1", actionid: "s", param: { kind: "sessions" } });
-    const shown = (text) => srv.texts().some((t) => t.cmd === "state" &&
-      t.param.statelist[0].textData === text);
-    await until(() => shown("◀ Prev\ns8") && shown("Running\n5"), 8000);
+    // the key text is drawn into the image the plugin sends (state type 1)
+    const shown = (action, text) => srv.texts().some((t) => t.cmd === "state" &&
+      t.param.statelist[0].type === 1 &&
+      t.param.statelist[0].data === render.keyImage(text, keys.colourOf(action)));
+    await until(() => shown("prev", "◀ Prev\ns8") && shown("status", "Running\n5"), 8000);
     // one press may arrive as run and keyup both: it acts once
     srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
     srv.send({ cmd: "keyup", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
@@ -251,6 +269,7 @@ async function testApp(home, daemon) {
   await testWs();
   await testHost();
   testKeys();
+  testRender();
   const home = path.join(SCRATCH, "launcher-home");
   const daemon = await fakeDaemon("tok");
   try {

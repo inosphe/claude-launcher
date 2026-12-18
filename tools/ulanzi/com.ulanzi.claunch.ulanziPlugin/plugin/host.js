@@ -82,6 +82,15 @@ class UlanziHost extends EventEmitter {
     });
   }
 
+  /* The key's whole face as an image (a data: URL), no host-drawn text. */
+  setImage(context, dataUrl) {
+    const { uuid, key, actionid } = UlanziHost.decodeContext(context);
+    return this.send("state", {
+      param: { statelist: [{ uuid, key, actionid, type: 1, data: dataUrl,
+        textData: "", showtext: false }] },
+    });
+  }
+
   openUrl(url) { return this.send("openurl", { url, local: false, param: null }); }
   toast(msg) { return this.send("toast", { msg }); }
   showAlert(context) {

@@ -4,6 +4,10 @@
 
 const PREFIX = "com.ulanzi.ulanzistudio.claunch.";
 const ACTIONS = ["status", "daemon", "browser", "prev", "next", "pane"];
+// The key's background, the same per action as the manifest's images.
+const COLOURS = { status: "#3a2b2b", daemon: "#2b3a2f", browser: "#2b333a",
+  prev: "#33303a", next: "#33303a", pane: "#3a372b" };
+function colourOf(action) { return COLOURS[action] || "#2b2f3a"; }
 const KINDS = { approvals: "Approve", qa: "QA", sessions: "Running" };
 const PANES = { qa: "QA", threads: "Threads", plan: "Plan", wrapup: "Wrapup", run: "Run" };
 
@@ -130,5 +134,5 @@ function cycle(list, current) {
   return list[(i + 1) % list.length];
 }
 
-module.exports = { PREFIX, ACTIONS, KINDS, PANES, actionOf, short, figures, targetRow,
+module.exports = { PREFIX, ACTIONS, COLOURS, colourOf, KINDS, PANES, actionOf, short, figures, targetRow,
                    render, press, cycle, paneHash };

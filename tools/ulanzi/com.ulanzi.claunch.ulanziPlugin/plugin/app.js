@@ -9,6 +9,7 @@
 const { UlanziHost } = require("./host");
 const claunch = require("./claunch");
 const keys = require("./keys");
+const render = require("./render");
 
 const MAIN_UUID = "com.ulanzi.ulanzistudio.claunch";
 const POLL_MS = 3000;
@@ -82,7 +83,9 @@ function paint(force = false) {
     const text = keys.render(c.action, c.settings, view);
     if (force || text !== c.shown) {
       c.shown = text;
-      host.setText(context, text);
+      // Ulanzi Studio 3.4.16 drew no textData on the keys: the text goes
+      // into the image instead.
+      host.setImage(context, render.keyImage(text, keys.colourOf(c.action)));
     }
   }
 }
