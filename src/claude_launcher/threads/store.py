@@ -1730,8 +1730,10 @@ class ThreadStore:
         report = work_report(work)
         request = shell_request(shell)
         card = link_card(link)
-        if sum(x is not None for x in (report, request, card)) > 1:
-            raise ThreadError("a message is one card: a work report, a shell request or a link card")
+        if report is not None and request is not None:
+            raise ThreadError("a message is a work report or a shell request, not both")
+        if card is not None and (report is not None or request is not None):
+            raise ThreadError("a message is one card: a link card takes no work report or shell request")
         if card is not None:
             if data or kind not in (None, "message"):
                 raise ThreadError("a link card is a plain message: it takes no kind or data")
