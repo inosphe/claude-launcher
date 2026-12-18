@@ -39,6 +39,11 @@ HELP = {
     "min_idle_seconds": "Workstation: no keyboard or mouse input for at least this long.",
     "min_free_memory_mb": "Workstation: at least this much memory must be available.",
     "min_free_cpu_pct": "Workstation: at least this share of the CPU must be unused.",
+    "min_free_disk_mb": "Every mode: at least this much disk must be free on the volume holding the "
+                        "checkout slots before a lease. Below it the worker first removes unused "
+                        "slots, oldest first, then takes no lease. 0 turns the check off.",
+    "slot_idle_days": "A checkout slot no lease has used for this many days is removed when the "
+                      "worker starts and after a lease ends. 0 keeps slots forever.",
     "cpu_count": "Most CPUs the worker may use. The default is every logical CPU.",
     "cpu_multiplier": "Scales the CPU count (for example 0.5 uses half of it).",
     "uv_system_certs": "Run the setup command (uv sync) with UV_SYSTEM_CERTS=1, for a network whose "

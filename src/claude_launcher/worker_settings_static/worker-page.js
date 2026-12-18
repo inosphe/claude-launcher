@@ -1,7 +1,7 @@
 (function () {
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
-  var NUM = ["min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct", "cpu_count", "cpu_multiplier"];
+  var NUM = ["min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct", "min_free_disk_mb", "slot_idle_days", "cpu_count", "cpu_multiplier"];
   var BUD = ["total", "sweep_width", "targeted_width"];
   var dirty = false;
 

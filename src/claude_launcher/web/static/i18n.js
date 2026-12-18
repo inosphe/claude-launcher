@@ -1460,6 +1460,22 @@
       en: "Budget {used}/{total} (sweep {sweep}/{sweepWidth}, targeted {targeted}/{targetedWidth})",
       ko: "budget {used}/{total} (스윕 {sweep}/{sweepWidth}, 표적 {targeted}/{targetedWidth})",
     },
+    "pool.fact.disk": {
+      en: "Disk {path} {free} GB free / min {min} GB",
+      ko: "디스크 {path} 여유 {free} GB / 최소 {min} GB",
+    },
+    "pool.fact.disk-nomin": {
+      en: "Disk {path} {free} GB free (no minimum)",
+      ko: "디스크 {path} 여유 {free} GB(최소 기준 없음)",
+    },
+    "pool.fact.disk-refusing": {
+      en: "(not taking leases: low disk)",
+      ko: "(디스크 부족으로 lease 수신 중지)",
+    },
+    "pool.fact.disk-unknown": {
+      en: "Disk: unknown (worker does not report it)",
+      ko: "디스크: 알 수 없음(worker가 보고하지 않음)",
+    },
     "pool.policy.accepting": {
       en: "Accepting work",
       ko: "작업 수신 가능",
@@ -1523,6 +1539,14 @@
     "pool.field.min-memory": {
       en: "Minimum free memory (MB)",
       ko: "최소 여유 메모리(MB)",
+    },
+    "pool.field.min-disk": {
+      en: "Minimum free disk (MB)",
+      ko: "최소 여유 디스크(MB)",
+    },
+    "pool.field.slot-idle-days": {
+      en: "Remove unused checkout slots after (days)",
+      ko: "미사용 체크아웃 슬롯 삭제 기준(일)",
     },
     "pool.field.min-cpu": {
       en: "Minimum free CPU (%)",

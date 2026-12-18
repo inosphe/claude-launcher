@@ -115,3 +115,41 @@ def test_own_load_does_not_change_idle_or_dedicated_or_budget():
     not_idle = Reading(cpu_pct=0, mem_available_mb=16000, idle_seconds=5, cpus=8, own_cpu_pct=50)
     assert evaluate(Policy(), not_idle).code == "not_idle"
     assert evaluate(Policy(budget=Budget(total=1)), IDLE, active_workers=1).code == "budget_full"
+
+
+# ---- free disk (claunch-f4ucp) ----------------------------------------------- #
+
+@pytest.mark.parametrize("mode", ["dedicated", "workstation"])
+@pytest.mark.parametrize("free,ok", [(15359.9, False), (15360, True)])
+def test_min_free_disk_applies_in_every_mode_and_is_inclusive(mode, free, ok):
+    r = Reading(cpu_pct=0, mem_available_mb=99999, idle_seconds=999, cpus=8,
+                disk_free_mb=free, disk_path="C:\\")
+    d = evaluate(Policy(mode=mode, min_free_disk_mb=15360), r)
+    assert d.accept is ok
+    if not ok:
+        assert d.code == "low_disk"
+        assert d.reason.startswith("C:\\ ") and d.reason.endswith("needs 15360 MB")
+
+
+def test_the_low_disk_reason_names_the_drive_and_both_numbers():
+    r = Reading(cpu_pct=0, mem_available_mb=99999, idle_seconds=999, cpus=8,
+                disk_free_mb=9800, disk_path="C:\\")
+    d = evaluate(Policy(min_free_disk_mb=15360), r)
+    assert (d.code, d.reason) == ("low_disk", "C:\\ 9800 MB free, needs 15360 MB")
+
+
+def test_disk_is_not_judged_when_off_or_unmeasured():
+    r = Reading(cpu_pct=0, mem_available_mb=99999, idle_seconds=999, cpus=8, disk_free_mb=1)
+    assert evaluate(Policy(min_free_disk_mb=0), r).accept
+    assert evaluate(Policy(min_free_disk_mb=15360), IDLE).accept  # disk_free_mb None
+
+
+def test_disabled_and_a_full_budget_come_before_low_disk():
+    r = Reading(cpu_pct=0, mem_available_mb=99999, idle_seconds=999, cpus=8, disk_free_mb=1)
+    assert evaluate(Policy(mode="disabled"), r).code == "mode_disabled"
+    assert evaluate(Policy(budget=Budget(total=2)), r, active_workers=2).code == "budget_full"
+
+
+def test_the_disk_defaults():
+    assert (wp.DEFAULT_MIN_FREE_DISK_MB, wp.DEFAULT_SLOT_IDLE_DAYS) == (15360, 7)
+    assert Policy().min_free_disk_mb == 15360

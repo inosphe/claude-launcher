@@ -24,6 +24,19 @@ when the stamp the last setup left no longer holds.
 * A slot that cannot be reset or removed (Windows refuses to delete a file a
   process that has ended still maps) is marked discarded and left; the lease
   goes on in the next slot, and the next ``worker run`` tries to remove it.
+* Last use (claunch-f4ucp): the file ``used`` beside ``lock`` holds the time
+  (epoch seconds) a lease last took or gave back the slot. A free slot unused
+  for ``slot_idle_days`` is removed (:func:`prune_idle`, at ``worker run``
+  start and after a lease gives its slot back), and while the slots volume
+  has less free disk than ``min_free_disk_mb`` free slots are removed oldest
+  use first (:func:`prune_for_disk`) before the worker refuses a lease. A
+  slot made before the stamp existed is dated by the newest mtime of its
+  directory, ``lock`` and ``checkout``. Both go through :func:`_remove_free`:
+  a slot whose lock is held is never removed. Inside one worker process the
+  removal and :func:`acquire`'s lock probe share :data:`_GUARD`, so the
+  moment :func:`_remove_free` lets its probe lock go no lease can take the
+  slot it is about to remove; two worker processes on one slots root are
+  not guarded against that, as before for :func:`remove_workspace`.
 * A failure that repeats (claunch-efwmg): the same error, with the slot's own
   path and number taken out (:func:`error_key`), ``repeat`` times in one
   acquisition ends it with :class:`CheckoutFailed` -- a checkout that fails
@@ -37,11 +50,14 @@ import contextlib
 import logging
 import os
 import re
+import shutil
 import subprocess
+import threading
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Callable, List, Optional
+from typing import BinaryIO, Callable, List, Optional, Tuple
 
 from . import config, pool_setup, reposync, test_exec, tree_setup
 
@@ -52,11 +68,17 @@ from . import config, pool_setup, reposync, test_exec, tree_setup
 BASELINE_BY = "pool-baseline"
 LOCK = "lock"
 DISCARDED = "discarded"
+#: Last use of the slot, epoch seconds (claunch-f4ucp).
+USED = "used"
 CHECKOUT = "checkout"
 #: Slots a workspace may hold; far more than a worker's budget.
 MAX_SLOTS = 64
 
 Say = Callable[[str], None]
+
+#: Held by :func:`acquire` around its lock probe and by the pruning functions
+#: from a slot's probe to the end of its removal (claunch-f4ucp).
+_GUARD = threading.RLock()
 
 
 #: How many times one acquisition may fail with the same error before it
@@ -287,15 +309,17 @@ def acquire(workspace: str, repo: str, sha: str, say: Say, *,
     seen: dict = {}
     for number in range(1, MAX_SLOTS + 1):
         slot_dir = base / str(number)
-        handle = _lock(slot_dir)
+        with _GUARD:
+            handle = _lock(slot_dir)
         if handle is None:
             continue
         slot = Slot(workspace, number, slot_dir, handle)
         if (slot_dir / DISCARDED).exists():
             release_lock(slot)
-            if not _try_remove(slot_dir, say):
-                continue
-            handle = _lock(slot_dir)
+            with _GUARD:
+                if not _try_remove(slot_dir, say):
+                    continue
+                handle = _lock(slot_dir)
             if handle is None:
                 continue
             slot.handle = handle
@@ -322,6 +346,7 @@ def acquire(workspace: str, repo: str, sha: str, say: Say, *,
                 say(f"the same error in {seen[key]} slot(s); no more slots are tried")
                 raise CheckoutFailed(first_line(str(exc)), seen[key]) from None
             continue
+        mark_used(slot_dir)
         return slot
     raise SlotError(f"no checkout slot of workspace {workspace!r} could be made ready")
 
@@ -331,9 +356,36 @@ def release(slot: Slot, say: Say) -> None:
     next lease builds it from nothing."""
     if slot.dirty:
         release_lock(slot)
-        _try_remove(slot.dir, say)
+        with _GUARD:
+            _try_remove(slot.dir, say)
         return
+    mark_used(slot.dir)
     release_lock(slot)
+
+
+def mark_used(slot_dir: Path, now: Optional[float] = None) -> None:
+    """Record that a lease took or gave back the slot now."""
+    try:
+        (slot_dir / USED).write_text(f"{time.time() if now is None else now:.0f}\n",
+                                     encoding="utf-8")
+    except OSError as exc:
+        log.debug("%s: last use not recorded: %s", slot_dir, exc)
+
+
+def last_used(slot_dir: Path) -> float:
+    """When a lease last took or gave back the slot (epoch seconds): the
+    ``used`` stamp, else the newest mtime of the slot directory, its ``lock``
+    and its ``checkout`` (a slot from before the stamp); 0 when none is
+    readable."""
+    try:
+        return float((slot_dir / USED).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pass
+    times = []
+    for p in (slot_dir, slot_dir / LOCK, slot_dir / CHECKOUT):
+        with contextlib.suppress(OSError):
+            times.append(os.stat(p, follow_symlinks=False).st_mtime)
+    return max(times, default=0.0)
 
 
 # ---- the stamp --------------------------------------------------------------- #
@@ -393,11 +445,12 @@ def _slot_dirs(base: Path) -> List[Path]:
 
 def _remove_free(slot_dir: Path, say: Say) -> bool:
     """Remove a slot nobody holds; False when it is in use or stays."""
-    handle = _lock(slot_dir)
-    if handle is None:
-        return False
-    tree_setup.release(handle)
-    return _try_remove(slot_dir, say)
+    with _GUARD:
+        handle = _lock(slot_dir)
+        if handle is None:
+            return False
+        tree_setup.release(handle)
+        return _try_remove(slot_dir, say)
 
 
 def remove_workspace(workspace: str, say: Say, *, root: Optional[Path] = None) -> int:
@@ -425,3 +478,95 @@ def prune(configured: List[str], say: Say, *, root: Optional[Path] = None) -> in
             ws_dir.rmdir()
     return removed
 
+
+
+# ---- idle slots and free disk (claunch-f4ucp) -------------------------------- #
+
+def disk_free(root: Optional[Path] = None) -> Tuple[Optional[float], str]:
+    """Free disk in MiB on the volume holding the slots root, and that
+    volume's drive (``C:\\``) or mount point; ``(None, "")`` when it cannot be
+    measured. The root need not exist yet: its nearest existing parent is
+    measured."""
+    path = Path(os.path.abspath(str(root or slots_root())))
+    probe = path
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        free = shutil.disk_usage(str(probe)).free / (1024 * 1024)
+    except OSError:
+        return None, ""
+    return free, volume_of(probe)
+
+
+def volume_of(path: Path) -> str:
+    """The drive (``C:\\``) of a Windows path, else the mount point above it."""
+    drive = os.path.splitdrive(str(path))[0]
+    if drive:
+        return drive + "\\"
+    probe = path
+    while not os.path.ismount(str(probe)) and probe.parent != probe:
+        probe = probe.parent
+    return str(probe)
+
+
+def _all_slots(top: Path) -> List[Path]:
+    return [slot_dir for ws_dir in _slot_dirs(top) for slot_dir in _slot_dirs(ws_dir)]
+
+
+def _when(at: float) -> str:
+    if at <= 0:
+        return "unknown"
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def prune_idle(days: float, say: Say, *, root: Optional[Path] = None,
+               now: Optional[float] = None) -> List[Path]:
+    """Remove the free slots no lease has taken or given back for ``days``
+    days; the slots removed. ``days`` 0 removes nothing. A slot in use stays."""
+    if not days or days <= 0:
+        return []
+    top = root or slots_root()
+    cutoff = (time.time() if now is None else now) - days * 86400
+    removed: List[Path] = []
+    for slot_dir in _all_slots(top):
+        used = last_used(slot_dir)
+        if used >= cutoff:
+            continue
+        if _remove_free(slot_dir, say):
+            say(f"removed idle slot {slot_dir} (last used {_when(used)}, "
+                f"unused for more than {days:g} days)")
+            removed.append(slot_dir)
+    for ws_dir in _slot_dirs(top):
+        with contextlib.suppress(OSError):
+            ws_dir.rmdir()
+    return removed
+
+
+def prune_for_disk(need_mb: float, say: Say, *, root: Optional[Path] = None,
+                   free: Optional[Callable[[], Optional[float]]] = None) -> List[Path]:
+    """Remove free slots, oldest use first, until the slots volume has
+    ``need_mb`` free; the slots removed. Stops early when nothing free is
+    left. A slot in use stays. ``free`` measures the volume in MiB (default
+    :func:`disk_free`)."""
+    top = root or slots_root()
+    measure = free or (lambda: disk_free(top)[0])
+    removed: List[Path] = []
+    before = measure()
+    if before is None or need_mb <= 0 or before >= need_mb:
+        return removed
+    for slot_dir in sorted(_all_slots(top), key=last_used):
+        used = last_used(slot_dir)
+        if not _remove_free(slot_dir, say):
+            continue
+        after = measure()
+        freed = "" if after is None or before is None else f", {after - before:.0f} MB freed"
+        say(f"removed slot {slot_dir} for free disk (last used {_when(used)}{freed}; "
+            f"{'?' if after is None else f'{after:.0f}'} MB free, needs {need_mb:.0f} MB)")
+        removed.append(slot_dir)
+        before = after
+        if after is None or after >= need_mb:
+            break
+    for ws_dir in _slot_dirs(top):
+        with contextlib.suppress(OSError):
+            ws_dir.rmdir()
+    return removed

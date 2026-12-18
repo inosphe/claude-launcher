@@ -162,6 +162,33 @@ def test_heartbeat_records_state_and_liveness(tmp_path):
     assert pool.list_workers()[0]["liveness"] == "offline"
 
 
+def test_heartbeat_keeps_the_workers_free_disk(tmp_path):
+    """claunch-f4ucp: the worker's free disk on its slots volume and its
+    min_free_disk_mb, kept per worker for the window page; bad numbers
+    become None and a heartbeat without the field keeps the last one."""
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    assert "disk" not in pool.list_workers()[0]
+    pool.heartbeat(rec, {"protocol": 1, "disk": {"free_mb": 9800, "min_free_mb": 15360,
+                                                 "path": "C:\\", "low": True}})
+    assert pool.list_workers()[0]["disk"] == {"free_mb": 9800, "min_free_mb": 15360,
+                                              "path": "C:\\", "low": True}
+    pool.heartbeat(rec, {"protocol": 1})
+    assert pool.list_workers()[0]["disk"]["free_mb"] == 9800
+    pool.heartbeat(rec, {"protocol": 1, "disk": {"free_mb": "lots", "min_free_mb": float("nan"),
+                                                 "low": "yes"}})
+    assert pool.list_workers()[0]["disk"] == {"free_mb": None, "min_free_mb": None,
+                                              "path": None, "low": False}
+
+
+def test_the_daemon_accepts_the_disk_settings_in_a_remote_config_request(tmp_path):
+    assert {"min_free_disk_mb", "slot_idle_days"} <= set(worker_pool.REMOTE_FIELDS)
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    assert pool.request_config(wid, {"set": {"min_free_disk_mb": 20480,
+                                             "slot_idle_days": 3}})["change_id"]
+
+
 # ---- leases ---------------------------------------------------------------- #
 
 def test_full_lease_cycle_to_result(tmp_path):

@@ -645,6 +645,8 @@ tooltip으로 보여 준다.
 | `min_idle_seconds` | int ≥ 0 | 300 | 가능 |
 | `min_free_memory_mb` | int ≥ 0 | 4096 | 가능 |
 | `min_free_cpu_pct` | 0–100 | 70 | 가능 |
+| `min_free_disk_mb` | int ≥ 0 (0: 검사 안 함) | 15360 | 가능 |
+| `slot_idle_days` | ≥ 0 (0: 삭제 안 함) | 7 | 가능 |
 | `cpu_count` | int ≥ 1 | 논리 코어 수 | 가능 |
 | `cpu_multiplier` | float > 0 | 1.0 | 가능 |
 | `budget.total` | int ≥ 1 | (.3이 정함) | 가능 |
@@ -659,6 +661,21 @@ tooltip으로 보여 준다.
 
 값 범위 검사와 적용은 worker 쪽 `worker_config.apply_remote_change(config,
 request) -> (새 config, 거절 사유 목록)`이 한다(claunch-i5bqz.3).
+
+`min_free_disk_mb`(claunch-f4ucp)는 체크아웃 슬롯 루트(`<런처 홈>/worker/slots`)가
+있는 볼륨의 여유 디스크 기준이다. mode가 `dedicated`이든 `workstation`이든 lease를
+받을 때마다 그 볼륨을 새로 측정한다. 기준보다 적으면 worker는 먼저 잠기지 않은
+슬롯을 마지막 사용 시각이 오래된 순서로 하나씩 지우고, 기준을 넘으면 멈춘다. 그래도
+기준보다 적으면 lease를 받지 않으며 `policy_state`의 code는 `low_disk`, 사유는
+`C:\ 9800 MB free, needs 15360 MB` 형식이다. 슬롯의 마지막 사용 시각은 `lock` 옆의
+`used` 파일에 기록되고(lease가 슬롯을 잡을 때와 돌려줄 때), 이 파일이 없는 옛 슬롯은
+디렉터리·`lock`·`checkout`의 가장 최근 mtime으로 계산한다. `slot_idle_days`보다 오래
+쓰이지 않은 잠기지 않은 슬롯은 `worker run` 시작 시점과 lease가 슬롯을 돌려준 뒤에
+지운다. 두 정리 모두 기존 삭제 경로(`_remove_free` → `_try_remove`)를 쓰므로 lease가
+잠근 슬롯은 지우지 않는다. worker는 heartbeat의 `disk`(`free_mb`, `min_free_mb`,
+`path`, `low`)로 측정값과 기준을 보고하고, 데몬은 worker 기록에 그 값을 보관하며
+window 페이지의 worker 행이 `여유 / 최소`를 표시한다. 이 필드를 보내지 않는 worker는
+「알 수 없음」으로 표시된다.
 
 `uv_system_certs`(claunch-i5bqz.21)가 true이면 worker가 워크스페이스 setup 명령
 (`uv sync`)을 `UV_SYSTEM_CERTS=1` 환경에서 실행한다. 사내 TLS 프록시가 자체 인증
