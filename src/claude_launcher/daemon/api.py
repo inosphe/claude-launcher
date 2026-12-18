@@ -69,7 +69,7 @@ from .. import beads_service
 from .. import ghcli, prflow, projects, reposync, reposync_flow, spawn as spawn_mod, store, workspaces
 from .. import workspace_usage
 from .. import model_prices as model_prices_mod
-from .. import plugins, prompt_packs, settings
+from .. import fastsh, plugins, prompt_packs, settings
 from .. import worktree as worktree_mod
 from .. import wsl_reg_stub
 from . import actors, beads as beads_mod, channel, clipboard, connections, delivery_strategy
@@ -1856,6 +1856,10 @@ def build_app(
     r.add_post("/api/profiles/permission-mode", h_profiles_permission_mode)
     r.add_post("/api/profiles/pi-tui-mode", h_profiles_pi_tui_mode)
     r.add_post("/api/profiles/reasoning-effort", h_profiles_reasoning_effort)
+    # fastsh (MCP shell runner) for one Claude Code profile: status rides on
+    # the profile row and the session detail's /meta; this is the one-click
+    # install/uninstall the profile settings page posts.
+    r.add_post("/api/profiles/fastsh", h_profiles_fastsh)
     # Installing a provider from Settings (claude_launcher.provider_install):
     # the listing (installed providers, the preset files, profiles), one save
     # that validates before it writes, and one connection check that reports
@@ -5414,6 +5418,54 @@ def _converge_profiles() -> list:
     return out
 
 
+def _fastsh_status(profile_obj, doc: dict) -> Optional[dict]:
+    """fastsh MCP/hook state of one Claude Code profile.
+
+    None for a profile on another harness: fastsh only speaks Claude Code, so
+    a row on codex or pi has no answer here rather than "not installed".
+    """
+    try:
+        if lineage.effective_harness(profile_obj, doc) != harness_registry.CLAUDE_HARNESS:
+            return None
+    except (lineage.LineageError, providers.ProviderError):
+        return None
+    try:
+        return fastsh.status(profile_obj, doc=doc)
+    except fastsh.FastshError as exc:
+        # A corrupt .claude.json or settings.json is a fact about this one
+        # profile, not a reason for the whole profile listing to fail.
+        return {
+            "profile": profile_obj.name,
+            "config_dir": str(profile_obj.config_dir),
+            "installed": False,
+            "mcp": None,
+            "hooks": [],
+            "allowed": False,
+            "rule": False,
+            "error": str(exc),
+        }
+
+
+def _session_fastsh_view(session, facts, profile_name: str = "") -> Optional[dict]:
+    """The fastsh status a Claude Code session's detail panel shows."""
+    sdef = getattr(session, "sdef", None)
+    harness_name = str(getattr(sdef, "harness", "") or "").strip()
+    if harness_name and harness_name != harness_registry.CLAUDE_HARNESS:
+        return None
+    snapshot = facts.facts() if callable(getattr(facts, "facts", None)) else facts
+    raw = str(profile_name or getattr(sdef, "profile", "") or "").strip()
+    if not raw:
+        return None
+    try:
+        base, _ = profile_mod.split_selector(raw)
+    except profile_mod.ProfileError:
+        return None
+    profile_obj = next((p for p in snapshot.profiles if p.name == base), None)
+    if profile_obj is None:
+        return None
+    return _fastsh_status(profile_obj, snapshot.doc)
+
+
 @shared_reads.shared("profiles")
 async def h_profiles(request: web.Request) -> web.Response:
     # One config read for the whole listing, one availability probe per
@@ -5580,6 +5632,15 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "pi_tui_mode": (
                         _pi_tui_mode(p, doc, registry.get(PI_HARNESS))
                         if _runs_pi(p, name, doc)
+                        else None
+                    ),
+                    # fastsh is a Claude Code MCP server + PreToolUse hook:
+                    # its install state is read live off the profile's
+                    # .claude.json and settings.json, and None on another
+                    # harness for the same reason as the two fields above.
+                    "fastsh": (
+                        _fastsh_status(p, doc)
+                        if name == harness_registry.CLAUDE_HARNESS
                         else None
                     ),
                 }
@@ -5902,6 +5963,55 @@ async def h_profiles_reasoning_effort(request: web.Request) -> web.Response:
             # declaration is gone, not that launches apply no effort.
             "declared": declared or None,
             **row,
+        }
+    )
+
+
+async def h_profiles_fastsh(request: web.Request) -> web.Response:
+    """Install or uninstall fastsh in one Claude Code profile.
+
+    The profile settings page's one-click toggle. ``action`` is ``install``
+    (registers the fastsh MCP server, the Bash|PowerShell PreToolUse hook,
+    the ``mcp__fastsh`` allow rule and the rules file) or ``uninstall``
+    (removes only those). The executable is resolved the way ``claunch fastsh
+    install`` resolves it: ``FASTSH_EXE``, PATH, then
+    ``%LOCALAPPDATA%\\fastsh\\fastsh.exe``.
+    """
+    body = await _json_body(request)
+    name = body.get("profile")
+    if not isinstance(name, str) or not name.strip():
+        return json_error(400, "profile must be a non-empty profile name")
+    try:
+        target = profile_mod.require(name)
+        if target.name not in {p.name for p in profile_mod.list_all()}:
+            return json_error(400, "profile must name an existing profile")
+        harness_name = lineage.effective_harness(target)
+    except (profile_mod.ProfileError, lineage.LineageError,
+            providers.ProviderError) as exc:
+        return json_error(400, str(exc))
+    if harness_name != harness_registry.CLAUDE_HARNESS:
+        return json_error(400, "fastsh is only available for Claude Code profiles")
+    action = body.get("action")
+    if action not in ("install", "uninstall"):
+        return json_error(400, "action must be 'install' or 'uninstall'")
+    try:
+        if action == "install":
+            binary = fastsh.resolve_binary()
+            lines = await asyncio.to_thread(fastsh.install, target, binary)
+        else:
+            lines = await asyncio.to_thread(fastsh.uninstall, target)
+        state = await asyncio.to_thread(fastsh.status, target)
+    except fastsh.FastshError as exc:
+        return json_error(400, str(exc))
+    except OSError as exc:
+        return json_error(500, f"fastsh {action} failed: {exc}")
+    request.app["profile_facts"].invalidate()
+    return json_response(
+        {
+            "profile": target.name,
+            "action": action,
+            "lines": lines,
+            "fastsh": state,
         }
     )
 
@@ -21664,6 +21774,14 @@ async def h_session_meta(request: web.Request) -> web.Response:
                 info["profile"], info["borrow"],
                 harness_name=info.get("harness") or "",
             )
+        # fastsh is a profile-wide setting (its MCP server, hook, rule file),
+        # not a per-session flag; the detail panel shows whether the session's
+        # profile holds it and links to Settings ▸ Profiles for the toggle.
+        fastsh_view = _session_fastsh_view(
+            session, facts, info.get("profile") or ""
+        )
+        if fastsh_view is not None:
+            info["fastsh"] = fastsh_view
         # Containment, not equality: a session launched with `--worktree`
         # sits in `<repo>/.claude/worktrees/<name>`, which is the workspace
         # the user vouched for with another branch checked out -- not a

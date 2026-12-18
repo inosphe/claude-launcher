@@ -58,13 +58,15 @@ function details({ declared = "auto", target = "auto", first = "auto" } = {}) {
         target, declared, source: declared === null ? "claunch-default" : "declared",
         converged: first === target,
         modes: ["default", "manual", "acceptEdits", "plan", "auto", "bypassPermissions"] },
-      permission_rules: rules() },
+      permission_rules: rules(),
+      fastsh: { installed: true, mcp: { command: "C:\\tools\\fastsh.exe", args: ["mcp"] },
+        hooks: ['"C:/tools/fastsh.exe" hook claude-code'], allowed: true, rule: true } },
     { name: "work:codex", profile: "work", harness: "codex", explicit: true,
-      permission_mode: null, permission_rules: null },
+      permission_mode: null, permission_rules: null, fastsh: null },
     { name: "cx", profile: "cx", harness: "codex", explicit: false,
       directory: "C:\\profiles\\cx",
       harness_policy: { provider: "" }, permission_mode: null,
-      permission_rules: null },
+      permission_rules: null, fastsh: null },
     { name: "broken", error: "profile 'broken' selects unknown harness 'nope'" },
   ];
 }
@@ -203,7 +205,7 @@ vm.runInContext(
   assert.equal(rows.length, 3);
   assert.deepEqual(all(table).filter((n) => n.tag === "th").map((n) => n.text), [
     "Profile", "Harness", "Provider", "Effort", "Permission mode", "Rules",
-    "Pi TUI mode", "Directory",
+    "Pi TUI mode", "fastsh", "Directory",
   ]);
   assert.equal(rows[0].children[0].text, "work");
   assert.equal(rows[0].children[2].text, "deepseek");
@@ -217,7 +219,13 @@ vm.runInContext(
   // Not a pi profile: the pi TUI mode column is a dash, then the path.
   assert.equal(rows[0].children[6].text, "—");
   assert.equal(rows[0].children[6].cls.includes("profile-muted"), true);
-  assert.equal(rows[0].children[7].text, "C:\\profiles\\work");
+  // The fastsh column sits between pi's TUI mode and the directory: installed
+  // reads as positive (green) with an Uninstall button, and the button posts
+  // the toggle to /api/profiles/fastsh.
+  assert.equal(rows[0].children[7].text, "installed");
+  assert.equal(rows[0].children[7].cls.includes("profile-ok"), true);
+  assert.equal(find(rows[0].children[7], (n) => n.tag === "button").text, "Uninstall");
+  assert.equal(rows[0].children[8].text, "C:\\profiles\\work");
 
   // Another harness gets a dash in both Claude Code columns: these are keys
   // it never reads, so an empty cell is the honest answer, not a zero.
@@ -225,10 +233,57 @@ vm.runInContext(
   assert.equal(rows[1].children[4].cls.includes("profile-muted"), true);
   assert.equal(rows[1].children[5].text, "—");
   assert.equal(rows[1].children[5].cls.includes("profile-muted"), true);
+  assert.equal(rows[1].children[7].text, "—");
+  assert.equal(rows[1].children[7].cls.includes("profile-muted"), true);
 
   // A profile the daemon could not describe is reported, not dropped.
   assert.equal(rows[2].children[0].text, "broken");
   assert.match(rows[2].children[1].text, /unknown harness/);
+
+  // --- the fastsh toggle --------------------------------------------------
+  // Installed -> click Uninstall -> POST uninstall -> refreshed row reads
+  // "not installed" (negative/pending) and offers Install.
+  requests.length = 0;
+  const afterUninstall = details();
+  afterUninstall[0].fastsh = { installed: false, mcp: null, hooks: [], allowed: false, rule: false };
+  response = { profiles: [], profile_details: afterUninstall };
+  writeResponse = { profile: "work", action: "uninstall", fastsh: { installed: false } };
+  await find(rows[0].children[7], (n) => n.tag === "form").handlers.submit({ preventDefault() {} });
+  assert.equal(requests[0][0], "/api/profiles/fastsh");
+  assert.equal(requests[0][1].method, "POST");
+  assert.deepEqual(JSON.parse(requests[0][1].body), { profile: "work", action: "uninstall" });
+  let fastshRows = all(find(context.profilesPanel(), (n) => n.tag === "table"))
+    .filter((n) => n.tag === "tr").slice(1);
+  assert.equal(fastshRows[0].children[7].text, "not installed");
+  assert.equal(fastshRows[0].children[7].cls.includes("profile-pending"), true);
+  assert.equal(find(fastshRows[0].children[7], (n) => n.tag === "button").text, "Install");
+  assert.match(textOf(fastshRows[0].children[7]), /fastsh removed from work/);
+
+  // Not installed -> click Install -> POST install -> refreshed row reads
+  // "installed" again.
+  requests.length = 0;
+  response = { profiles: [], profile_details: details() };
+  writeResponse = { profile: "work", action: "install", fastsh: { installed: true } };
+  await find(fastshRows[0].children[7], (n) => n.tag === "form").handlers.submit({ preventDefault() {} });
+  assert.deepEqual(JSON.parse(requests[0][1].body), { profile: "work", action: "install" });
+  fastshRows = all(find(context.profilesPanel(), (n) => n.tag === "table"))
+    .filter((n) => n.tag === "tr").slice(1);
+  assert.equal(fastshRows[0].children[7].text, "installed");
+  assert.equal(fastshRows[0].children[7].cls.includes("profile-ok"), true);
+  assert.match(textOf(fastshRows[0].children[7]), /fastsh installed in work/);
+
+  // A refusal (no fastsh executable on the daemon) is shown on the row, not
+  // swallowed, and the button goes back to the clickable state.
+  ok = false;
+  writeResponse = { error: "no fastsh executable found" };
+  await context.fastshToggle("work", false);
+  assert.match(textOf(context.fastshEditor({ profile: "work",
+    fastsh: { installed: true } })), /no fastsh executable found/);
+  ok = true;
+  // Clear the error/notice state for the later table renders.
+  response = { profiles: [], profile_details: details() };
+  writeResponse = { profile: "work", action: "install", fastsh: { installed: true } };
+  await context.fastshToggle("work", true);
 
   // --- the effort column --------------------------------------------------
   // No layer sets one in this fixture: the cell names the harness default

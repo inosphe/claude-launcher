@@ -131,6 +131,38 @@
       en: "No FAQ entries registered.",
       ko: "등록된 FAQ 항목이 없습니다.",
     },
+    "settings.fastshCell.install": {
+      en: "Install",
+      ko: "설치",
+    },
+    "settings.fastshCell.installed": {
+      en: "installed",
+      ko: "설치됨",
+    },
+    "settings.fastshCell.installed-notice": {
+      en: "fastsh installed in {profile}. Restart sessions of this profile to pick up the MCP server and hook.",
+      ko: "fastsh를 {profile}에 설치했습니다. MCP 서버와 hook을 적용하려면 이 프로필의 세션을 재시작하십시오.",
+    },
+    "settings.fastshCell.installing": {
+      en: "Installing…",
+      ko: "설치 중…",
+    },
+    "settings.fastshCell.not-installed": {
+      en: "not installed",
+      ko: "미설치",
+    },
+    "settings.fastshCell.uninstall": {
+      en: "Uninstall",
+      ko: "제거",
+    },
+    "settings.fastshCell.uninstalled-notice": {
+      en: "fastsh removed from {profile}.",
+      ko: "fastsh를 {profile}에서 제거했습니다.",
+    },
+    "settings.fastshCell.uninstalling": {
+      en: "Uninstalling…",
+      ko: "제거 중…",
+    },
     "settings.ghCard.no-github-host-to": {
       en: "No GitHub host to sign in to: none of the registered repositories (nor the daemon's own directory) has a remote on one.",
       ko: "로그인할 GitHub 호스트가 없습니다. 등록된 저장소(및 데몬 자체 디렉터리) 중 GitHub 호스트에 remote를 둔 것이 없습니다.",

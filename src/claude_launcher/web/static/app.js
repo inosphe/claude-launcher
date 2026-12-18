@@ -50603,6 +50603,11 @@ let effortChoices = [];
 let effortBusy = "";
 let effortNotice = { profile: "", text: "" };
 let effortError = { profile: "", text: "" };
+/* fastsh's one-click install/uninstall: which profile is being written, and
+   what the daemon answered for it. */
+let fastshBusy = "";
+let fastshNotice = { profile: "", text: "" };
+let fastshError = { profile: "", text: "" };
 
 function settingsTabs() {
   const tabs = el("div", "seq-tabs settings-tabs");
@@ -51065,6 +51070,61 @@ function reasoningEffortEditor(row) {
   return box;
 }
 
+async function fastshToggle(profile, install) {
+  fastshBusy = profile;
+  fastshNotice = { profile: "", text: "" };
+  fastshError = { profile: "", text: "" };
+  if (wsOpen) renderWorkspaces();
+  try {
+    const resp = await api("/api/profiles/fastsh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        profile,
+        action: install ? "install" : "uninstall",
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    fastshNotice = {
+      profile,
+      text: install
+        ? tx("settings.fastshCell.installed-notice", { profile })
+        : tx("settings.fastshCell.uninstalled-notice", { profile }),
+    };
+  } catch (err) {
+    fastshError = { profile, text: String(err) };
+  }
+  fastshBusy = "";
+  await refreshProfileSettings();
+}
+
+function fastshEditor(row) {
+  const state = row.fastsh || {};
+  const installed = !!state.installed;
+  const box = el("div", "profile-mode-editor");
+  const form = el("form", "profile-mode-form");
+  const button = el("button", "wf-btn", fastshBusy === row.profile
+    ? (installed ? tx("settings.fastshCell.uninstalling")
+      : tx("settings.fastshCell.installing"))
+    : (installed ? tx("settings.fastshCell.uninstall")
+      : tx("settings.fastshCell.install")));
+  button.type = "submit";
+  button.disabled = !!fastshBusy;
+  form.appendChild(button);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    return fastshToggle(row.profile, !installed);
+  });
+  box.appendChild(form);
+  if (fastshError.profile === row.profile) {
+    box.appendChild(el("p", "wf-error", fastshError.text));
+  } else if (fastshNotice.profile === row.profile) {
+    box.appendChild(el("p", "wf-note", fastshNotice.text));
+  }
+  return box;
+}
+
 function profilesPanel() {
   const panel = el("div", "profiles-panel");
   panel.appendChild(el(
@@ -51094,7 +51154,7 @@ function profilesPanel() {
   const hrow = el("tr", null);
   for (const label of [
     "Profile", "Harness", "Provider", "Effort", "Permission mode", "Rules",
-    "Pi TUI mode", "Directory",
+    "Pi TUI mode", "fastsh", "Directory",
   ]) {
     hrow.appendChild(el("th", null, label));
   }
@@ -51158,6 +51218,19 @@ function profilesPanel() {
     } else {
       const cell = el("td", null, piTuiModeLabel(tui));
       cell.appendChild(piTuiModeEditor(row));
+      tr.appendChild(cell);
+    }
+    const fastshState = row.fastsh;
+    if (!fastshState) {
+      // Another harness: fastsh installs only into Claude Code profiles.
+      tr.appendChild(el("td", "profile-muted", "—"));
+    } else {
+      const cell = el("td", fastshState.installed ? "profile-ok" : "profile-pending",
+        fastshState.installed
+          ? tx("settings.fastshCell.installed")
+          : tx("settings.fastshCell.not-installed"));
+      if (fastshState.error) cell.title = fastshState.error;
+      cell.appendChild(fastshEditor(row));
       tr.appendChild(cell);
     }
     tr.appendChild(el("td", null, row.directory || ""));
@@ -69500,6 +69573,21 @@ function renderSession(data) {
       dl, "profile / harness", profileHarnessLabel(s.profile, s.harness),
       (data.harness || {}).description
     );
+    // fastsh belongs to the profile (MCP server, PreToolUse hook, rule file),
+    // so the row shows the profile's state and links to where it is changed:
+    // Settings ▸ Profiles has the install/uninstall toggle for each profile.
+    if (s.fastsh) {
+      const installed = !!s.fastsh.installed;
+      dl.appendChild(el("dt", null, "fastsh"));
+      const dd = el("dd", null, installed ? "installed · " : "not installed · ");
+      dd.className = installed ? "profile-ok" : "profile-pending";
+      if (s.fastsh.error) dd.title = s.fastsh.error;
+      const link = el("a", null, "profile settings");
+      link.href = "#/settings/profiles";
+      link.title = "install or uninstall fastsh in this profile's settings";
+      dd.appendChild(link);
+      dl.appendChild(dd);
+    }
     // What the session declared itself to be at creation, and what it last
     // published about its progress (daemon/progress.py). The status file is
     // named, never opened: it is the run's, read by whoever wrote it.
