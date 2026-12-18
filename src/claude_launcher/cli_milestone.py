@@ -66,6 +66,10 @@ def _cmd_state(args) -> int:
           f"blocked {st['blocked']} closed {len(st['closed'])}/{st['scopes']}"
           + (f" unknown {st['unknown']}" if st.get("unknown") else "")
           + "".join(f"\n  {s}: {b.get('text')}" for s, b in (st.get("blocked_kinds") or {}).items())
+          # claunch-blpc2: a decision scope is not in the hold list; say which
+          # label keeps it and the command that clears it.
+          + "".join(f"\n  {s}: {milestone.LABEL_DECISION} -- clear with: "
+                    f"{milestone.decision_clear_command(args.spec, s)}" for s in st.get("decision") or [])
           + "".join(f"\n  warning: {w}" for w in st.get("warnings") or [])
           + (f"\n  prereq {st['prereq']['state']}: {st['prereq']['error']}"
              if (st.get("prereq") or {}).get("state") not in ("ok", "unset", None) else ""))
@@ -344,7 +348,9 @@ def _cmd_hold(args) -> int:
     tail = _released(args, out, "hold 해제") if args.release and out["changed"] else ""
     _emit(args, {"ok": True, **out},
           f"{args.scope}: {'held' if out['held'] else 'released'}"
-          + ("" if out["changed"] else " (unchanged)") + tail)
+          + ("" if out["changed"] else " (unchanged)") + tail
+          + (f"\nstill waiting on a decision (label {milestone.LABEL_DECISION}), "
+             f"not released by hold: {out['clear']}" if out.get("decision_wait") else ""))
     return 0
 
 

@@ -2207,6 +2207,15 @@ def mark_decision(board, name: str, scope: str, url: str = "", *,
     return {"scope": scope, "decision": not clear, "changed": has == clear}
 
 
+def decision_clear_command(name: str, scope: str) -> str:
+    """The command that takes ``scope`` out of decision wait
+    (:data:`LABEL_DECISION`): only :func:`mark_decision` with ``clear``
+    removes that label -- ``hold --release`` removes :data:`LABEL_HOLD`
+    alone (claunch-blpc2)."""
+    import shlex
+    return f"claunch milestone decision {shlex.quote(scope)} --spec {shlex.quote(name)} --clear"
+
+
 def hold(board, name: str, scope: str, reason: str = "", *,
          release: bool = False, by: str = "") -> dict:
     """Hold ``scope`` while a question to the user about it is open, or
@@ -2214,15 +2223,25 @@ def hold(board, name: str, scope: str, reason: str = "", *,
     answers ``held``) and not assigned (:func:`state` keeps it out of
     ``ready``). The scheduler holds before it asks and releases when the
     answer has come (claunch-60fzx: a scope merged at 23:28 while the user's
-    answer to the question about it came at 23:31)."""
+    answer to the question about it came at 23:31).
+
+    A release leaves :data:`LABEL_DECISION` alone -- the two labels mean
+    different things -- but says when it is still on the scope
+    (``decision_wait`` and the ``clear`` command): a scope released here
+    still does not integrate while it waits on a decision (claunch-blpc2)."""
     row = _scope(board, name, scope)
-    has = LABEL_HOLD in _labels(row)
+    labels = _labels(row)
+    has = LABEL_HOLD in labels
     who = f" (by {by})" if by else ""
     if release:
         if has:
             board.update(scope, "--remove-label", LABEL_HOLD)
             board.comment(scope, f"{HOLD_RELEASED}: {reason}".rstrip(": ") + who)
-        return {"scope": scope, "held": False, "changed": has}
+        out = {"scope": scope, "held": False, "changed": has,
+               "decision_wait": LABEL_DECISION in labels}
+        if out["decision_wait"]:
+            out["clear"] = decision_clear_command(name, scope)
+        return out
     if not reason.strip():
         raise MilestoneError("hold: --reason is required (what the user is asked)")
     if not has:
@@ -4768,9 +4787,14 @@ def _integrate_impl(board, name: str, scope: str, *, worktree: str, branch: str,
     if row.get("status") == "closed" and has_merged:
         raise MilestoneError(f"{scope}: already closed")
     if partial or {LABEL_RECONCILE, LABEL_DECISION, LABEL_HOLD} & set(labels):
+        if not partial and LABEL_RECONCILE not in labels and LABEL_DECISION in labels:
+            # claunch-blpc2: name the label and the one command that clears
+            # it -- hold --release does not, and the hold list does not show it.
+            clear = decision_clear_command(name, scope)
+            return {"scope": scope, "result": "held", "label": LABEL_DECISION, "clear": clear,
+                    "why": f"it waits on a decision (label {LABEL_DECISION}; clear with: {clear})"}
         why = ("a partial result is not merged" if partial else
                "a reconcile request is open" if LABEL_RECONCILE in labels else
-               "it waits on a decision" if LABEL_DECISION in labels else
                "the scheduler holds it: a question to the user is open")
         return {"scope": scope, "result": "held", "why": why}
     claimed = _claimed_by(row)
