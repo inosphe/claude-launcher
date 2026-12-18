@@ -290,3 +290,131 @@ def test_the_settings_are_bounded():
     assert lcc.config({"link_card_interval": "x"})["interval"] == lcc.TICK
     for k in ("link_card_clock", "link_card_interval", "link_card_give_up"):
         assert k in store.DAEMON_DEFAULTS
+
+
+# -- the cold server table (claunch-5ms4g) ------------------------------------------
+
+import threading as _threading
+import time as _time
+
+from claude_launcher import thread_cards_gds6 as G
+
+
+def test_a_cold_lookup_waits_for_the_first_build_and_a_built_table_answers_at_once():
+    gate = _threading.Event()
+    calls = []
+
+    def build():
+        calls.append(1)
+        gate.wait(5)
+        return {"ws": [SERVER]}
+
+    table = G.ServerTable(build)
+    assert table.cold
+    _threading.Timer(0.3, gate.set).start()
+    t0 = _time.monotonic()
+    assert table.lookup("ws", wait=10) == (SERVER, "")
+    assert 0.2 < _time.monotonic() - t0 < 5, "the cold lookup waited for the running build"
+    t0 = _time.monotonic()
+    assert table.lookup("ws", wait=10) == (SERVER, "")
+    assert _time.monotonic() - t0 < 0.1 and len(calls) == 1, "a built table answers without a build"
+
+
+def test_warm_starts_one_build_without_waiting_and_a_lookup_joins_it():
+    gate = _threading.Event()
+    calls = []
+
+    def build():
+        calls.append(1)
+        gate.wait(5)
+        return {"ws": [SERVER]}
+
+    table = G.ServerTable(build)
+    t0 = _time.monotonic()
+    table.warm()
+    table.warm()
+    assert _time.monotonic() - t0 < 0.2, "warm does not wait for the build"
+    _threading.Timer(0.2, gate.set).start()
+    assert table.lookup("ws", wait=10) == (SERVER, "")
+    assert len(calls) == 1, "the warm build and the lookup are one build"
+
+
+def test_after_a_build_that_raised_the_next_cold_lookup_waits_for_the_new_build(caplog):
+    outcomes = [RuntimeError("board unreadable"), "slow"]
+    gate = _threading.Event()
+
+    def build():
+        what = outcomes.pop(0)
+        if isinstance(what, Exception):
+            raise what
+        gate.wait(5)
+        return {"ws": [SERVER]}
+
+    table = G.ServerTable(build)
+    with caplog.at_level("WARNING", logger="claunch.thread_cards_gds6"):
+        server, why = table.lookup("ws", wait=5)
+        assert server is None and "아직 읽지 못했다" in why and "다시 시도" in why
+        _deadline = _time.monotonic() + 5
+        while table._running is not None and _time.monotonic() < _deadline:
+            _time.sleep(0.01)
+    assert [r.getMessage() for r in caplog.records] == [
+        "gds6 card server table: build failed: board unreadable"], "one line per failed build"
+    _threading.Timer(0.3, gate.set).start()
+    assert table.lookup("ws", wait=10) == (SERVER, ""), "the second cold lookup waited for its build"
+
+
+def test_warm_skips_a_daemon_with_no_registered_workspace(monkeypatch):
+    kicked = []
+    monkeypatch.setattr(G, "_board_dirs", lambda: [])
+    monkeypatch.setattr(G.SERVERS, "warm", lambda: kicked.append(1))
+    assert tlc.warm() is False and kicked == []
+    monkeypatch.setattr(G, "_board_dirs", lambda: ["F:/repo"])
+    assert tlc.warm() is True and kicked == [1]
+
+
+def test_the_post_waits_longer_than_a_cold_build_and_the_client_longer_than_the_post():
+    assert tlc.POST_COLD_WAIT >= 30, "a cold build measured 18.8 s for 12 boards"
+    assert tlc.POST_CLIENT_TIMEOUT > tlc.POST_COLD_WAIT
+
+
+def test_the_clock_warms_the_table_once_after_its_delay_even_when_disabled(tmp_path):
+    import asyncio
+    st, _tid = _store(tmp_path)
+    warmed = []
+    clock = lcc.Clock(threads=st, server_for=lambda ws: None, read=lambda *a: {}, notify=lambda *a: True,
+                      cfg={"link_card_clock": False, "link_card_interval": 15}, initial=0.01,
+                      warm=lambda: warmed.append(_time.monotonic()))
+
+    async def go():
+        clock.start()
+        await asyncio.sleep(0.3)
+        await clock.shutdown()
+
+    asyncio.run(go())
+    assert len(warmed) == 1
+    assert lcc.INITIAL >= 20, "the warm-up waits for session restore"
+
+
+# -- an open pane sees the new status (claunch-f2vpy) ---------------------------------
+
+def test_a_status_change_moves_updated_at_and_a_same_status_write_does_not(tmp_path, monkeypatch):
+    st, tid = _store(tmp_path)
+    seq = st.post("s1", tid, "", link={"workspace": "ws", "path": ROUTE, "title": "결정"})["message"]["seq"]
+    stamps = iter(["2026-12-18T10:00:0%d+00:00" % i for i in range(1, 9)])
+    monkeypatch.setattr(S, "_now", lambda: next(stamps))
+
+    def row():
+        t = st.read(tid, reader="s1")["thread"]
+        return t["updated_at"], t["last_seq"]
+
+    before = row()
+    st.set_link_state(seq, {"status": "waiting"})
+    waiting = row()
+    assert waiting[0] != before[0] and waiting[1] == before[1], "a new status moves updated_at, not last_seq"
+    st.set_link_state(seq, {"status": "waiting", "checked_at": "later"})
+    assert row() == waiting, "the same status does not move it"
+    st.set_link_state(seq, {"status": "answered", "answer": {"option": "x"}})
+    answered = row()
+    assert answered[0] != waiting[0] and answered[1] == before[1]
+    st.set_link_state(seq, {"status": "answered", "answer": {"option": "x"}, "gave_up": True})
+    assert row()[0] != answered[0], "giving up shows on the card too"

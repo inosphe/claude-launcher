@@ -3241,8 +3241,9 @@ function ThreadsPaneModule(deps) {
     }));
   }
 
-  /* The in-place state of a conversation's entries: an ask's answer and a
-     message's resend/revert marks (claunch-etw0s, claunch-tpbqz). Both
+  /* The in-place state of a conversation's entries: an ask's answer, a
+     message's resend/revert marks (claunch-etw0s, claunch-tpbqz) and a link
+     card's status (claunch-f2vpy). All
      land on existing entries without a new message, so a kept list whose
      signature misses them would never redraw them. Plain new messages
      contribute nothing -- the kept-list check already watches the count
@@ -3252,6 +3253,11 @@ function ThreadsPaneModule(deps) {
       const d = m.data || {};
       if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}:${(d.withdrawal || {}).kind || ""}${(d.withdrawal || {}).by || ""}:${(d.nudge || {}).stopped_at || ""}`;
       if (d.fleet_proposal) return `${m.seq}:fp:${d.status || ""}`;
+      // A link card's status, recorded in place by the daemon (claunch-f2vpy).
+      if (d.link_card) {
+        const st = d.link_card.state || {};
+        return `${m.seq}:lc:${st.status || ""}:${st.gave_up ? 1 : 0}`;
+      }
       if (d.reverted_at) return `${m.seq}:r:${d.reverted_at}`;
       const n = (d.resent_at || []).length;
       return n ? `${m.seq}:s:${n}` : "";

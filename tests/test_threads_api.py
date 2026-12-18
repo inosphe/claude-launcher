@@ -4494,3 +4494,38 @@ def test_a_link_card_is_refused_for_an_unknown_workspace_and_read_with_its_addre
             "the polled list carries no addresses"
 
     run(tmp_path, scenario)
+
+
+def test_the_first_link_card_after_a_start_waits_for_the_cold_server_table(tmp_path, monkeypatch):
+    """claunch-5ms4g: right after a daemon start the gds6 server table is
+    still being built (18.8 s for 12 boards measured), and the first post
+    used to give up after 5 s. A cold table is now waited for: the build
+    here finishes after 1 s, and the post waits for it and lands."""
+    import threading
+    from claude_launcher import store as cfg_store
+    from claude_launcher import thread_cards_gds6 as G
+
+    server = "https://gds6.example.com"
+    gate = threading.Event()
+
+    def build():
+        gate.wait(10)
+        return {"shelter-zero": [server]}
+
+    monkeypatch.setattr(G, "SERVERS", G.ServerTable(build))
+    monkeypatch.setattr(cfg_store, "daemon_config", lambda: {})
+    route = "#/frames/f1?tab=delivery"
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "gds6"}))["thread"]["id"]
+        threading.Timer(1.0, gate.set).start()
+        t0 = time.monotonic()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "link": {"workspace": "shelter-zero", "path": route, "title": "t"}})
+        assert time.monotonic() - t0 >= 0.9, "the post waited for the build"
+        assert res["message"]["data"]["link_card"]["workspace"] == "shelter-zero"
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-1]["data"]["link_card"]["links"] == [
+            {"name": "gds6.example.com", "url": f"{server}/w/shelter-zero/plane/{route}"}]
+
+    run(tmp_path, scenario)

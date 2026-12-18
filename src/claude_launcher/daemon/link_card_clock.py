@@ -34,7 +34,9 @@ from .. import thread_link_cards as tlc
 log = logging.getLogger("claunch.daemon.link_card_clock")
 
 TICK = 60.0
-INITIAL = 30.0
+#: Seconds after the daemon start before the first pass and the server table
+#: warm-up (claunch-5ms4g): after session restore has had the machine.
+INITIAL = 25.0
 MIN_INTERVAL = 15.0
 MAX_INTERVAL = 3600.0
 GIVE_UP = 7 * 86400.0
@@ -78,14 +80,19 @@ class Clock:
     ``set_link_state``); ``server_for(ws)`` names the workspace's server or
     None; ``read(server, ws, routes)`` is :func:`thread_link_cards.read_states`;
     ``notify(session, key, text)`` hands one line to a live session and
-    answers whether it did."""
+    answers whether it did. ``warm()`` runs once after the initial delay,
+    whether or not the clock is enabled: it starts building the gds6 server
+    table in the background so the first link card posted after a restart
+    does not wait for it (claunch-5ms4g); the delay keeps its board reads
+    out of the way of session restore."""
 
     def __init__(self, *, threads: Any, server_for: Callable[[str], Optional[str]],
                  read: Callable[[str, str, List[str]], Dict[str, dict]],
                  notify: Callable[[str, str, str], bool],
                  cfg: Optional[Dict[str, Any]] = None, clock: Callable[[], float] = time.time,
-                 initial: float = INITIAL) -> None:
+                 initial: float = INITIAL, warm: Optional[Callable[[], Any]] = None) -> None:
         self.threads, self.server_for, self.read, self.notify = threads, server_for, read, notify
+        self.warm = warm
         self.cfg, self.clock, self.initial = cfg, clock, initial
         self.task: Optional[asyncio.Task] = None
         self.last: Optional[Dict[str, Any]] = None
@@ -104,6 +111,13 @@ class Clock:
     async def _run(self) -> None:
         if self.initial > 0:
             await asyncio.sleep(self.initial)
+        if self.warm is not None:
+            try:
+                await asyncio.to_thread(self.warm)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- the post waits for a cold table instead
+                log.warning("link card: warming the gds6 server table failed: %s", exc)
         while True:
             conf = config(self.cfg)
             if conf["enabled"]:
@@ -208,6 +222,6 @@ def install(app) -> "Clock":
 
     clock = Clock(threads=_Threads(), server_for=server_for,
                   read=lambda server, ws, routes: thread_link_cards.read_states(server, ws, routes),
-                  notify=notify)
+                  notify=notify, warm=thread_link_cards.warm)
     app["link_card_clock"] = clock
     return clock

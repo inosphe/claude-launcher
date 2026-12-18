@@ -36,8 +36,15 @@ from . import planner_http
 BATCH = 50
 #: Seconds one status read waits.
 READ_TIMEOUT = 10.0
-#: Seconds the post and the thread read wait for the workspace table.
-POST_WAIT = 5.0
+#: Seconds the post waits for the workspace table while none has been built
+#: yet: the first build after a daemon start reads every registered board's
+#: milestone epics (18.8 s for 12 boards measured, claunch-5ms4g). A built
+#: table, even a stale one, answers at once, so only a cold post waits.
+POST_COLD_WAIT = 45.0
+#: Seconds a client posting a link card waits for the daemon's answer: the
+#: cold wait plus the ordinary 30 s.
+POST_CLIENT_TIMEOUT = POST_COLD_WAIT + 30.0
+#: Seconds the thread read waits for the workspace table.
 READ_WAIT = 1.0
 STATUSES = ("waiting", "answered", "gone")
 
@@ -48,6 +55,12 @@ OPENER: planner_http.Opener = planner_http._open
 def server_for(ws: str, wait: float = 0.0) -> Tuple[Optional[str], str]:
     from . import thread_cards_gds6
     return thread_cards_gds6.server_for(ws, wait)
+
+
+def warm() -> bool:
+    """Start building the workspace table in the background (claunch-5ms4g)."""
+    from . import thread_cards_gds6
+    return thread_cards_gds6.warm()
 
 
 def links_for(ws: str, route: str, wait: float = READ_WAIT) -> Tuple[List[dict], str]:
