@@ -92,6 +92,31 @@ time, with each issue and session as a link.
   `thread_reply`. Readers that draw no card (a guest's terminal block, a
   notice, `thread_read`) get the same rows as a markdown list in the body.
 
+### Pointing the user at a gds6 screen: thread_link_card
+
+When the user has to look at or answer something on a gds6 planner screen --
+a design decision, a delivery to approve, pending values -- post
+`thread_link_card` instead of writing the path in a reply. The pane draws a
+card with the fields and an 「열기」 button; when the daemon is set with more
+than one address for the planner (LAN and relays), the card offers them in a
+list and the browser remembers the choice.
+
+- `workspace` is the planner workspace (e.g. `shelter-zero`) and is
+  required: the root `/plane/` is not linked. `path` is the hash route under
+  `/w/<workspace>/plane/`, starting with `#/` -- `#/frames/<frame>?tab=delivery`,
+  `#/frames/<frame>?tab=delivery&decision=<impl id>` for one decision card,
+  `#/pending-values`. Never write a full URL or a host: the daemon adds the
+  addresses, and refuses a route with a scheme, host or `..`.
+- Fill what the user needs to decide without opening the screen first:
+  `scope_id`/`scope_title`, `milestone`, `worker`, the one-line `question`,
+  your `recommendation`, and `waiting` (what waits on the answer). Give
+  `decision` when the screen is one decision.
+- When gds6 reports the screen answered or gone, the daemon types one line
+  into your session and into `waiting_session` when you name it
+  (`impl.44b7e02213e3 답함: extend-front-point`). You need not poll it.
+- Readers that draw no card get the same fields as text in the body,
+  including the workspace and the route.
+
 ### Asking the user to run something: thread_shell_request
 
 A proposal made with `shell_suggest` waits in your session's `❯ cli` pane,

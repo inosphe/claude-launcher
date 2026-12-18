@@ -4446,3 +4446,51 @@ def test_the_owner_carries_what_it_was_not_typed(tmp_path):
         assert res["carried"] == {"messages": 2, "more": 0}
         assert "하나" in mgr.sessions["s1"].delivered[-1] and "둘" in mgr.sessions["s1"].delivered[-1]
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_link_card_is_refused_for_an_unknown_workspace_and_read_with_its_addresses(tmp_path, monkeypatch):
+    """claunch-qssy1: ``link`` on a post makes a gds6 page link card. Its
+    workspace must be one a milestone planner block names, its route must stay
+    under the planner screen, and the read joins the route to every public
+    address the setting names for the workspace's server."""
+    from claude_launcher import store as cfg_store
+    from claude_launcher import thread_link_cards
+
+    server = "http://127.0.0.1:8888"
+    monkeypatch.setattr(thread_link_cards, "server_for",
+                        lambda ws, wait=0.0: (server, "") if ws == "shelter-zero" else (None, "no planner block"))
+    monkeypatch.setattr(cfg_store, "daemon_config", lambda: {"fleet_planner_public": {server: [
+        {"name": "LAN", "url": "https://yusanghyun-d06:8443/t/gds6"},
+        {"name": "relay", "url": "https://relay.example/t/gds6"}]}})
+    route = "#/frames/f1?tab=delivery&decision=impl.44b7e02213e3"
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "gds6"}))["thread"]["id"]
+        bad = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "link": {"workspace": "nowhere", "path": route, "title": "t"}}, status=400)
+        assert "not a known gds6 planner workspace" in bad["error"] and "no planner block" in bad["error"]
+        bad = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "link": {"workspace": "shelter-zero", "path": "https://x/#/a",
+                                                   "title": "t"}}, status=400)
+        assert "hash route" in bad["error"]
+        bad = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "link": {"path": route, "title": "t"}}, status=400)
+        assert "workspace is required" in bad["error"]
+        before = len((await req("GET", f"/api/threads/{tid}"))["messages"])
+        link = {"workspace": "shelter-zero", "path": route, "title": "결정 하나", "question": "앞점 연장?",
+                "recommendation": "extend-front-point"}
+        res = await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "봐 주세요", "link": link})
+        assert res["message"]["data"]["link_card"] == {**link, "lead": "봐 주세요"}
+        read = await req("GET", f"/api/threads/{tid}")
+        assert len(read["messages"]) == before + 1
+        card = read["messages"][-1]["data"]["link_card"]
+        assert card["links"] == [
+            {"name": "LAN", "url": "https://yusanghyun-d06:8443/t/gds6/w/shelter-zero/plane/" + route},
+            {"name": "relay", "url": "https://relay.example/t/gds6/w/shelter-zero/plane/" + route}]
+        body = read["messages"][-1]["body"]
+        assert "앞점 연장?" in body and "extend-front-point" in body and "/w/shelter-zero/plane/" + route in body
+        listed = await req("GET", "/api/threads?session=s1")
+        assert "links" not in listed["threads"][0]["last"]["data"]["link_card"], \
+            "the polled list carries no addresses"
+
+    run(tmp_path, scenario)

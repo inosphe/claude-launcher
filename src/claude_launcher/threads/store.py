@@ -118,6 +118,7 @@ import re
 import secrets
 import sqlite3
 import time
+import urllib.parse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -950,6 +951,130 @@ def work_report_body(text, report: dict) -> str:
     return body
 
 
+#: A gds6 page link card (claunch-qssy1): a card that opens one planner screen
+#: of a gds6 workspace. The poster names the workspace and a hash route under
+#: ``/w/<workspace>/plane/``; the address (LAN, relay) is never written here --
+#: the thread read joins the route to every public address the daemon setting
+#: names, so a changed relay moves every card. ``state`` is the daemon's: what
+#: the gds6 status read last said about the screen (waiting / answered / gone).
+LINK_FIELDS = ("workspace", "path", "title", "scope_id", "scope_title", "milestone", "worker",
+               "question", "recommendation", "waiting", "decision", "waiting_session")
+LINK_REQUIRED = ("workspace", "path", "title")
+LINK_LABELS = {"scope_id": "범위", "milestone": "마일스톤", "worker": "작업자", "question": "질문",
+               "recommendation": "추천", "waiting": "대기 중", "decision": "결정",
+               "waiting_session": "대기 세션"}
+LINK_MAX_LINE = 500
+LINK_MAX_TITLE = 200
+LINK_MAX_ROUTE = 500
+LINK_WORKSPACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}")
+LINK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\-]{0,119}")
+#: The characters a route may hold: the unreserved and sub-delim set of a URL
+#: fragment, ``%`` escapes included. No quote, angle bracket, backslash or
+#: space, so the route is the same string in an href and in a terminal.
+LINK_ROUTE_RE = re.compile(r"#/[A-Za-z0-9\-._~!$&()*+,;=:@/?%]*")
+#: The final states of :func:`link_card` ``state.status``.
+LINK_FINAL = ("answered", "gone")
+
+
+def link_route(value) -> str:
+    """A planner hash route as kept: ``#/frames/f1?tab=delivery``.
+
+    The route is relative to the workspace's planner screen
+    (``/w/<workspace>/plane/``): it starts with ``#/`` (a leading ``/plane/``
+    is dropped, the form the issue examples are written in), and names no
+    scheme, host, parent segment (``..``, escaped or not), empty segment
+    (``//``) or backslash. Which routes gds6 serves is gds6's: any route of
+    that form is kept."""
+    if not isinstance(value, str) or not value.strip():
+        raise ThreadError("link.path is required: a hash route under /w/<workspace>/plane/, e.g. "
+                          "#/frames/<frame>?tab=delivery")
+    route = value.strip()
+    for prefix in ("/plane/", "plane/"):
+        if route.startswith(prefix):
+            route = route[len(prefix):]
+            break
+    if not route.startswith("#/"):
+        raise ThreadError(f"link.path {value!r} is not a hash route: it starts with '#/' and is relative "
+                          "to /w/<workspace>/plane/ (no scheme, host or /w/ prefix)")
+    if len(route) > LINK_MAX_ROUTE:
+        raise ThreadError(f"link.path is at most {LINK_MAX_ROUTE} characters")
+    if not LINK_ROUTE_RE.fullmatch(route):
+        raise ThreadError(f"link.path {value!r} holds a character a route does not take")
+    if re.search(r"%(?![0-9A-Fa-f]{2})", route):
+        raise ThreadError(f"link.path {value!r} holds a broken %-escape")
+    try:
+        plain = urllib.parse.unquote(route, errors="strict")
+    except UnicodeDecodeError:
+        raise ThreadError(f"link.path {value!r} holds a broken %-escape") from None
+    if "//" in plain or "\\" in plain or "://" in plain or ".." in plain:
+        raise ThreadError(f"link.path {value!r} names a parent, host or empty segment: "
+                          "a route stays under the workspace's planner screen")
+    return route
+
+
+def link_card(value) -> Optional[dict]:
+    """A link card as the store keeps it, or None when none was given.
+
+    ``{workspace, path, title, scope_id?, scope_title?, milestone?, worker?,
+    question?, recommendation?, waiting?, decision?, waiting_session?}``, each
+    one line. Whether the workspace is one the daemon knows is the API's
+    check (it needs the boards); this checks the form."""
+    if value in (None, {}):
+        return None
+    if not isinstance(value, dict):
+        raise ThreadError("link must be an object with 'workspace', 'path' and 'title'")
+    unknown = sorted(set(value) - set(LINK_FIELDS))
+    if unknown:
+        raise ThreadError("link has no field " + ", ".join(unknown) + ": it holds " + ", ".join(LINK_FIELDS))
+    for k in LINK_REQUIRED:
+        if value.get(k) in (None, ""):
+            raise ThreadError(f"link.{k} is required" + (
+                ": the gds6 planner workspace (e.g. shelter-zero); the root /plane/ is not linked"
+                if k == "workspace" else ""))
+    ws = value.get("workspace")
+    if not isinstance(ws, str) or not LINK_WORKSPACE_RE.fullmatch(ws.strip()):
+        raise ThreadError(f"link.workspace {ws!r} is not a workspace name")
+    out = {"workspace": ws.strip(), "path": link_route(value.get("path")),
+           "title": _work_line(value.get("title"), "link.title", LINK_MAX_TITLE)}
+    for k in LINK_FIELDS[3:]:
+        raw = value.get(k)
+        if raw in (None, ""):
+            continue
+        line = _work_line(raw, f"link.{k}", LINK_MAX_LINE)
+        if k in ("scope_id", "decision") and not LINK_ID_RE.fullmatch(line):
+            raise ThreadError(f"link.{k} {raw!r} is not an id")
+        if k == "waiting_session" and (not WORK_SESSION_RE.fullmatch(line) or "@" in line):
+            raise ThreadError(f"link.waiting_session {raw!r} is not a session name of this daemon")
+        out[k] = line
+    return out
+
+
+def link_card_text(card: dict) -> str:
+    """The card as markdown for readers without it (a terminal block, a
+    notice, ``thread_read``): enough to find the screen and to answer --
+    the workspace and route, the question and the recommendation."""
+    lines = [f"**[gds6 링크] {card['title']}**"]
+    if card.get("scope_id") or card.get("scope_title"):
+        lines.append(f"- {LINK_LABELS['scope_id']}: "
+                     + " ".join(x for x in (card.get("scope_id"), card.get("scope_title")) if x))
+    for k in ("milestone", "worker", "question", "recommendation", "waiting", "decision", "waiting_session"):
+        if card.get(k):
+            lines.append(f"- {LINK_LABELS[k]}: {card[k]}")
+    lines.append(f"- 화면: {card['workspace']} /w/{card['workspace']}/plane/{card['path']}")
+    return "\n".join(lines)
+
+
+def link_card_body(text, card: dict) -> str:
+    """The body of a link card message: the author's lead, then the text form."""
+    if text is not None and not isinstance(text, str):
+        raise ThreadError("text must be a string")
+    lead = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    body = (lead + "\n\n" if lead else "") + link_card_text(card)
+    if len(body) > MAX_BODY:
+        raise ThreadError(f"the link card as text is {len(body)} characters, at most {MAX_BODY}")
+    return body
+
+
 #: A shell request card (claunch-ontps): a proposal an agent put in its own
 #: session's shell (``shell_suggest``), posted in a thread so the user sees it
 #: where they read the session and can accept it there. The fields come from
@@ -1582,7 +1707,7 @@ class ThreadStore:
 
     def post(self, actor: str, tid: str, text, *, images=None, kind=None, ref=None, data=None,
              system: bool = False, files=None, reply_to=None, embeds=None, work=None,
-             shell=None) -> dict:
+             shell=None, link=None) -> dict:
         """A message: text, attached ``images``, or both. ``kind``, ``ref``
         and ``data`` give it an operator conversation's structure; ``system``
         writes it as the daemon (``author`` ``system``) on ``actor``'s
@@ -1598,11 +1723,21 @@ class ThreadStore:
         every reader that draws no card still gets the report. ``shell``
         makes it a shell request card (claunch-ontps, :func:`shell_request`)
         the same way, in ``data["shell_request"]``; the caller resolves it
-        from the daemon's proposal queue, so this store trusts its fields."""
+        from the daemon's proposal queue, so this store trusts its fields.
+        ``link`` makes it a gds6 page link card (claunch-qssy1,
+        :func:`link_card`) in ``data["link_card"]``; the caller has checked
+        that its workspace is one the daemon knows."""
         report = work_report(work)
         request = shell_request(shell)
-        if report is not None and request is not None:
-            raise ThreadError("a message is a work report or a shell request, not both")
+        card = link_card(link)
+        if sum(x is not None for x in (report, request, card)) > 1:
+            raise ThreadError("a message is one card: a work report, a shell request or a link card")
+        if card is not None:
+            if data or kind not in (None, "message"):
+                raise ThreadError("a link card is a plain message: it takes no kind or data")
+            lead = text.strip() if isinstance(text, str) else ""
+            text = link_card_body(text, card)
+            data = {"link_card": {**card, "lead": lead} if lead else card}
         if request is not None:
             if data or kind not in (None, "message"):
                 raise ThreadError("a shell request is a plain message: it takes no kind or data")
@@ -3188,6 +3323,50 @@ class ThreadStore:
             db.execute("UPDATE messages SET data = ? WHERE seq = ?", (raw, int(seq)))
             if touch:
                 db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), r["thread"]))
+            return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
+
+    def open_link_cards(self) -> list:
+        """The link cards (claunch-qssy1) the status clock still reads: in an
+        open thread, with no final ``state`` (:data:`LINK_FINAL`) and not
+        given up. Each ``{thread, seq, id, owner, poster, at, card}``;
+        ``poster`` is the session that wrote it (a guest's own name, else the
+        thread's owner)."""
+        out = []
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT m.seq, m.mid, m.thread, m.session, m.guest, m.author, m.at, m.data FROM messages m"
+                " JOIN threads t ON t.id = m.thread"
+                " WHERE t.status = 'open' AND m.data IS NOT NULL"
+                " AND json_extract(m.data, '$.link_card') IS NOT NULL ORDER BY m.seq").fetchall()
+        for r in rows:
+            try:
+                card = (json.loads(r["data"]) or {}).get("link_card")
+            except ValueError:
+                continue
+            if not isinstance(card, dict):
+                continue
+            state = card.get("state") if isinstance(card.get("state"), dict) else {}
+            if state.get("status") in LINK_FINAL or state.get("gave_up"):
+                continue
+            out.append({"thread": r["thread"], "seq": int(r["seq"]), "id": r["mid"], "owner": r["session"],
+                        "poster": r["guest"] or r["session"], "at": r["at"], "card": card})
+        return out
+
+    def set_link_state(self, seq: int, state: dict) -> Optional[dict]:
+        """Record what the gds6 status read said about link card ``seq``
+        (``data.link_card.state``). The thread's ``updated_at`` is not
+        moved: a status the daemon read is not a message. None when the
+        message is gone or is no link card."""
+        with self._write() as db:
+            r = db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone()
+            if r is None or not r["data"]:
+                return None
+            data = json.loads(r["data"])
+            card = data.get("link_card") if isinstance(data, dict) else None
+            if not isinstance(card, dict):
+                return None
+            data["link_card"] = {**card, "state": dict(state)}
+            db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
 
     def record_delivery(self, owner: str, seq: int, *, resent: bool = False, reverted: bool = False) -> dict:

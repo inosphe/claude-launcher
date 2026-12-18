@@ -1112,3 +1112,38 @@ def test_the_work_report_tool_is_listed_with_the_stores_states():
     assert item["properties"]["state"]["enum"] == list(threads_mcp.WORK_STATES)
     assert item["required"] == ["title", "state"]
     assert "thread_work_report" in threads_mcp.INSTRUCTIONS
+
+
+# -- thread_link_card (claunch-qssy1) --------------------------------------------
+
+LINK_ROUTE = "#/frames/f1?tab=delivery&decision=impl.44b7e02213e3"
+
+
+def test_thread_link_card_posts_the_fields_as_link(monkeypatch):
+    client = WorkClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    threads_mcp.call_tool("thread_link_card", {
+        "thread_id": "th-1", "workspace": "shelter-zero", "path": LINK_ROUTE, "title": "결정",
+        "question": "앞점 연장?", "waiting_session": "s7-w3", "worker": ""})
+    assert client.calls == [("POST", "/api/threads/th-1/messages", {
+        "session": "s7", "text": "", "link": {"workspace": "shelter-zero", "path": LINK_ROUTE, "title": "결정",
+                                              "question": "앞점 연장?", "waiting_session": "s7-w3"}})]
+
+
+def test_thread_link_card_opens_a_thread_only_for_a_card_the_store_takes(monkeypatch):
+    client = WorkClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    import pytest as _pytest
+    with _pytest.raises(threads_mcp.ThreadMcpError, match="hash route"):
+        threads_mcp.call_tool("thread_link_card", {"thread_title": "gds6", "workspace": "ws",
+                                                   "path": "https://evil.example/", "title": "t"})
+    assert client.calls == []
+    res = threads_mcp.call_tool("thread_link_card", {"thread_title": "gds6", "workspace": "ws",
+                                                     "path": LINK_ROUTE, "title": "t"})
+    assert [c[1] for c in client.calls] == ["/api/threads", "/api/threads/th-new/messages"]
+    assert res.get("opened") is True
+    tool = next(t for t in threads_mcp.TOOLS if t["name"] == "thread_link_card")
+    assert tool["inputSchema"]["required"] == ["workspace", "path", "title"]
+    assert "thread_link_card" in threads_mcp.INSTRUCTIONS

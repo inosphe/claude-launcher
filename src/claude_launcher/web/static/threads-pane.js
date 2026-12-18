@@ -2171,6 +2171,8 @@ function ThreadsPaneModule(deps) {
     if (work) extra.work = work;
     const shell = shellOf(m);
     if (shell) extra.shell = shell;
+    const link = linkOf(m);
+    if (link) extra.link = link;
     if (m.reply_to) {
       const origin = m.reply_to_message
         || (convo && convo.messages || []).find((x) => x.id === m.reply_to);
@@ -2753,6 +2755,107 @@ function ThreadsPaneModule(deps) {
     return box;
   }
 
+  /* A gds6 page link card (thread_link_card, claunch-qssy1): one planner
+     screen of a gds6 workspace, with the fields the user needs to answer
+     without opening it first. The poster wrote only the workspace and a hash
+     route; the daemon's read attached `links` -- the screen at every public
+     address it is set with (LAN, relays), in that order -- so the card
+     never builds a URL itself. With two or more addresses a list offers
+     them, and the browser keeps the last choice (LINK_ADDR_KEY, by address
+     name). `state` is what gds6 last said about the screen. */
+  const LINK_ADDR_KEY = "claunch.threads.linkAddress";
+  const LINK_FIELD_LABEL = {scope: "범위", milestone: "마일스톤", worker: "작업자", question: "질문",
+                            recommendation: "추천", waiting: "대기 중", decision: "결정"};
+  function linkOf(m) {
+    const c = m && m.data && m.data.link_card;
+    return c && typeof c.workspace === "string" && typeof c.path === "string" ? c : null;
+  }
+  function linkUrlOk(url) {
+    try {
+      const u = new URL(String(url));
+      return (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password;
+    } catch (_e) {
+      return false;
+    }
+  }
+  function linkAddrPick() {
+    try { return localStorage.getItem(LINK_ADDR_KEY) || ""; } catch (_e) { return ""; }
+  }
+  function linkAddrKeep(name) {
+    try { localStorage.setItem(LINK_ADDR_KEY, name); } catch (_e) { /* storage off: not kept */ }
+  }
+  function linkStateText(st) {
+    if (!st || typeof st !== "object") return "";
+    if (st.gave_up) return "상태 확인 중단";
+    const a = st.answer || {};
+    if (st.status === "answered") return "답함" + (a.option || a.label ? `: ${a.label || a.option}` : "");
+    if (st.status === "gone") return "사라짐" + (st.reason ? `: ${st.reason}` : "");
+    if (st.status === "waiting") return "답 대기";
+    return "";
+  }
+  function linkCard(card) {
+    const box = node("div", "th-link");
+    const head = node("div", "th-link-head");
+    head.append(node("span", "th-link-title", card.title || card.path),
+                node("span", "th-link-where", `gds6 ${card.workspace}`));
+    const stateText = linkStateText(card.state);
+    if (stateText) {
+      const st = node("span", `th-link-state th-link-state-${(card.state && card.state.status) || "none"}`, stateText);
+      head.append(st);
+    }
+    box.append(head);
+    const fields = node("dl", "th-link-fields");
+    const scope = [card.scope_id, card.scope_title].filter(Boolean).join(" ");
+    const rows = [["scope", scope], ["milestone", card.milestone], ["worker", card.worker],
+                  ["question", card.question], ["recommendation", card.recommendation],
+                  ["waiting", card.waiting], ["decision", card.decision]];
+    for (const [k, v] of rows) {
+      if (!v) continue;
+      fields.append(node("dt", "th-link-key", LINK_FIELD_LABEL[k]), node("dd", `th-link-val th-link-${k}`, v));
+    }
+    if (fields.children.length) box.append(fields);
+    const links = (Array.isArray(card.links) ? card.links : [])
+      .filter((x) => x && typeof x.url === "string" && linkUrlOk(x.url));
+    const actions = node("div", "th-link-actions");
+    const open = node("a", "th-link-open", "열기");
+    open.target = "_blank";
+    open.rel = "noopener noreferrer";
+    actions.append(open);
+    let select = null;
+    const point = (i) => {
+      const l = links[i];
+      open.href = l.url;
+      open.title = l.url;
+    };
+    if (links.length) {
+      const kept = linkAddrPick();
+      let at = Math.max(0, links.findIndex((x) => x.name === kept));
+      if (links.length >= 2) {
+        select = node("select", "th-link-addr");
+        select.title = "주소 — LAN 또는 릴레이";
+        links.forEach((l, i) => {
+          const o = node("option", "", l.name || l.url);
+          o.value = String(i);
+          select.append(o);
+        });
+        select.value = String(at);
+        select.addEventListener("change", () => {
+          const i = Number(select.value) || 0;
+          point(i);
+          linkAddrKeep(links[i].name || "");
+        });
+        actions.append(select);
+      }
+      point(at);
+    } else {
+      open.classList.add("th-link-off");
+      actions.append(node("span", "th-link-why", card.why || "열 주소가 없습니다"));
+    }
+    box.append(actions);
+    box.append(node("div", "th-link-path", `/w/${card.workspace}/plane/${card.path}`));
+    return box;
+  }
+
   /* A shell request (thread_shell_request, claunch-ontps): input a session
      proposed for its own shell, posted here so the user sees it where they
      read the session. The input and reason are the daemon's proposal record,
@@ -2992,11 +3095,13 @@ function ThreadsPaneModule(deps) {
     if (extra && extra.reply) row.append(quoteOf(extra.reply));
     const work = extra && extra.work ? extra.work : null;
     const shell = extra && extra.shell ? extra.shell : null;
-    const card = work || shell;
+    const link = extra && extra.link ? extra.link : null;
+    const card = work || shell || link;
     const shown = card ? (card.lead || "") : text;
     if (shown || !(images.length || files.length || card)) row.append(bodyOf(shown, tid));
     if (work) row.append(workCard(work));
     if (shell) row.append(shellCard(shell));
+    if (link) row.append(linkCard(link));
     const cards = cardsOf(extra);
     if (cards) row.append(embedCards(cards, tid, extra && extra.id));
     if (images.length) row.append(picturesOf(images));

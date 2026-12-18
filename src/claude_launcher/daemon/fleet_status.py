@@ -1350,16 +1350,10 @@ def _default_threads_of(app) -> Callable[[str], List[dict]]:
 
 
 def _default_public_for(server: str) -> str:
-    from .. import store
-    table = store.daemon_config().get("fleet_planner_public") or {}
-    if isinstance(table, dict):
-        named = str(table.get(server) or table.get(server.rstrip("/")) or "")
-        if named:
-            return named
-    # claunch-9xahu, the user's decision ①: a planner.server that is already
-    # a public https address (not loopback, not private) is its own public
-    # address; the table above, when it names one, wins.
-    return planner_http.server_public(server)
+    # The table entry (a string, or a list whose first address a frame link
+    # uses, claunch-qssy1) wins; else, claunch-9xahu decision ①, a
+    # planner.server that is already a public https address is its own.
+    return planner_http.public_for(server)
 
 
 def _default_children_of(app) -> Callable[[str], List[str]]:

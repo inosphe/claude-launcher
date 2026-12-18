@@ -109,7 +109,8 @@ Session threads (thread_* tools): answer a "[claunch thread th-... ]" block
 with thread_reply there, in markdown. thread_ask asks a simple question or
 posts a cflow run gate (qa_ask is for the QA pane); thread_topic states the
 thread's subject; thread_work_report posts a work list as a card;
-thread_shell_request posts a shell proposal the user must accept as a card.
+thread_shell_request posts a shell proposal the user must accept as a card;
+thread_link_card posts a card that opens a gds6 planner screen.
 When the user must act now, alert them in a thread (each message there is a
 dashboard notice). Guide: 'mcp-threads' pack.
 """
@@ -404,6 +405,42 @@ TOOLS = [
                        "required": ["title", "state"]}},
          **_FULL},
          "required": ["items"]}},
+    {"name": "thread_link_card",
+     "description": "Post a card that opens one gds6 planner screen (claunch-qssy1), so the user goes there in "
+                    "one click instead of hunting for it. Name the planner 'workspace' (e.g. shelter-zero) and "
+                    "the screen's hash route under /w/<workspace>/plane/ as 'path' (e.g. "
+                    "#/frames/<frame>?tab=delivery, or #/frames/<frame>?tab=delivery&decision=<impl id> for "
+                    "one decision card) -- never a full URL: the daemon joins the route to every public "
+                    "address (LAN, relays) it is set with, and the pane offers them. Refused for a route "
+                    "with a scheme, host or '..', and for a workspace no milestone planner block names. "
+                    "Fill the fields the user needs to answer without opening it: the scope, milestone, "
+                    "worker, the one-line question, your recommendation and what waits on the answer. "
+                    "Readers without the card get the same fields as text. When gds6 reports the screen "
+                    "answered or gone, the daemon tells you and 'waiting_session' in one line. Give "
+                    "'thread_id', or 'thread_title' to open a new thread for it.",
+     "inputSchema": {"type": "object", "properties": {
+         **_TID,
+         "thread_title": {"type": "string",
+                          "description": "instead of thread_id: open a new thread with this title and post the "
+                                         "card as its first message"},
+         "text": {"type": "string", "description": "your lead above the card, in markdown (optional)"},
+         "workspace": {"type": "string", "description": "the gds6 planner workspace, e.g. shelter-zero"},
+         "path": {"type": "string",
+                  "description": "the hash route under /w/<workspace>/plane/, starting with '#/'"},
+         "title": {"type": "string", "description": "the card's heading, one line"},
+         "scope_id": {"type": "string", "description": "the scope's id"},
+         "scope_title": {"type": "string", "description": "the scope's title"},
+         "milestone": {"type": "string", "description": "the milestone"},
+         "worker": {"type": "string", "description": "the worker the screen concerns"},
+         "question": {"type": "string", "description": "what the user is asked, one line"},
+         "recommendation": {"type": "string", "description": "your recommended answer, one line"},
+         "waiting": {"type": "string",
+                     "description": "what waits on the answer, e.g. \"w3's cmd design waits on this answer\""},
+         "decision": {"type": "string", "description": "the decision id, when the screen is one decision"},
+         "waiting_session": {"type": "string",
+                             "description": "the session that waits on the answer; it is told when it comes"},
+         **_FULL},
+         "required": ["workspace", "path", "title"]}},
     {"name": "thread_shell_request",
      "description": "Ask the user to run input in your session's shell, as a card in a thread (claunch-ontps). "
                     "A proposal made with shell_suggest only waits in your session's CLI pane, which the "
@@ -855,6 +892,28 @@ def _write(c, me: str, name: str, args: dict) -> dict:
                 raise ThreadMcpError("the thread was not opened: the daemon's answer names no thread id")
         body = {"session": me, "text": args.get("text") or "", "work": work}
         res = _masked(c.post(f"/api/threads/{tid}/messages", body))
+        if opened is not None and isinstance(res, dict):
+            res["opened"] = True
+        return res
+    if name == "thread_link_card":
+        link = {k: args[k] for k in thread_store.LINK_FIELDS if args.get(k) not in (None, "")}
+        tid = str(args.get("thread_id") or "").strip()
+        title = str(args.get("thread_title") or "").strip()
+        if bool(tid) == bool(title):
+            raise ThreadMcpError("give thread_id (an existing thread) or thread_title (a new one), not both")
+        # The form is checked before a thread is opened for it.
+        try:
+            thread_store.link_card_body(args.get("text"), thread_store.link_card(link))
+        except thread_store.ThreadError as exc:
+            raise ThreadMcpError(str(exc)) from None
+        opened = None
+        if title:
+            opened = _masked(c.post("/api/threads", {"session": me, "title": title}))
+            tid = str(((opened or {}).get("thread") or {}).get("id") or "")
+            if not tid:
+                raise ThreadMcpError("the thread was not opened: the daemon's answer names no thread id")
+        res = _masked(c.post(f"/api/threads/{urllib.parse.quote(tid, safe='')}/messages",
+                             {"session": me, "text": args.get("text") or "", "link": link}))
         if opened is not None and isinstance(res, dict):
             res["opened"] = True
         return res

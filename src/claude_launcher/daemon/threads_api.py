@@ -1746,6 +1746,23 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         link([res["thread"]], res["thread"]["session"])
         return None, res, False
 
+    def link_card_refusal(raw):
+        """A 400 for a link card whose form is wrong or whose workspace no
+        planner block names (claunch-qssy1), else None."""
+        from .. import thread_link_cards
+        try:
+            card = thread_store.link_card(raw)
+        except thread_store.ThreadError as exc:
+            return store_error(exc)
+        if card is None:
+            return None
+        server, why = thread_link_cards.server_for(card["workspace"], thread_link_cards.POST_WAIT)
+        if not server:
+            return web.json_response(
+                {"error": f"link.workspace {card['workspace']!r} is not a known gds6 planner workspace: {why}"},
+                status=400)
+        return None
+
     def operator_thread(tid: str):
         """A refusal when ``tid`` is an operator's thread: its writes go
         through the operator routes (daemon/operators_v2.py), which nudge
@@ -2560,6 +2577,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                         body.get("text"), thread_store.work_report(body.get("work")))
                 except thread_store.ThreadError as exc:
                     return store_error(exc)
+            if body.get("link"):
+                # A link card (claunch-qssy1) crosses as its text form too: its
+                # addresses are this daemon's setting.
+                try:
+                    out["text"] = thread_store.link_card_body(
+                        body.get("text"), thread_store.link_card(body.get("link")))
+                except thread_store.ThreadError as exc:
+                    return store_error(exc)
             if body.get("reply_to"):
                 out["reply_to"] = body["reply_to"]
             if image_ids:
@@ -2569,13 +2594,18 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         mark("operator")
         if err:
             return err
+        if body.get("link"):
+            err = await asyncio.to_thread(link_card_refusal, body.get("link"))
+            mark("link_card")
+            if err:
+                return err
         images, files, err = await keep_attachments(body)
         mark("attachments")
         if err:
             return err
         res, err = await call(threads.post, actor, request.match_info["id"], body.get("text"), images=images,
                               files=files, reply_to=body.get("reply_to"), embeds=body.get("embeds"),
-                              work=body.get("work"), shell=shell_req)
+                              work=body.get("work"), shell=shell_req, link=body.get("link"))
         mark("store")
         if err:
             await unkeep_attachments(images, files)
@@ -3172,3 +3202,7 @@ def resolve_embeds(app, threads, reader: str, messages: list) -> None:
     changed shape between polls would move that cursor on every poll
     (claunch-8aw16.10 parent note)."""
     thread_cards.resolve_messages(thread_cards.ReadContext(app, threads, reader), messages)
+    # A gds6 page link card's addresses come from the live setting
+    # (claunch-qssy1): built on the read, like the embed cards above.
+    from .. import thread_link_cards
+    thread_link_cards.attach_links(messages)
