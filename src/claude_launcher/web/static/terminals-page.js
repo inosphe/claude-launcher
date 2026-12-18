@@ -11,15 +11,16 @@
    that the notice card and the session's #term-remote line already use
    (/api/terminals/<id>/{approve,reject,revoke},
    /api/terminal-requests/<id>/{approve,reject},
-   /api/terminal-grants/<id>/revoke) through app.js's `terminalPost`, and the
+   /api/terminal-grants/<id>/{revoke,extend}) through app.js's `terminalPost`, and the
    daemon takes those only from the dashboard's login cookie (d-approve-path).
 
    app.js hands its hooks over at load with `TerminalsPage.create({...})`, as
    PrPage takes `api`: `api(path, opts)` is the page's request layer (base
    path, connection budget, 401 re-login), `post(path, body)` is
    `terminalPost` (returns "" or the refusal's text), `expiries()` returns
-   TERMINAL_EXPIRIES ([expiry, label, title] rows) and `badge(count)` sets the
-   menu badge.
+   TERMINAL_EXPIRIES ([expiry, label, title] rows), `badge(count)` sets the
+   menu badge and `grantVerbs(grant)` is `terminalGrantVerbs` (Extend, Forever
+   on/off, Revoke -- the same buttons as the #term-remote line).
 
    The model functions below are plain data so tests/web/terminalspage_check.js
    runs them without a page. */
@@ -28,7 +29,7 @@ globalThis.TerminalsPage = (() => {
   const VIEW = "terminals-view";
   const AUDIT_LIMIT = 50;
 
-  let hooks = { api: null, post: null, expiries: null, badge: null };
+  let hooks = { api: null, post: null, expiries: null, badge: null, grantVerbs: null };
   let timer = null;
   let busy = new Set();   // "<path>" in flight
   let error = "";
@@ -73,7 +74,11 @@ globalThis.TerminalsPage = (() => {
     ).concat([["Reject", "clear", "refuse the request; nothing runs", `${base}/reject`, null]]);
   }
 
+  /* A grant's buttons come from app.js (`terminalGrantVerbs`, shared with
+     the #term-remote line) so the two places offer the same verbs. Without
+     the hook only Revoke is drawn. */
   function grantVerbs(grant) {
+    if (typeof hooks.grantVerbs === "function") return hooks.grantVerbs(grant);
     return [["Revoke", "clear", "end this session's access now; its running commands are stopped",
       `/api/terminal-grants/${encodeURIComponent(grant.id)}/revoke`, null]];
   }
@@ -118,7 +123,7 @@ globalThis.TerminalsPage = (() => {
       grants: grants.map((g) => ({
         id: g.id, session: g.session || "?", terminal: g.terminal || g.terminal_id || "?",
         expiry: g.expiry || "?", expires: g.expires_at_iso || "", granted: g.granted_at_iso || "",
-        by: g.granted_by || "",
+        by: g.granted_by || "", before_forever: g.before_forever || null,
       })),
       jobs: jobs.map((j) => ({
         id: j.job_id, session: j.session || "?", terminal: j.terminal || j.terminal_id || "?",

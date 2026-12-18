@@ -86,6 +86,14 @@ relay 경로의 backend 이름은 `claunch-terminal-<이름>`이다(풀 워커�
   시점(`claim`)에 한 번 더 판정해서, 대기열에 있는 동안 grant가 끝난 job은
   보내지 않고 `cancelled`로 끝낸다.
 - 회수·만료되면 그 세션이 그 터미널에 보낸 job 가운데 끝나지 않은 것을 중단한다.
+- 사용자는 active grant의 기한을 다시 정할 수 있다(`POST /api/terminal-grants/{id}/extend`
+  `{expiry}`, claunch-supqt.2). 세션 터미널 창의 `#term-remote` 줄과 Terminals 페이지의
+  grant 행에 같은 버튼(`app.js`의 `terminalGrantVerbs`)이 있다.
+  - Extend 1h: 1시간 grant의 만료를 지금부터 3600초 뒤로 다시 잡는다.
+  - Forever on: 기한을 없앤다(`forever`). 바꾸기 전의 기한을 `before_forever`에 남긴다.
+  - Forever off: `before_forever`가 `session`이면 세션 종료까지로, 아니면 지금부터
+    1시간으로 되돌린다.
+  - 끝난 grant는 409 `grant_ended`이다. 바뀐 기한은 그 세션에 알린다.
 - 승인·거절·회수·만료는 요청한 세션의 터미널에 `[claunch terminal]` 블록으로 알린다.
 
 ## 4. 명령 실행
@@ -160,7 +168,7 @@ timeout?, wait?}`를 보낸다.
 | 누가 | 라우트 |
 |---|---|
 | 누구나 | `GET /api/terminals`(터미널·요청·grant 목록), `GET /api/sessions/{name}/terminal`(헤더 줄) |
-| 사용자 | `GET /api/terminal-audit?limit=&terminal=&session=`(명령 기록, 7절), `POST /api/terminals/{id}/{approve,reject,revoke}`(등록), `POST /api/terminal-requests/{id}/approve` `{expiry}`, `POST /api/terminal-requests/{id}/reject`, `POST /api/terminal-grants/{id}/revoke` |
+| 사용자 | `GET /api/terminal-audit?limit=&terminal=&session=`(명령 기록, 7절), `POST /api/terminals/{id}/{approve,reject,revoke}`(등록), `POST /api/terminal-requests/{id}/approve` `{expiry}`, `POST /api/terminal-requests/{id}/reject`, `POST /api/terminal-grants/{id}/revoke`, `POST /api/terminal-grants/{id}/extend` `{expiry}` |
 | 세션 | `POST /api/terminal-requests` `{session, terminal, reason}`, `POST /api/terminals/{id}/exec`, `GET /api/terminal-jobs/{id}`, `POST /api/terminal-jobs/{id}/cancel` |
 
 세션 라우트의 세션은 요청 헤더(`X-Claunch-Actor: agent:<이름>` 또는

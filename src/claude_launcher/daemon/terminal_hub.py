@@ -585,6 +585,38 @@ class TerminalHub:
             self._save()
         return self.public_grant(g)
 
+    def extend_grant(self, gid: str, expiry: str, *, by: str = "user") -> dict:
+        """Set an active grant's expiry again (claunch-supqt.2, th-f92092).
+
+        ``1h`` runs one hour from now (Extend, or Forever off on an hour
+        grant); ``forever`` lifts the limit and keeps the expiry it replaced
+        in ``before_forever`` so the dashboard can turn it off again;
+        ``session`` ends it with the session. A person's route only."""
+        g = self.grants.get(str(gid or ""))
+        if g is None:
+            raise TerminalError(404, "grant_unknown", f"no terminal grant {gid!r}")
+        self.expire()
+        if g.get("state") != "active":
+            raise TerminalError(409, "grant_ended", f"grant {gid} is {g.get('state')}")
+        if expiry not in EXPIRIES:
+            raise TerminalError(400, "bad_request", f"expiry must be one of {', '.join(EXPIRIES)}")
+        now = self.clock()
+        span = EXPIRIES[expiry]
+        if expiry == "forever":
+            if g.get("expiry") != "forever":
+                g["before_forever"] = g.get("expiry")
+        else:
+            g.pop("before_forever", None)
+        g.update(expiry=expiry, expires_at=now + span if span else None,
+                 extended_at=now, extended_by=by)
+        self._save()
+        name = (self.terminals.get(g["terminal_id"]) or {}).get("name") or g["terminal_id"]
+        until = {"1h": f"until {_iso(g['expires_at'])}", "session": "until this session ends",
+                 "forever": "with no time limit"}[expiry]
+        self._tell(g["session"], f"[claunch terminal] access to terminal {name} now runs {until} "
+                                 f"(grant {gid}, changed by {by}).")
+        return self.public_grant(g)
+
     def _end_grant(self, g: dict, state: str, why: str) -> None:
         g.update(state=state, ended_at=self.clock(), ended_reason=why)
         for job in self.jobs.values():

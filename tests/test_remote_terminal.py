@@ -916,3 +916,83 @@ def test_http_audit_is_the_dashboards(tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+# ---- extending a grant (th-f92092: Extend, Forever on/off) --------------- #
+
+def test_extend_moves_an_hour_grant_and_forever_toggles_back(tmp_path):
+    clock = Clock()
+    told = Told()
+    hub = _hub(tmp_path, clock=clock, notify=told)
+    _enrolled(hub)
+    gid = _granted(hub)["id"]
+    clock.now += 3000
+    g = hub.extend_grant(gid, "1h", by="user")
+    assert g["expiry"] == "1h" and g["expires_at"] == clock.now + 3600
+    assert "now runs until" in told.lines[-1][1] and told.lines[-1][0] == "s1"
+
+    g = hub.extend_grant(gid, "forever")
+    assert g["expiry"] == "forever" and g["expires_at"] is None and g["before_forever"] == "1h"
+    clock.now += 10 * 3600
+    hub.expire()
+    assert hub.grants[gid]["state"] == "active", "no limit while forever is on"
+    g = hub.extend_grant(gid, "1h")
+    assert g["expires_at"] == clock.now + 3600 and "before_forever" not in g
+    clock.now += 3601
+    hub.expire()
+    assert hub.grants[gid]["state"] == "expired"
+    with pytest.raises(TerminalError) as err:
+        hub.extend_grant(gid, "1h")
+    assert err.value.code == "grant_ended"
+
+
+def test_forever_on_a_session_grant_turns_back_to_the_session(tmp_path):
+    hub = _hub(tmp_path)
+    _enrolled(hub)
+    gid = _granted(hub, expiry="session")["id"]
+    g = hub.extend_grant(gid, "forever")
+    assert g["before_forever"] == "session"
+    hub.session_ended("s1")
+    assert hub.grants[gid]["state"] == "active", "a forever grant outlives the session"
+    g = hub.extend_grant(gid, "session")
+    assert g["expiry"] == "session" and g["expires_at"] is None
+    with pytest.raises(TerminalError) as err:
+        hub.extend_grant(gid, "2h")
+    assert err.value.code == "bad_request"
+    with pytest.raises(TerminalError) as err:
+        hub.extend_grant("tg-none", "1h")
+    assert err.value.code == "grant_unknown"
+
+
+def test_http_extend_is_the_dashboards(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        app["cookie_sessions"].add("dash-cookie")
+        cookie = {"Cookie": f"{app['cookie_name']}=dash-cookie"}
+        bearer = {"Authorization": "Bearer secret"}
+        try:
+            hub = app["terminal_hub"]
+            _enrolled(hub)
+            gid = _granted(hub)["id"]
+            path = f"/api/terminal-grants/{gid}/extend"
+            for headers, code in ((bearer, "dashboard_only"),
+                                  ({**bearer, actors.HEADER: "agent:s1"}, "dashboard_only"),
+                                  ({**cookie, actors.HEADER: "agent:s1"}, "agent_refused")):
+                resp = await client.post(path, headers=headers, json={"expiry": "forever"})
+                assert resp.status == 403 and (await resp.json())["code"] == code, headers
+            assert hub.grants[gid]["expiry"] == "1h"
+            resp = await client.post(path, headers=cookie, json={"expiry": "forever"})
+            assert resp.status == 200 and (await resp.json())["grant"]["expiry"] == "forever"
+        finally:
+            await client.close()
+
+    asyncio.run(run())

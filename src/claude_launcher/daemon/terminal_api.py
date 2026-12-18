@@ -255,6 +255,10 @@ def install(app, router, *, hub: Optional[TerminalHub] = None, notify=None,
     async def h_revoke_grant(request, body):
         return 200, {"grant": hub.revoke_grant(request.match_info["gid"], by=by(request))}
 
+    async def h_extend_grant(request, body):
+        return 200, {"grant": hub.extend_grant(request.match_info["gid"],
+                                               str(body.get("expiry") or ""), by=by(request))}
+
     async def h_person_cancel(request, body):
         return 200, {"job": hub.cancel_job(request.match_info["jid"], None)}
 
@@ -268,6 +272,8 @@ def install(app, router, *, hub: Optional[TerminalHub] = None, notify=None,
                     person(h_reject_request, "terminal access is refused"))
     router.add_post("/api/terminal-grants/{gid}/revoke",
                     person(h_revoke_grant, "terminal access is revoked"))
+    router.add_post("/api/terminal-grants/{gid}/extend",
+                    person(h_extend_grant, "terminal access is extended"))
     router.add_post("/api/terminal-jobs/{jid}/stop",
                     person(h_person_cancel, "a person stops a terminal job"))
 

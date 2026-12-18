@@ -69,6 +69,8 @@ function boot(answers) {
     post: async (p, b) => { posts.push([p, b]); return ""; },
     expiries: () => EXPIRIES,
     badge: (n) => badges.push(n),
+    grantVerbs: (g) => [["Forever on", "approve", "t", `/api/terminal-grants/${g.id}/extend`,
+      { expiry: "forever" }], ["Revoke", "clear", "t", `/api/terminal-grants/${g.id}/revoke`, null]],
   });
   return { P, root, calls, posts, badges };
 }
@@ -130,7 +132,8 @@ const AUDIT = {
       ["/api/terminal-requests/tr-1/approve", { expiry: "forever" }],
       ["/api/terminal-requests/tr-1/reject", null]]);
     eq(P.grantVerbs({ id: "tg-1" }).map((v) => v[3]),
-      ["/api/terminal-grants/tg-1/revoke"]);
+      ["/api/terminal-grants/tg-1/extend", "/api/terminal-grants/tg-1/revoke"],
+      "a grant's buttons are app.js's terminalGrantVerbs, as on the #term-remote line");
   }
 
   // ---- a drawn page: reads, buttons, badge -------------------------------
@@ -147,6 +150,8 @@ const AUDIT = {
     const approve = buttons.find((n) => n.textContent === "Approve");
     approve.listeners.click();
     await new Promise((r) => setTimeout(r, 0));
+    assert.ok(buttons.some((n) => n.textContent === "Forever on"),
+      "the grant row carries the extend verbs");
     eq(b.posts[0][0], "/api/terminals/t-3/approve", "Approve posts the person's route");
   }
 
@@ -175,6 +180,8 @@ const AUDIT = {
   assert.ok(app.includes('globalThis.TerminalsPage?.stop();'));
   assert.ok(/TerminalsPage\.create\(\{[\s\S]{0,200}terminalPost\(path, body\)/.test(app),
     "buttons post through terminalPost");
+  assert.ok(app.includes("grantVerbs: (g) => terminalGrantVerbs(g),"),
+    "the page's grant buttons are the #term-remote line's");
   const gate = app.slice(app.indexOf("async function refreshTerminalGate()"));
   assert.ok(gate.slice(0, 800).includes("terminalNavBadge(pending.length);"),
     "the notice gate's poll keeps the badge current off the page");

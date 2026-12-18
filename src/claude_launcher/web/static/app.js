@@ -334,6 +334,7 @@ if (globalThis.TerminalsPage) {
   globalThis.TerminalsPage.create({
     api, post: (path, body) => terminalPost(path, body),
     expiries: () => TERMINAL_EXPIRIES, badge: (count) => terminalNavBadge(count),
+    grantVerbs: (g) => terminalGrantVerbs(g),
   });
 }
 if (globalThis.MergeStatus) globalThis.MergeStatus.create({ api });
@@ -29482,8 +29483,9 @@ function renderTermRemote(v) {
       button("Reject", "clear", "refuse the request; nothing runs", () => termRemoteAct(
         r.id, `/api/terminal-requests/${encodeURIComponent(r.id)}/reject`));
     } else {
-      button("Revoke", "clear", "end this session's access now; its running commands are stopped",
-        () => termRemoteAct(r.id, `/api/terminal-grants/${encodeURIComponent(r.id)}/revoke`));
+      for (const [text, cls, title, path, verbBody] of terminalGrantVerbs(r)) {
+        button(text, cls, title, () => termRemoteAct(r.id, path, verbBody));
+      }
     }
     box.appendChild(line);
   }
@@ -88884,6 +88886,31 @@ const TERMINAL_EXPIRIES = [
   ["session", "until session ends", "grant it until the session ends"],
   ["forever", "no limit", "grant it with no time limit (revoke it here at any time)"],
 ];
+
+/* A grant's buttons, shared by the #term-remote line and the Terminals page
+   (claunch-supqt.2, th-f92092): Extend on an hour grant (one more hour from
+   now), Forever on (no time limit) or off (back to the limit it replaced,
+   `before_forever`), and Revoke. [label, class, title, path, body]. */
+function terminalGrantVerbs(g) {
+  const base = `/api/terminal-grants/${encodeURIComponent(g.id)}`;
+  const out = [];
+  if (g.expiry === "1h") {
+    out.push(["Extend 1h", "approve", "run this grant one more hour from now",
+      `${base}/extend`, { expiry: "1h" }]);
+  }
+  if (g.expiry === "forever") {
+    const back = g.before_forever === "session" ? "session" : "1h";
+    out.push(["Forever off", "clear",
+      back === "session" ? "back to: until the session ends" : "back to one hour from now",
+      `${base}/extend`, { expiry: back }]);
+  } else {
+    out.push(["Forever on", "approve", "lift the time limit (revoke it at any time)",
+      `${base}/extend`, { expiry: "forever" }]);
+  }
+  out.push(["Revoke", "clear", "end this session's access now; its running commands are stopped",
+    `${base}/revoke`, null]);
+  return out;
+}
 
 /* The Terminals menu item's count: enrolments and session requests that
    wait for a person (claunch-supqt.2). Set by the notice gate's poll and by
