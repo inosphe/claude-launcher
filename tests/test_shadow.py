@@ -1130,10 +1130,10 @@ def test_peer_shadow_routes_are_exactly_these(home):
          if r.resource is not None and r.resource.canonical.startswith("/peer/shadow")}
     )
     assert paths == [
-        "/peer/shadow/cards", "/peer/shadow/guest/deliver", "/peer/shadow/guest/post",
-        "/peer/shadow/guest/read", "/peer/shadow/line", "/peer/shadow/stream",
-        "/peer/shadow/thread", "/peer/shadow/thread/post", "/peer/shadow/threads",
-        "/peer/shadow/transcript",
+        "/peer/shadow/cards", "/peer/shadow/guest/deliver", "/peer/shadow/guest/image",
+        "/peer/shadow/guest/offered", "/peer/shadow/guest/post", "/peer/shadow/guest/read",
+        "/peer/shadow/line", "/peer/shadow/stream", "/peer/shadow/thread",
+        "/peer/shadow/thread/post", "/peer/shadow/threads", "/peer/shadow/transcript",
     ]
     api = sorted(
         (r.method, r.resource.canonical) for r in app.router.routes()
