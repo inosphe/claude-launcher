@@ -482,6 +482,14 @@ def test_a_recheck_reads_one_card_now_and_records_it_as_a_pass_does(tmp_path):
     assert clock.check_one(st.link_card_row(tid, mid), SERVER)["result"] == "unchanged", \
         "a final card is still read on a press, and nothing is told again"
     assert len(told) == 2
+    # an answered card that gds6 now calls gone: the status is recorded, and
+    # the one-time notice is not sent again (s1433-bl's review of #2535)
+    clock.read = lambda server, ws, routes: {ROUTE: {"status": "gone", "kind": "decision", "reason": "closed"}}
+    out = clock.check_one(st.link_card_row(tid, mid), SERVER)
+    assert out == {"result": "changed", "notified": 0}
+    assert len(told) == 2
+    state = st.link_card_row(tid, mid)["card"]["state"]
+    assert state["status"] == "gone" and state["notified"] == ["s1", "s1-w3"]
 
 
 def test_a_recheck_of_an_unknown_screen_or_an_unreachable_gds6_leaves_the_card(tmp_path):

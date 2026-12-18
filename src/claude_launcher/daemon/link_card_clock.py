@@ -210,7 +210,13 @@ class Clock:
         if same == state:
             return
         new = {**state, "checked_at": _now_iso()}
-        if state["status"] in ("answered", "gone"):
+        if old.get("status") in ("answered", "gone"):
+            # Already final: only a recheck reads such a card (claunch-qssy1.2),
+            # and its notice went out when it became final. The new status
+            # is recorded; nobody is told again (s1433-bl's review).
+            if "notified" in old:
+                new["notified"] = old["notified"]
+        elif state["status"] in ("answered", "gone"):
             text = tlc.notice_text(card, state, row["thread"])
             told = []
             for session in dict.fromkeys(x for x in (row.get("poster"), card.get("waiting_session")) if x):
