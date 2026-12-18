@@ -215,7 +215,18 @@ def test_an_older_host_without_the_image_route_still_delivers_the_text(home, tmp
     _run(run())
 
 
-def test_the_host_serves_an_image_only_to_a_guest_of_its_thread(home, tmp_path):
+async def _refused(call) -> bool:
+    """Whether a peer call was refused: it raised, or answered no image."""
+    try:
+        res = await call
+    except Exception:   # noqa: BLE001 -- a refusal, as any shape
+        return True
+    return "data" not in (res or {})
+
+
+def _rig(tmp_path, scenario):
+    """Run ``scenario(mgr, mm_a, mm_b, app_a, app_b, client_a, client_b)``
+    on the two-daemon rig with sa and sb running."""
     _register_py_harness()
 
     async def run():
@@ -225,31 +236,7 @@ def test_the_host_serves_an_image_only_to_a_guest_of_its_thread(home, tmp_path):
         try:
             sa, sb = mgr.get("sa"), mgr.get("sb")
             assert await _wait_for(lambda: "READY" in _screen(sa) and "READY" in _screen(sb))
-            threads_a = app_a["threads"]
-            tid = threads_a.open("sa", "sa", "a picture", "the plan")["thread"]["id"]
-            other = threads_a.open("sa", "sa", "not yours", "x")["thread"]["id"]
-            name = opening_images.stage([PNG], "image/png")
-            kept = thread_images.keep([name])
-            threads_a.post("user", tid, "pic", images=kept)
-            await _invite(client_a, sb, tid)
-
-            doc = await mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/image", {"thread": tid, "name": name})
-            assert thread_images.decode(doc, name) == PNG
-            for body in ({"thread": other, "name": name},               # not a guest there
-                         {"thread": tid, "name": "../threads_a.db"},    # not an image name
-                         {"thread": tid, "name": "0" * 20 + ".png"}):   # no such image
-                try:
-                    res = await mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/image", body)
-                except Exception:   # noqa: BLE001 -- a refusal, as any shape
-                    continue
-                assert "data" not in (res or {}), body
-            # the guest's daemon serves nothing that is not offered
-            try:
-                res = await mm_a.shadow_call("pcB", "sb", "/peer/shadow/guest/offered",
-                                             {"thread": tid, "name": name})
-            except Exception:   # noqa: BLE001
-                res = None
-            assert "data" not in (res or {})
+            await scenario(mgr, mm_a, mm_b, app_a, app_b, client_a, client_b)
         finally:
             await client_a.close()
             await client_b.close()
@@ -257,6 +244,113 @@ def test_the_host_serves_an_image_only_to_a_guest_of_its_thread(home, tmp_path):
             await mm_b.shutdown()
 
     _run(run())
+
+
+def _kept_image() -> list:
+    return thread_images.keep([opening_images.stage([PNG], "image/png")])
+
+
+def test_the_image_route_refuses_an_image_of_another_thread(home, tmp_path):
+    """``h_guest_image``'s ``has_image`` check, alone: sb is a guest of
+    ``tid``, and the image is kept by a message of another thread. The kept
+    folder is shared by every thread, so without the check a guest of one
+    thread reads any thread's image by its name."""
+    async def scenario(mgr, mm_a, mm_b, app_a, app_b, client_a, client_b):
+        threads_a = app_a["threads"]
+        tid = threads_a.open("sa", "sa", "yours", "x")["thread"]["id"]
+        other = threads_a.open("sa", "sa", "not yours", "y")["thread"]["id"]
+        kept = _kept_image()
+        name = kept[0]["name"]
+        threads_a.post("user", other, "pic", images=kept)
+        await _invite(client_a, mgr.get("sb"), tid)
+        assert (thread_images.folder() / name).is_file()
+        assert await _refused(mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/image",
+                                              {"thread": tid, "name": name}))
+        # the control: the same image in sb's own thread is served
+        threads_a.post("user", tid, "pic", images=kept)
+        doc = await mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/image", {"thread": tid, "name": name})
+        assert thread_images.decode(doc, name) == PNG
+
+    _rig(tmp_path, scenario)
+
+
+def test_the_image_route_refuses_a_thread_the_session_is_no_guest_of(home, tmp_path):
+    """``h_guest_image``'s ``guest_row`` check, alone: the image is in both
+    threads, so ``has_image`` passes for ``other``; only the guest check
+    refuses it, sb being no guest there."""
+    async def scenario(mgr, mm_a, mm_b, app_a, app_b, client_a, client_b):
+        threads_a = app_a["threads"]
+        tid = threads_a.open("sa", "sa", "yours", "x")["thread"]["id"]
+        other = threads_a.open("sa", "sa", "not yours", "y")["thread"]["id"]
+        kept = _kept_image()
+        name = kept[0]["name"]
+        threads_a.post("user", tid, "pic", images=kept)
+        threads_a.post("user", other, "pic", images=kept)
+        await _invite(client_a, mgr.get("sb"), tid)
+        assert threads_a.has_image(other, name)
+        assert await _refused(mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/image",
+                                              {"thread": other, "name": name}))
+        doc = await mm_b.guest_call("pcA", "sb", "/peer/shadow/guest/image", {"thread": tid, "name": name})
+        assert thread_images.decode(doc, name) == PNG
+
+    _rig(tmp_path, scenario)
+
+
+def test_the_offered_route_serves_only_what_is_offered_to_that_daemon(home, tmp_path):
+    """``h_guest_offered``'s ``_offers`` check, alone: a file is at the
+    guest's path, so only the offer decides. Not offered: refused; offered
+    to another daemon: refused; offered to the caller: served."""
+    async def scenario(mgr, mm_a, mm_b, app_a, app_b, client_a, client_b):
+        tid = app_a["threads"].open("sa", "sa", "yours", "x")["thread"]["id"]
+        await _invite(client_a, mgr.get("sb"), tid)
+        name = "0123456789abcdef0123.png"
+        dest = thread_images.remote_path("sb", "pcA", tid, name)
+        thread_images.write_remote(dest, PNG)
+
+        def ask():
+            return mm_a.shadow_call("pcB", "sb", "/peer/shadow/guest/offered", {"thread": tid, "name": name})
+
+        assert await _refused(ask())
+        shadow_threads._offers.add(("sb", "pcX", tid, name))
+        try:
+            assert await _refused(ask())
+            shadow_threads._offers.add(("sb", "pcA", tid, name))
+            assert thread_images.decode(await ask(), name) == PNG
+        finally:
+            shadow_threads._offers.clear()
+
+    _rig(tmp_path, scenario)
+
+
+def test_a_guest_reply_whose_image_cannot_be_pulled_lands_with_a_note(home, tmp_path):
+    """Focus (3) on the reply side: the host's pull from the guest's
+    ``/peer/shadow/guest/offered`` fails; the reply still lands, with its
+    text and a line that the image could not be fetched, and no image."""
+    async def scenario(mgr, mm_a, mm_b, app_a, app_b, client_a, client_b):
+        threads_a = app_a["threads"]
+        tid = threads_a.open("sa", "sa", "yours", "x")["thread"]["id"]
+        await _invite(client_a, mgr.get("sb"), tid)
+        real = mm_a.shadow_call
+
+        async def failing(machine, session, path, body):
+            if path == "/peer/shadow/guest/offered":
+                raise PeerUnreachable("404: Not Found", status=404)
+            return await real(machine, session, path, body)
+
+        mm_a.shadow_call = failing
+        name = opening_images.stage([JPEG], "image/jpeg")
+        resp = await client_b.post(f"/api/threads/{tid}/messages",
+                                   json={"session": "sb", "text": "see this", "images": [name]},
+                                   headers=BEARER_B)
+        assert resp.status == 200, await resp.text()
+        msg = (await resp.json())["message"]
+        assert msg["guest"] == "sb@pcB" and not msg.get("images")
+        assert msg["body"].startswith("see this\n")
+        assert "could not be fetched from daemon pcB" in msg["body"]
+        stored = threads_a.read(tid)["messages"][-1]
+        assert stored["body"] == msg["body"] and not stored.get("images")
+
+    _rig(tmp_path, scenario)
 
 
 def test_remote_path_refuses_what_a_peer_could_use_to_walk_out(home):
