@@ -126,14 +126,20 @@ TOOL_WINDOW = 300.0
 #: place would be misread as an append; no such writer is known (probed
 #: 2026-12-02 over live transcripts: 7 files grew, none changed its prefix).
 class _ToolRead:
-    __slots__ = ("ident", "sig", "offset", "times")
+    __slots__ = ("ident", "sig", "offset", "calls", "pending", "times")
 
     def __init__(self, ident: Tuple[int, int], sig: Tuple[int, int],
-                 offset: int, times: List[float]) -> None:
+                 offset: int, calls: List[dict],
+                 pending: Dict[str, dict]) -> None:
         self.ident = ident      # (st_dev, st_ino): a replaced file is re-read
         self.sig = sig          # (st_mtime_ns, st_size): unchanged -> the cache
         self.offset = offset    # bytes read so far, ending on a whole line
-        self.times = times      # kept list; readers must not change it
+        # Chronological tool calls, each {"at": epoch seconds, "ms": ms or
+        # None while the call has not returned, "id": the harness call id}.
+        # Kept list; readers must not change it.
+        self.calls = calls
+        self.pending = pending  # call id -> the unfinished call dict
+        self.times = [c["at"] for c in reversed(calls)]
 
 
 _tool_reads: Dict[str, _ToolRead] = {}
@@ -762,6 +768,73 @@ def _entry_time(entry: dict) -> Optional[float]:
         return None
 
 
+def _tool_entry_events(entry: dict) -> Tuple[List[Optional[str]], List[str]]:
+    """The tool call starts and finishes one transcript line records.
+
+    Returns ``(starts, finishes)`` where each id is the harness call id (or
+    ``None`` when the line carries none). Claude: ``tool_use`` blocks in an
+    assistant message and ``tool_result`` blocks (keyed by ``tool_use_id``) in
+    a user message; sidechain entries are a subagent's and are skipped, as for
+    the context reading. Codex: a ``response_item`` whose payload is a
+    ``function_call`` / ``custom_tool_call`` and its ``*_output`` pair, keyed
+    by ``call_id``. Pi: ``toolCall`` blocks in an assistant message and a
+    ``toolResult`` message carrying ``toolCallId``.
+    """
+    if entry.get("isSidechain"):
+        return [], []
+    payload = entry.get("payload")
+    if entry.get("type") == "response_item" and isinstance(payload, dict):
+        kind = payload.get("type")
+        cid = payload.get("call_id")
+        if cid is None:
+            cid = payload.get("id")
+        cid_s = str(cid) if cid is not None else None
+        if kind in ("function_call", "custom_tool_call"):
+            return [cid_s], []
+        if kind in ("function_call_output", "custom_tool_call_output"):
+            return [], ([cid_s] if cid_s is not None else [])
+        return [], []
+    msg = entry.get("message")
+    if not isinstance(msg, dict):
+        return [], []
+    role = msg.get("role")
+    if role == "assistant":
+        content = msg.get("content")
+        if not isinstance(content, list):
+            return [], []
+        starts: List[Optional[str]] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in ("tool_use", "toolCall"):
+                bid = block.get("id")
+                starts.append(str(bid) if bid is not None else None)
+        return starts, []
+    if role == "user":
+        content = msg.get("content")
+        if not isinstance(content, list):
+            return [], []
+        ends: List[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                bid = block.get("tool_use_id")
+                if bid is not None:
+                    ends.append(str(bid))
+        return [], ends
+    if role == "toolResult":
+        cid = msg.get("toolCallId")
+        if cid is not None:
+            return [], [str(cid)]
+        content = msg.get("content")
+        ends = []
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("tool_result", "toolResult"):
+                    bid = block.get("tool_use_id") or block.get("toolCallId") or block.get("id")
+                    if bid is not None:
+                        ends.append(str(bid))
+        return [], ends
+    return [], []
+
+
 def tool_calls_in(entry: dict) -> int:
     """How many tool calls one transcript line records, in any harness.
 
@@ -770,21 +843,8 @@ def tool_calls_in(entry: dict) -> int:
     ``response_item`` whose payload is a ``function_call`` or
     ``custom_tool_call``. Pi: ``toolCall`` blocks in an assistant message.
     """
-    if entry.get("isSidechain"):
-        return 0
-    payload = entry.get("payload")
-    if entry.get("type") == "response_item" and isinstance(payload, dict):
-        return 1 if payload.get("type") in ("function_call", "custom_tool_call") else 0
-    msg = entry.get("message")
-    if not isinstance(msg, dict) or msg.get("role") != "assistant":
-        return 0
-    content = msg.get("content")
-    if not isinstance(content, list):
-        return 0
-    return sum(
-        1 for block in content
-        if isinstance(block, dict) and block.get("type") in ("tool_use", "toolCall")
-    )
+    starts, _ = _tool_entry_events(entry)
+    return len(starts)
 
 
 def read_tool_times(path: Path, since: float) -> Optional[List[float]]:
@@ -811,10 +871,10 @@ def tool_calls_for_session(sdef, now: Optional[float] = None) -> Optional[int]:
     return count_tool_calls(tool_times_for_session(sdef), now)
 
 
-def tool_times_for_session(sdef) -> Optional[List[float]]:
-    """The tool-call times :func:`tool_calls_for_session` counts, or ``None``
-    when there is no transcript to read. The list is the cache's own: read it,
-    do not change it.
+def _tool_state_for_session(sdef) -> Optional[_ToolRead]:
+    """The cached tool read for ``sdef``, or ``None`` when there is no
+    transcript to read (the shared body of :func:`tool_times_for_session`
+    and :func:`tool_pulse_calls_for_session`).
 
     A transcript that only grew is read from where the last read stopped, so
     a session that keeps writing costs the appended lines, not the tail again
@@ -825,7 +885,7 @@ def tool_times_for_session(sdef) -> Optional[List[float]]:
     lock (claunch-0ephi.22.2: an idle tab, then a busy session, was read whole).
 
     The file is read outside ``_tool_reads_lock``. Each cached state is
-    absolute (the offset it read to, the times it holds), so two readers that
+    absolute (the offset it read to, the calls it holds), so two readers that
     parse the same appended bytes publish the same answer; the lock only keeps
     a lookup from racing a publish, and a publish never moves a cached entry
     backwards.
@@ -848,7 +908,7 @@ def tool_times_for_session(sdef) -> Optional[List[float]]:
     with _tool_reads_lock:
         cached = _tool_reads.get(key)
     if cached is not None and cached.ident == ident and cached.sig == sig:
-        return cached.times
+        return cached
     state = None
     if (cached is not None and cached.ident == ident
             and st.st_size > cached.offset
@@ -863,12 +923,49 @@ def tool_times_for_session(sdef) -> Optional[List[float]]:
         if current is None or (current.ident == state.ident
                                and current.offset <= state.offset):
             _tool_reads[key] = state  # never move a cached entry backwards
-    return state.times
+    return state
 
 
-def _tool_times_in(blob: bytes, since: float, *,
-                   skip_first: bool) -> Tuple[List[float], bool]:
-    """Tool-call times in ``blob`` at or after ``since``, newest line first.
+def tool_times_for_session(sdef) -> Optional[List[float]]:
+    """The tool-call times :func:`tool_calls_for_session` counts, or ``None``
+    when there is no transcript to read. The list is the cache's own: read it,
+    do not change it (newest first, the last :data:`TOOL_WINDOW` seconds)."""
+    state = _tool_state_for_session(sdef)
+    return None if state is None else state.times
+
+
+def tool_pulse_state_for_session(sdef) -> Optional[Tuple[List[float], List[dict]]]:
+    """``(times, calls)`` from one cached read of the session's transcript, or
+    ``None`` when there is no transcript to read. The two lists come from the
+    same snapshot so a reader that needs both (the tool-pulse route) looks the
+    transcript up once and reports one moment. The lists are the cache's own:
+    read them, do not change them."""
+    state = _tool_state_for_session(sdef)
+    if state is None:
+        return None
+    return state.times, state.calls
+
+
+def tool_pulse_calls_for_session(sdef) -> Optional[List[dict]]:
+    """The tool calls behind :func:`tool_times_for_session`, with their run
+    time when the transcript pairs them: chronological dicts
+    ``{"at": epoch seconds, "ms": milliseconds or None while unfinished,
+    "id": harness call id}``. ``None`` when there is no transcript to read.
+    The list is the cache's own: read it, do not change it.
+
+    A call's duration is the distance between the line that records its start
+    (``tool_use`` / Codex ``function_call`` / Pi ``toolCall``) and the line
+    that records its result, paired by the harness call id.
+    """
+    state = _tool_state_for_session(sdef)
+    return None if state is None else state.calls
+
+
+def _tool_events_in(blob: bytes, since: float, *, skip_first: bool
+                    ) -> Tuple[List[Tuple[float, str, Optional[str]]], bool]:
+    """Tool call start and finish events in ``blob`` at or after ``since``,
+    oldest line first: ``(at, kind, call_id)`` with kind ``"start"`` or
+    ``"finish"``.
 
     ``skip_first`` drops the leading line: the read began mid-line. The second
     value says a line older than ``since`` was seen, so the window is covered
@@ -878,9 +975,9 @@ def _tool_times_in(blob: bytes, since: float, *,
     parts = blob.split(b"\n")
     if skip_first and parts:
         parts = parts[1:]
-    times: List[float] = []
+    events: List[Tuple[float, str, Optional[str]]] = []
     covered = False
-    for raw in reversed(parts):
+    for raw in parts:
         raw = raw.strip()
         if not raw:
             continue
@@ -895,9 +992,53 @@ def _tool_times_in(blob: bytes, since: float, *,
             continue
         if at < since:
             covered = True
-            break
-        times.extend([at] * tool_calls_in(entry))
-    return times, covered
+            continue
+        starts, finishes = _tool_entry_events(entry)
+        for cid in starts:
+            events.append((at, "start", cid))
+        for cid in finishes:
+            events.append((at, "finish", cid))
+    return events, covered
+
+
+def _apply_tool_events(
+    events: List[Tuple[float, str, Optional[str]]],
+    since: float,
+    old_calls: Optional[List[dict]] = None,
+    old_pending: Optional[Dict[str, dict]] = None,
+) -> Tuple[List[dict], Dict[str, dict]]:
+    """Pair start and finish events into chronological calls.
+
+    An unfinished call keeps ``"ms": None`` so a running tool is reported as
+    such; a finish whose id was never started is ignored. Kept calls from an
+    earlier read are copied (the cached state is shared by readers) and
+    dropped once their start falls before ``since``; a finish appended later
+    still finds the unfinished copy through ``pending``.
+    """
+    calls: List[dict] = []
+    pending_ids = set(old_pending) if old_pending else set()
+    pending: Dict[str, dict] = {}
+    if old_calls:
+        for call in old_calls:
+            if call.get("at", 0) < since:
+                continue
+            copy = {"at": call["at"], "ms": call.get("ms"),
+                    "id": call.get("id")}
+            calls.append(copy)
+            cid = copy.get("id")
+            if cid is not None and copy["ms"] is None and cid in pending_ids:
+                pending[cid] = copy
+    for at, kind, cid in events:
+        if kind == "start":
+            call = {"at": at, "ms": None, "id": cid}
+            calls.append(call)
+            if cid is not None:
+                pending[cid] = call
+        elif cid is not None:
+            call = pending.pop(cid, None)
+            if call is not None:
+                call["ms"] = max(0, int(round((at - call["at"]) * 1000.0)))
+    return calls, pending
 
 
 def _consumed(blob: bytes, start: int) -> int:
@@ -937,10 +1078,11 @@ def _tool_read_tail(path: Path, since: float) -> Optional[_ToolRead]:
                 blob = fh.read(size - start)
         except OSError:
             return None
-        times, covered = _tool_times_in(blob, since, skip_first=start > 0)
+        events, covered = _tool_events_in(blob, since, skip_first=start > 0)
         if covered or window >= size or window >= MAX_TAIL:
+            calls, pending = _apply_tool_events(events, since)
             return _ToolRead((st.st_dev, st.st_ino), (st.st_mtime_ns, size),
-                             _consumed(blob, start), times)
+                             _consumed(blob, start), calls, pending)
         window = min(window * 4, MAX_TAIL)
 
 
@@ -962,11 +1104,10 @@ def _tool_read_appended(path: Path, state: _ToolRead, st: os.stat_result,
             blob = fh.read(size - start)
     except OSError:
         return None
-    fresh, _ = _tool_times_in(blob, since, skip_first=False)
-    kept = [t for t in state.times if t >= since]
-    kept.extend(fresh)
+    events, _ = _tool_events_in(blob, since, skip_first=False)
+    calls, pending = _apply_tool_events(events, since, state.calls, state.pending)
     return _ToolRead(state.ident, (st.st_mtime_ns, size),
-                     _consumed(blob, start), kept)
+                     _consumed(blob, start), calls, pending)
 
 
 def count_tool_calls(times: Optional[List[float]],
@@ -998,6 +1139,42 @@ def tool_pulse(times: Optional[List[float]], now: Optional[float] = None,
     at = time.time() if now is None else now
     floor = at - max(0.0, float(window))
     return sorted(t for t in times if floor <= t <= at)
+
+
+def tool_pulse_calls(calls: Optional[List[dict]],
+                     now: Optional[float] = None,
+                     window: float = TOOL_PULSE_WINDOW) -> List[dict]:
+    """The tool calls within ``window`` seconds of ``now``, oldest first.
+
+    ``calls`` is what :func:`tool_pulse_calls_for_session` keeps; each entry
+    of the answer is ``{"at": epoch seconds, "ms": milliseconds or None}``
+    (``None`` while the call has not returned). ``[]`` when there is no
+    reading at all; the caller reports whether ``calls`` was ``None``
+    (unknown) separately. A call stamped ahead of ``now`` is not yet in the
+    window.
+    """
+    if not calls:
+        return []
+    at = time.time() if now is None else now
+    floor = at - max(0.0, float(window))
+    out: List[dict] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        try:
+            t = float(call["at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (floor <= t <= at):
+            continue
+        ms = call.get("ms")
+        try:
+            ms_out = None if ms is None else max(0, int(ms))
+        except (TypeError, ValueError):
+            ms_out = None
+        out.append({"at": t, "ms": ms_out})
+    out.sort(key=lambda c: c["at"])
+    return out
 
 
 def _utf16_units(text: str) -> List[int]:

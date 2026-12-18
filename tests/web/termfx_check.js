@@ -69,6 +69,37 @@ check("statsText shows the rate, and the chain once it is 2 or more",
 check("statsText is a dash with no transcript, not a zero rate",
       TermFx.statsText(0, 0, false) === "—");
 
+/* ---- run time (claunch-01zv7.1) ----------------------------------------- */
+check("durationFactor maps run time to 0..1 on a log scale",
+      TermFx.durationFactor(250) === 0
+      && TermFx.durationFactor(30000) === 1
+      && TermFx.durationFactor(60000) === 1
+      && TermFx.durationFactor(50) === 0
+      && TermFx.durationFactor(1000) > 0.25 && TermFx.durationFactor(1000) < 0.5
+      && TermFx.durationFactor(10000) > TermFx.durationFactor(1000),
+      [TermFx.durationFactor(50), TermFx.durationFactor(1000), TermFx.durationFactor(10000)]);
+check("durationFactor keeps the middle of the scale when the run time is unknown",
+      TermFx.durationFactor(null) === 0.35
+      && TermFx.durationFactor(undefined) === 0.35
+      && TermFx.durationFactor(NaN) === 0.35
+      && TermFx.durationFactor(-5) === 0.35);
+
+check("avgDuration averages finished calls in the window only",
+      TermFx.avgDuration([
+        { at: 990, ms: 100 }, { at: 995, ms: 300 },
+        { at: 999, ms: null }, { at: 960, ms: 5000 }, { at: 1001, ms: 900 },
+      ], 1000, 30) === 200);
+check("avgDuration is null when no call carries a run time",
+      TermFx.avgDuration([], 1000) === null
+      && TermFx.avgDuration([{ at: 999, ms: null }], 1000) === null
+      && TermFx.avgDuration(null, 1000) === null);
+
+check("statsText carries the average run time when known",
+      TermFx.statsText(2.5, 1, true, 1200) === "⚡ 2.5/s · ⏱ avg 1.2s"
+      && TermFx.statsText(2.5, 4, true, 12000) === "⚡ 2.5/s · chain ×4 · ⏱ avg 12s"
+      && TermFx.statsText(2.5, 1, true, null) === "⚡ 2.5/s",
+      [TermFx.statsText(2.5, 1, true, 1200), TermFx.statsText(2.5, 4, true, 12000)]);
+
 /* ---- the controller ----------------------------------------------------- */
 function fakeCtx() {
   const calls = [];
@@ -185,6 +216,91 @@ function build() {
         st.pulses === 48 && st.rings >= 1, st);
 }
 
+/* Run time shapes the pulse: a fast call is short, thin and quick; a slow
+   one is long, thick and slower; a call still running is marked as such and
+   left out of the average. */
+{
+  const fast = build();
+  fast.ctl.feed([999], 1000, [{ at: 999, ms: 120 }]);
+  const fp = fast.ctl.state().lastPulse;
+  const slow = build();
+  slow.ctl.feed([999], 1000, [{ at: 999, ms: 15000 }]);
+  const sp = slow.ctl.state().lastPulse;
+  check("a slower call draws a longer, thicker, slower pulse",
+        fp && sp && sp.tailLen > fp.tailLen * 1.5 && sp.size > fp.size
+        && sp.speed < fp.speed && sp.durationMs === 15000 && fp.durationMs === 120,
+        [fp, sp]);
+  check("the pulse flags remember whether it is a run-time pulse",
+        fp && sp && fp.running === false && sp.running === false
+        && sp.factor > fp.factor, [fp, sp]);
+
+  const live = build();
+  live.ctl.feed([999, 999.5], 1000, [{ at: 999, ms: 400 }, { at: 999.5, ms: null }]);
+  const lp = live.ctl.state().lastPulse;
+  check("a call still running is flagged and kept out of the average",
+        lp && lp.running === true && lp.durationMs === null
+        && live.ctl.state().avgMs === 400 && live.stats.textContent.includes("⏱ avg 0.4s"),
+        [lp, live.ctl.state().avgMs, live.stats.textContent]);
+  live.ctl.reset();
+  check("reset clears the average and the last pulse",
+        live.ctl.state().avgMs === null && live.ctl.state().lastPulse === null);
+
+  const legacy = build();
+  legacy.ctl.feed([999], 1000);
+  const lg = legacy.ctl.state();
+  check("a reading without calls keeps the undated pulse and no average",
+        lg.lastPulse && lg.lastPulse.durationMs === null && lg.lastPulse.running === false
+        && lg.lastPulse.factor === 0.35 && lg.avgMs === null
+        && !legacy.stats.textContent.includes("⏱"), [lg.lastPulse, legacy.stats.textContent]);
+
+  // The calls list alone is enough; times are not required.
+  const callsOnly = build();
+  const n = callsOnly.ctl.feed(null, 1000, [{ at: 999, ms: 800 }]);
+  check("feed reads calls when times are absent",
+        n === 1 && callsOnly.ctl.state().avgMs === 800 && callsOnly.ctl.state().pulses === 1,
+        callsOnly.ctl.state());
+
+  // A call seen running on one poll and finished on the next takes its real
+  // run time when the result arrives (the 400ms poll can miss the middle).
+  const resolved = build();
+  resolved.ctl.feed([999], 1000, [{ at: 999, ms: null }]);
+  const liveShape = resolved.ctl.state().lastPulse;
+  check("a call first seen running starts at the middle of the scale",
+        liveShape && liveShape.running === true && liveShape.factor === 0.45,
+        liveShape);
+  resolved.ctl.feed([999], 1001, [{ at: 999, ms: 1500 }]);
+  const doneShape = resolved.ctl.state().lastPulse;
+  check("a call that finishes between polls takes its real run time",
+        resolved.ctl.state().pulses === 1 && doneShape.running === false
+        && doneShape.durationMs === 1500
+        && doneShape.factor === TermFx.durationFactor(1500)
+        && resolved.ctl.state().avgMs === 1500,
+        [doneShape, resolved.ctl.state()]);
+  resolved.ctl.feed([999], 1002, [{ at: 999, ms: 1500 }]);
+  check("a finished call is not resolved twice",
+        resolved.ctl.state().pulses === 1 && resolved.ctl.state().callsSeen === 1);
+
+  // When the live pulse already left the strip, finishing launches its own.
+  const late = build();
+  late.ctl.feed([999], 1000, [{ at: 999, ms: null }]);
+  late.ctl.setRunning(true);
+  for (let i = 0; i < 160; i++) {
+    late.setClock(1000 * 1000 + 20 * (i + 1));
+    late.tick();
+  }
+  check("the live pulse leaves the strip while the call is still running",
+        late.ctl.state().pulses === 0, late.ctl.state());
+  late.ctl.feed([999], 1030, [{ at: 999, ms: 20000 }]);
+  const lateShape = late.ctl.state().lastPulse;
+  check("a slow call finishing after its live pulse left shows its duration",
+        late.ctl.state().pulses === 1 && lateShape.running === false
+        && lateShape.durationMs === 20000
+        && lateShape.factor === TermFx.durationFactor(20000)
+        && lateShape.tailLen > 36 + TermFx.durationFactor(20000) * 270,
+        [lateShape, late.ctl.state()]);
+  late.ctl.setRunning(false);
+}
+
 /* ---- the page wiring ---------------------------------------------------- */
 const tpl = html.slice(html.indexOf('<template id="term-header-template">'),
   html.indexOf("</template>", html.indexOf('<template id="term-header-template">')));
@@ -206,8 +322,12 @@ check("renderTermWindow places the persistent fx line",
       /if \(fxOn && typeof termFxLine === "function"\) box\.appendChild\(termFxLine\(\)\);/.test(app));
 check("turning fx off or leaving the strip pauses the loop and the poll",
       /function termFxPause\(\)[\s\S]*?clearInterval\(termFxPollTimer\)[\s\S]*?setRunning\(false\)/.test(app));
+check("the page hands the daemon's call durations to the controller",
+      /ctl\.feed\([\s\S]{0,220}?doc && Array\.isArray\(doc\.calls\) \? doc\.calls : null/.test(app));
 check("the term-fx.js module loads without a browser", typeof TermFx.create === "function"
-      && typeof TermFx.rateOf === "function" && typeof TermFx.statsText === "function");
+      && typeof TermFx.rateOf === "function" && typeof TermFx.statsText === "function"
+      && typeof TermFx.durationFactor === "function"
+      && typeof TermFx.avgDuration === "function");
 
 if (failures) {
   console.log(`${failures} term-fx check(s) failed`);

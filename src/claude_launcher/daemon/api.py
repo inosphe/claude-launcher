@@ -22323,16 +22323,20 @@ async def h_session_timers(request: web.Request) -> web.Response:
 
 
 async def h_session_tool_pulse(request: web.Request) -> web.Response:
-    """The session's tool-call times over a short trailing window.
+    """The session's tool-call times and run times over a short trailing window.
 
     The terminal's tool-call pulse line (#term-fx-line, claunch-01zv7) polls
     this a few times a second while the effect is on: each call the times
     show by way of its timestamp lights a pulse, and the count over the
     window sets the speed. ``times`` are epoch seconds, oldest first, from
     the same incremental transcript reading the rail grades a busy dot with
-    (:func:`ctxsize.tool_times_for_session`). ``available`` is false when
-    there is no transcript to read; an older daemon has no such route and
-    answers 404, which the page treats as "no effect for this daemon".
+    (:func:`ctxsize.tool_times_for_session`). ``calls`` carries the same
+    calls as ``{"at": epoch seconds, "ms": milliseconds or null}``; ``ms``
+    is the time between the transcript's tool-use line and its result line,
+    and null while the call has not returned yet (claunch-01zv7.1).
+    ``available`` is false when there is no transcript to read; an older
+    daemon has no such route and answers 404, which the page treats as
+    "no effect for this daemon".
     """
     session = _session(request)
     raw = request.query.get("window", "")
@@ -22344,14 +22348,16 @@ async def h_session_tool_pulse(request: web.Request) -> web.Response:
         return json_error(
             400, f"'window' must be greater than 0 and at most {int(ctxsize.TOOL_WINDOW)}")
     sdef = getattr(session, "sdef", None)
-    times = await asyncio.to_thread(ctxsize.tool_times_for_session, sdef)
+    state = await asyncio.to_thread(ctxsize.tool_pulse_state_for_session, sdef)
+    times, calls = state if state is not None else (None, None)
     now = time.time()
     return json_response({
         "session": session.sdef.name,
-        "available": times is not None,
+        "available": state is not None,
         "window": window,
         "now": now,
         "times": ctxsize.tool_pulse(times, now=now, window=window),
+        "calls": ctxsize.tool_pulse_calls(calls, now=now, window=window),
     })
 
 
