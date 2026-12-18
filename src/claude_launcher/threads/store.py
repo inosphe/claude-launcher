@@ -467,6 +467,20 @@ CREATE TABLE IF NOT EXISTS thread_favorites (
 _last_now = ""
 
 
+def _link_row(r) -> Optional[dict]:
+    """A link card's message row as the status clock reads it:
+    ``{thread, seq, id, owner, poster, at, card}``, or None when the
+    message carries no link card."""
+    try:
+        card = (json.loads(r["data"] or "null") or {}).get("link_card")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(card, dict):
+        return None
+    return {"thread": r["thread"], "seq": int(r["seq"]), "id": r["mid"], "owner": r["session"],
+            "poster": r["guest"] or r["session"], "at": r["at"], "card": card}
+
+
 def _now() -> str:
     """The current time to the second, never earlier than one this process
     already stamped: the wall clock can step back (VM time sync), and threads
@@ -3341,18 +3355,25 @@ class ThreadStore:
                 " WHERE t.status = 'open' AND m.data IS NOT NULL"
                 " AND json_extract(m.data, '$.link_card') IS NOT NULL ORDER BY m.seq").fetchall()
         for r in rows:
-            try:
-                card = (json.loads(r["data"]) or {}).get("link_card")
-            except ValueError:
+            row = _link_row(r)
+            if row is None:
                 continue
-            if not isinstance(card, dict):
-                continue
-            state = card.get("state") if isinstance(card.get("state"), dict) else {}
+            state = row["card"].get("state") if isinstance(row["card"].get("state"), dict) else {}
             if state.get("status") in LINK_FINAL or state.get("gave_up"):
                 continue
-            out.append({"thread": r["thread"], "seq": int(r["seq"]), "id": r["mid"], "owner": r["session"],
-                        "poster": r["guest"] or r["session"], "at": r["at"], "card": card})
+            out.append(row)
         return out
+
+    def link_card_row(self, tid: str, mid: str) -> Optional[dict]:
+        """Link card ``mid`` of thread ``tid`` in the row shape of
+        :meth:`open_link_cards`, whatever its state or its thread's
+        (claunch-qssy1.2: a person's recheck reads a final or given-up card
+        too). None when the message is gone or is no link card."""
+        with self._connect() as db:
+            r = db.execute(
+                "SELECT seq, mid, thread, session, guest, author, at, data FROM messages"
+                " WHERE mid = ? AND thread = ?", (str(mid or ""), str(tid or ""))).fetchone()
+        return _link_row(r) if r is not None else None
 
     def set_link_state(self, seq: int, state: dict) -> Optional[dict]:
         """Record what the gds6 status read said about link card ``seq``

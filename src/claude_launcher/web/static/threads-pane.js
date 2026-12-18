@@ -2793,7 +2793,33 @@ function ThreadsPaneModule(deps) {
     if (st.status === "waiting") return "답 대기";
     return "";
   }
-  function linkCard(card) {
+  /* 「다시 확인」 (claunch-qssy1.2): the person asks the daemon to read this
+     card's gds6 status now instead of waiting for the clock's next pass.
+     The card is redrawn from the answer at once; the thread's own re-read
+     shows the same state later. The button stays off while the read is out
+     and for LINK_RECHECK_GAP after, the daemon's own limit per card. */
+  const LINK_RECHECK_GAP = 10000;
+  async function linkRecheck(where) {
+    const path = `/api/threads/${encodeURIComponent(where.tid)}/messages/`
+      + `${encodeURIComponent(where.mid)}/link-recheck`;
+    const opts = {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"};
+    const resp = api ? await api(path, opts) : await fetch(path, {...opts, credentials: "same-origin"});
+    const doc = await resp.json().catch(() => ({}));
+    return {status: resp.status, doc};
+  }
+  function linkRecheckNote(res) {
+    const doc = res.doc || {};
+    const at = String(doc.checked_at || new Date().toISOString());
+    const hms = (at.match(/T(\d\d:\d\d:\d\d)/) || [])[1] || "";
+    if (res.status === 200) {
+      if (doc.result === "changed") return {text: `상태가 바뀌었습니다 ${hms}`, err: false};
+      if (doc.result === "unknown") return {text: `gds6가 이 화면을 모릅니다 ${hms}`, err: false};
+      return {text: `변화 없음 ${hms}`, err: false};
+    }
+    if (res.status === 403) return {text: "에이전트 세션은 이 카드를 누를 수 없습니다.", err: true};
+    return {text: `확인하지 못했습니다: ${doc.error || `HTTP ${res.status}`}`, err: true};
+  }
+  function linkCard(card, where) {
     const box = node("div", "th-link");
     const head = node("div", "th-link-head");
     head.append(node("span", "th-link-title", card.title || card.path),
@@ -2850,6 +2876,47 @@ function ThreadsPaneModule(deps) {
     } else {
       open.classList.add("th-link-off");
       actions.append(node("span", "th-link-why", card.why || "열 주소가 없습니다"));
+    }
+    if (where && where.tid && where.mid) {
+      const again = node("button", "th-link-recheck", "다시 확인");
+      again.type = "button";
+      again.title = "gds6에서 이 카드의 상태를 지금 다시 읽습니다";
+      const note = node("span", "th-link-note", "");
+      again.addEventListener("click", async () => {
+        if (again.disabled) return;
+        again.disabled = true;
+        again.setAttribute("aria-busy", "true");
+        note.classList.remove("th-link-note-err");
+        note.textContent = "확인하는 중…";
+        let res;
+        try {
+          res = await linkRecheck(where);
+        } catch (err) {
+          res = {status: 0, doc: {error: String(err && err.message || err)}};
+        }
+        const said = linkRecheckNote(res);
+        const doc = res.doc || {};
+        const wait = res.status === 429 && doc.retry_after ? Number(doc.retry_after) * 1000 : LINK_RECHECK_GAP;
+        if (res.status === 200 && linkOf({data: {link_card: doc.card}})) {
+          const fresh = linkCard(doc.card, where);
+          const b = fresh.querySelectorAll(".th-link-recheck")[0];
+          const n = fresh.querySelectorAll(".th-link-note")[0];
+          if (n) n.textContent = said.text;
+          if (b) {
+            b.disabled = true;
+            setTimeout(() => { b.disabled = false; }, wait);
+          }
+          if (typeof box.replaceWith === "function") box.replaceWith(fresh);
+          else box.replaceChildren(...fresh.children);
+          return;
+        }
+        note.textContent = said.text;
+        if (said.err) note.classList.add("th-link-note-err");
+        if (typeof again.removeAttribute === "function") again.removeAttribute("aria-busy");
+        else again.setAttribute("aria-busy", "false");
+        setTimeout(() => { again.disabled = false; }, res.status === 403 ? 0 : wait);
+      });
+      actions.append(again, note);
     }
     box.append(actions);
     box.append(node("div", "th-link-path", `/w/${card.workspace}/plane/${card.path}`));
@@ -3101,7 +3168,7 @@ function ThreadsPaneModule(deps) {
     if (shown || !(images.length || files.length || card)) row.append(bodyOf(shown, tid));
     if (work) row.append(workCard(work));
     if (shell) row.append(shellCard(shell));
-    if (link) row.append(linkCard(link));
+    if (link) row.append(linkCard(link, {tid, mid: extra && extra.id}));
     const cards = cardsOf(extra);
     if (cards) row.append(embedCards(cards, tid, extra && extra.id));
     if (images.length) row.append(picturesOf(images));

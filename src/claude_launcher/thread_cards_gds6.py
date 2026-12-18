@@ -146,6 +146,18 @@ def collect_servers(dirs: List[str], planners_of: Callable[[str], List[dict]]) -
     return out
 
 
+#: The lookup's answer while no table has been built yet. Callers tell this
+#: case from an unknown workspace by this value (a post answers 503 for it,
+#: a recheck answers at once), not by reading the table themselves.
+COLD_WHY = ("gds6 서버 목록(마일스톤 에픽의 planner 블록)을 아직 읽지 못했다: "
+            "데몬 시작 뒤 첫 읽기가 진행 중이면 잠시 뒤 다시 시도한다")
+
+#: Seconds after a build that raised before the next one starts (s1433-bl's
+#: review of claunch-5ms4g): without it a table that stays cold is rebuilt by
+#: every lookup as soon as the last build ends, each with its warning line.
+FAIL_BACKOFF = 30.0
+
+
 class ServerTable:
     """The workspace -> server table, built off the read path.
 
@@ -153,13 +165,16 @@ class ServerTable:
     board), far too slow for a thread read. So the read only looks up the
     table it has; when the table is older than :data:`SERVERS_TTL` a
     background thread rebuilds it. Before the first build finishes the
-    lookup waits for it up to the caller's ``wait``."""
+    lookup waits for it up to the caller's ``wait``. A build that raised keeps
+    the old table, and no new build starts for ``backoff`` seconds."""
 
     def __init__(self, build: Callable[[], Dict[str, List[str]]], ttl: float = SERVERS_TTL,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, backoff: float = FAIL_BACKOFF) -> None:
         self._build = build
         self._ttl = ttl
         self._clock = clock
+        self._backoff = backoff
+        self._failed_at: Optional[float] = None
         self._lock = threading.Lock()
         self._table: Optional[Dict[str, List[str]]] = None
         self._at = 0.0
@@ -170,13 +185,16 @@ class ServerTable:
         try:
             table = self._build()
         except Exception as exc:  # noqa: BLE001 -- keep the old table
-            # One line per failed build (claunch-5ms4g): a build runs at most
-            # once per TTL, or once per cold lookup, so this cannot spam.
+            # One line per failed build (claunch-5ms4g); the backoff keeps
+            # failed builds at least FAIL_BACKOFF apart.
             log.warning("gds6 card server table: build failed: %s", exc)
             table = None
         with self._lock:
             if table is not None:
                 self._table, self._at = table, self._clock()
+                self._failed_at = None
+            else:
+                self._failed_at = self._clock()
             self._running = None
         self._ready.set()
 
@@ -184,6 +202,8 @@ class ServerTable:
         with self._lock:
             stale = self._table is None or self._clock() - self._at > self._ttl
             if not stale or self._running is not None:
+                return
+            if self._failed_at is not None and 0 <= self._clock() - self._failed_at < self._backoff:
                 return
             if self._table is None:
                 # A cold lookup waits for THIS build: after a build that
@@ -210,8 +230,7 @@ class ServerTable:
             self._ready.wait(wait)
         table = self._table
         if table is None:
-            return None, ("gds6 서버 목록(마일스톤 에픽의 planner 블록)을 아직 읽지 못했다: "
-                          "데몬 시작 뒤 첫 읽기가 진행 중이면 잠시 뒤 다시 시도한다")
+            return None, COLD_WHY
         servers = table.get(ws) or []
         if not servers:
             return None, f"워크스페이스 {ws!r}를 가리키는 gds6 planner 블록(마일스톤 에픽)이 없다"
