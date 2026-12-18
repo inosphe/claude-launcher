@@ -187,7 +187,9 @@ def test_a_written_stop_is_reported_noted_and_told(gds6, monkeypatch, capsys):
                 "--json") == 0
     out = json.loads(capsys.readouterr().out)
     assert out["result"] == "stopped" and out["run"] == "run.5a1"
-    assert out["answer"] == WRITTEN               # the raw gds6 answer travels in --json
+    # the raw gds6 answer travels in --json (with the request id the call sent)
+    assert {k: v for k, v in out["answer"].items() if k != "request_id"} == WRITTEN
+    assert out["answer"]["request_id"].startswith("claunch:s9:")
     assert out["stop"]["action_id"] == "act-1"
     # (a) the report, as the session, naming scope and frame and what was lost
     path, body = daemon.posts[0]
