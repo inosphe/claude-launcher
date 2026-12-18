@@ -11,7 +11,12 @@
    press under the concurrency is confirmed before confirm: true goes; an
    attach press lists every delegation row before confirm: true goes.
    claunch-einu7 item 2b: a blocker's 「뒤에 막힌 것」 line is drawn as its
-   own line with its own scope links, beside the front blocker line. */
+   own line with its own scope links, beside the front blocker line.
+   claunch-qssy1.3: the 「결정 대기」 banner gives each waiting scope a link
+   that opens its decision -- the DECISION WAIT comment's decision card
+   (http(s) only), else the planner run row's link, else the scope's gds6
+   frame, else 「공개 주소 미설정」 -- and a 「행으로」 button that scrolls to
+   its row. */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -236,4 +241,48 @@ const S = {
   assert.deepStrictEqual(busy, ['wake', '']);
   assert.strictEqual(notice, 'wake: 요청 실패 — Failed to fetch');
   console.log('ok');
+  // claunch-qssy1.3: the decision banner's per-scope links and row buttons
+  const D = {...S, workers: null, actions: [],
+    planner: {reachable: true, public: 'https://relay.example/t/gds6', runs: [
+      {scope: 'd2', run: 'r2', decision: true, link: 'https://relay.example/t/gds6/w/w/delivery/f2'},
+      {scope: 'd1', run: 'r1', decision: true, link: 'https://relay.example/t/gds6/w/w/delivery/f1'}]},
+    milestone: {spec: 'm', error: '', state: {assignments: {}}, rows: [
+      {id: 'd1', title: '', state: 'decision', decision_url: 'https://relay.example/t/gds6/w/w/decisions/dc-9',
+       frame_link: 'https://relay.example/t/gds6/w/w/plane/#/frames/f1'},
+      {id: 'd2', title: '', state: 'decision', decision_url: 'javascript:alert(1)',
+       frame_link: 'https://relay.example/t/gds6/w/w/plane/#/frames/f2'},
+      {id: 'd3', title: '', state: 'decision', frame_link: 'https://relay.example/t/gds6/w/w/plane/#/frames/f3'},
+      {id: 'd4', title: '', state: 'decision', frame_link: ''},
+      {id: 'a1', title: '', state: 'active'}]}};
+  const dNodes = ctx.FleetPage.statusView(D, {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
+  const dl = label => dNodes.find(n => n.attributes['aria-label'] === label);
+  const banner = dNodes.find(n => n.className === 'fl-st-alert');
+  assert(banner && banner.textContent.startsWith('결정 대기 4건 — '), 'the banner keeps its count line');
+  assert.deepStrictEqual(all(banner).filter(n => n.className === 'fl-st-wait').map(n => n.dataset.scope),
+                         ['d1', 'd2', 'd3', 'd4'], 'one item per waiting scope, in row order');
+  // the decision card itself when the scope's comment names one
+  assert.strictEqual(dl('범위 d1 결정 열기').href, 'https://relay.example/t/gds6/w/w/decisions/dc-9');
+  assert.strictEqual(dl('범위 d1 결정 열기').target, '_blank');
+  // a decision_url that is no http(s) address is not a link: the planner run's link is
+  assert.strictEqual(dl('범위 d2 결정 열기').href, 'https://relay.example/t/gds6/w/w/delivery/f2');
+  // no planner run for the scope: its gds6 frame
+  assert.strictEqual(dl('범위 d3 결정 열기').href, 'https://relay.example/t/gds6/w/w/plane/#/frames/f3');
+  // nothing to open: said so, no anchor
+  assert.strictEqual(dl('범위 d4 결정 열기'), undefined);
+  assert(all(dl('결정 대기 d4')).some(n => n.textContent === ' 공개 주소 미설정'));
+  // 「행으로」 scrolls that scope's row and marks it
+  const scrolled = [];
+  const row3 = dNodes.find(n => n.tag === 'tr' && n.dataset.scope === 'd3');
+  assert(row3, 'the scope row carries data-scope');
+  row3.scrollIntoView = opts => scrolled.push(['d3', opts.block]);
+  const marks = [];
+  row3.classList = {add: c => marks.push(c), remove: () => {}};
+  assert.strictEqual(dl('범위 d3 행으로').type, 'button');
+  dl('범위 d3 행으로').onclick();
+  assert.deepStrictEqual(scrolled, [['d3', 'center']]);
+  assert.deepStrictEqual(marks, ['fl-flash']);
+  // a status without a decision draws no banner
+  const quiet = ctx.FleetPage.statusView({...D, milestone: {...D.milestone, rows: [D.milestone.rows[4]]}},
+    {press: () => {}, refresh: () => {}, busy: '', notice: ''}).flatMap(all);
+  assert(!quiet.some(n => n.className === 'fl-st-alert'));
 })().catch(error => { console.error(error); process.exit(1); });
