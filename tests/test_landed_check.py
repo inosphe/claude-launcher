@@ -1144,6 +1144,40 @@ def test_a_record_for_this_repository_keeps_the_question(base):
     assert _run(base, "--landing", rec) == 1
 
 
+def test_a_record_without_the_host_is_this_repository(base):
+    """claunch-qyl62: a record that names ``owner/repo`` (the spelling
+    ``gh -R`` takes) is the checkout's ``host/owner/repo`` -- the probe
+    goes on to the usual question instead of answering 'cannot tell'."""
+    _with_url(base, "origin", "https://GHE.example/Org/claunch.git")
+    tip = _git(base, "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "local", "remote": "origin",
+                      "repo": "Org/claunch", "tip": tip})
+    assert _run(base, "--landing", rec) == 1
+
+
+def test_a_record_without_the_host_for_another_owner_cannot_tell(base, capsys):
+    """Leaving the host out drops only the host: another owner is still
+    another repository."""
+    _with_url(base, "origin", "https://ghe.example/org/claunch.git")
+    rec = json.dumps({"medium": "pr", "remote": "origin", "base": "master",
+                      "repo": "fork/claunch"})
+    assert _run(base, "--landing", rec) == landed_check.CANNOT_TELL
+    assert "another repository" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("have, want, same", [
+    ("ghe.example/org/claunch", "ghe.example/org/claunch", True),
+    ("ghe.example/org/claunch", "org/claunch", True),
+    ("ghe.example/org/claunch", "ORG/Claunch", True),
+    ("ghe.example/org/claunch", "fork/claunch", False),
+    ("ghe.example/org/claunch", "org/gds6", False),
+    ("ghe.example/org/claunch", "other.example/org/claunch", False),
+    ("ghe.example/org/claunch", "claunch", False),
+])
+def test_same_repo_drops_only_the_host(have, want, same):
+    assert landed_check._same_repo(have, want) is same
+
+
 def test_a_local_path_remote_is_not_compared(tmp_path):
     """A remote that is a path names no host/owner/repo; nothing contradicts
     the record, so the PR question runs as before."""
