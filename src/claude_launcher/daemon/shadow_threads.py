@@ -33,9 +33,25 @@ thread block is framed. The guest's daemon builds the frame itself
 the block came from, and the peer's text below it only as quoted lines, so
 nothing a peer sends can open a block of its own in the session.
 
-Not crossing: creating a thread, answering a thread_ask, attachments (their
-``path`` is cut, ``shadow.thread_cut``), the person's read mark, closing,
-renaming, inviting and removing guests from the viewing side.
+**Images cross to a remote guest (claunch-kkcy8).** A path on this machine
+means nothing on another, so ``shadow.thread_cut`` still cuts every
+attachment's ``path``; the image itself is pulled by the daemon that needs it,
+in a peer *answer* -- an inbound peer request is loopback HTTP under the
+app's request-size ceiling, an answer has none. The guest's daemon pulls the
+images of a delivered block from the host's ``/peer/shadow/guest/image``,
+keeps them under the guest session's state directory
+(``thread_images.remote_path``), names those copies under the framed block and
+pastes them in as a local delivery does; its ``thread_read`` gets each image's
+local copy the same way (pulled once, then kept). A guest's reply with images
+goes the other way: the guest's daemon offers the staged files, and the
+host pulls each from the guest's ``/peer/shadow/guest/offered`` while it
+posts the reply. An image that cannot be pulled leaves the block or the post
+with a line that says so; it never stops the text. A daemon without these
+routes answers 404, which reads as "not fetched".
+
+Not crossing: creating a thread, answering a thread_ask, non-image
+attachments (their ``path`` is cut, ``shadow.thread_cut``), the person's read
+mark, closing, renaming, inviting and removing guests from the viewing side.
 """
 
 from __future__ import annotations
@@ -49,7 +65,7 @@ from typing import Optional
 from aiohttp import web
 
 from ..threads import store as thread_store
-from . import shadow as shadow_mod
+from . import opening_images, shadow as shadow_mod, thread_images
 from .mesh import MeshError, PeerUnreachable
 
 log = logging.getLogger(__name__)
@@ -58,7 +74,21 @@ log = logging.getLogger(__name__)
 #: block before reporting it as not delivered.
 DELIVER_TIMEOUT = 15.0
 
+#: How long one image pull may take, and how long all the pulls of one
+#: delivery or read may take together (claunch-kkcy8). The host's call that
+#: carries a block waits on the guest's daemon, which pulls the block's
+#: images before it answers; the budget keeps that answer inside the relay's
+#: 30 s request window. An image the budget cut short is pulled again by the
+#: guest's next thread_read.
+PULL_TIMEOUT = 10.0
+PULL_BUDGET = 20.0
+
 _tasks: set = set()
+
+#: The images a local guest's reply offers to the thread's daemon while that
+#: reply is being posted: ``(session, machine, thread, name)``. The host pulls
+#: only these from ``/peer/shadow/guest/offered``.
+_offers: set = set()
 
 
 def _cfg():
@@ -214,13 +244,20 @@ def remote_guests(thread: dict) -> list[str]:
 # -- delivering to a remote guest ------------------------------------------- #
 
 def deliver_remote(app, session: str, machine: str, text: str, tid: str = "", *,
-                   removed: bool = False) -> bool:
+                   removed: bool = False, images: Optional[list] = None,
+                   image_lines: Optional[list] = None) -> bool:
     """Send a thread block for ``session`` of daemon ``machine`` to that
     daemon (``/peer/shadow/guest/deliver``). Sync, like the local
     ``deliver``: from a worker thread it waits for the answer on the app's
     loop; on the loop itself it can only schedule the call, and reports True
     (the callers in threads_api move off the loop when a thread has a remote
-    guest, so that branch is the exception)."""
+    guest, so that branch is the exception).
+
+    ``images`` are the message's image records (claunch-kkcy8): their names
+    travel, never their paths, and the guest's daemon pulls the bytes.
+    ``image_lines`` are the lines of ``text`` that name this machine's paths;
+    a guest daemon that pulls the images drops them and names its own copies,
+    an older one ignores both keys and types the block as before."""
     mm = app.get("mesh")
     if mm is None or not tid:
         return False
@@ -243,6 +280,12 @@ def deliver_remote(app, session: str, machine: str, text: str, tid: str = "", *,
     except thread_store.ThreadError:
         meta = {"id": tid}
     body = {"thread": meta, "text": text, "removed": bool(removed)}
+    carried = [{"name": str(i.get("name")), "type": str(i.get("type") or ""),
+                "bytes": i.get("bytes")}
+               for i in images or [] if isinstance(i, dict) and i.get("name")]
+    if carried:
+        body["images"] = carried[:opening_images.MAX_IMAGES]
+        body["image_lines"] = [str(line) for line in image_lines or []]
 
     async def send() -> bool:
         try:
@@ -265,10 +308,121 @@ def deliver_remote(app, session: str, machine: str, text: str, tid: str = "", *,
     if loop is None or loop.is_closed():
         return False
     try:
-        return asyncio.run_coroutine_threadsafe(send(), loop).result(timeout=DELIVER_TIMEOUT)
+        wait = DELIVER_TIMEOUT + (PULL_BUDGET if carried else 0.0)
+        return asyncio.run_coroutine_threadsafe(send(), loop).result(timeout=wait)
     except Exception:  # noqa: BLE001 -- timeout or a closed loop: not delivered
         log.info("threads: delivering to remote guest %s@%s timed out", session, machine)
         return False
+
+
+# -- images across daemons (claunch-kkcy8) ---------------------------------- #
+
+async def pull_image(app, session: str, machine: str, tid: str, name: str) -> Optional[dict]:
+    """The local copy of image ``name`` of thread ``tid`` on daemon
+    ``machine``, for the local guest ``session``: kept from before, or pulled
+    now from the host's ``/peer/shadow/guest/image``. None when the name is
+    not valid or the pull fails (an older host answers 404)."""
+    try:
+        dest = thread_images.remote_path(session, machine, tid, name)
+    except thread_images.ThreadImageError as exc:
+        log.info("threads: not pulling an image from %s: %s", machine, exc)
+        return None
+    have = await asyncio.to_thread(thread_images.cached, dest)
+    if have:
+        return have
+    mm = app.get("mesh")
+    if mm is None:
+        return None
+    try:
+        doc = await asyncio.wait_for(
+            mm.guest_call(machine, session, "/peer/shadow/guest/image", {"thread": tid, "name": name}),
+            PULL_TIMEOUT)
+        data = thread_images.decode(doc, name)
+        return await asyncio.to_thread(thread_images.write_remote, dest, data)
+    except (asyncio.TimeoutError, MeshError, thread_images.ThreadImageError, OSError) as exc:
+        log.info("threads: could not pull image %s of %s from %s for %s: %s",
+                 name, tid, machine, session, exc)
+        return None
+
+
+async def pull_images(app, session: str, machine: str, tid: str, names: list) -> dict:
+    """``{name: record or None}`` for every name, pulled together within
+    :data:`PULL_BUDGET`; a pull the budget cut short is None."""
+    names = list(dict.fromkeys(str(n) for n in names))[:opening_images.MAX_IMAGES * 4]
+    if not names:
+        return {}
+    tasks = {n: asyncio.ensure_future(pull_image(app, session, machine, tid, n)) for n in names}
+    done, pending = await asyncio.wait(tasks.values(), timeout=PULL_BUDGET)
+    for task in pending:
+        task.cancel()
+    out: dict = {}
+    for name, task in tasks.items():
+        out[name] = task.result() if task in done and not task.cancelled() and task.exception() is None \
+            else None
+    return out
+
+
+def _messages_of(res) -> list:
+    if not isinstance(res, dict):
+        return []
+    out = [m for m in [res.get("message"), *(res.get("messages") or [])] if isinstance(m, dict)]
+    out += [m["reply_to_message"] for m in list(out) if isinstance(m.get("reply_to_message"), dict)]
+    return out
+
+
+async def localize(app, session: str, machine: str, tid: str, res) -> None:
+    """Give each image of a relayed answer the path of its copy on this
+    machine (pulled when missing); an image that could not be pulled stays
+    without a path."""
+    messages = _messages_of(res)
+    names = [img.get("name") for m in messages for img in (m.get("images") or [])
+             if isinstance(img, dict) and img.get("name")]
+    got = await pull_images(app, session, machine, tid, names)
+    for m in messages:
+        for img in m.get("images") or []:
+            if isinstance(img, dict):
+                rec = got.get(str(img.get("name")))
+                if rec:
+                    img["path"] = rec["path"]
+                else:
+                    img.pop("path", None)
+
+
+def image_block_lines(machine: str, records: list, missing: list) -> list:
+    """The lines a guest's daemon writes under a framed block for the
+    message's images: the local copies, and the ones it could not pull."""
+    if not records and not missing:
+        return []
+    lines = [f"The message carries {len(records) + len(missing)} image(s) from daemon "
+             f"{_one_line(machine, 80)}; the copies are on this machine (open them to see what is meant):"]
+    lines += [f"  - {r['path']}" for r in records]
+    lines += [f"  - {n}: could not be fetched from daemon {_one_line(machine, 80)} "
+              "(thread_read tries again)" for n in missing]
+    return lines
+
+
+def _drop_lines(text: str, lines: list) -> str:
+    """``text`` without each of ``lines`` (one occurrence each)."""
+    if not lines:
+        return text
+    want = [str(x) for x in lines]
+    out = []
+    for line in (text or "").split("\n"):
+        if line in want:
+            want.remove(line)
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _valid_names(raw) -> list:
+    """The image names of a peer's ``images`` list that this module writes."""
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        name = item.get("name") if isinstance(item, dict) else None
+        if isinstance(name, str) and opening_images._ID.match(name) and name not in out:
+            out.append(name)
+    return out[:opening_images.MAX_IMAGES]
 
 
 def check_remote_invite(app, guest: str) -> Optional[str]:
@@ -355,7 +509,28 @@ async def relay_guest(app, actor: str, pointer: dict, path: str, body: dict) -> 
     if isinstance(res, dict):
         res = dict(res)
         res["remote"] = machine
+        # Each image's copy on this machine (claunch-kkcy8): the host cut its
+        # own paths, and a path there opens nothing here.
+        await localize(app, actor, machine, pointer["thread"], res)
     return web.json_response(res)
+
+
+async def relay_guest_post(app, actor: str, pointer: dict, body: dict, ids: list) -> web.Response:
+    """A local guest's reply with images ``ids`` (staged) to the host of
+    ``pointer``: the files move to the guest's folder for that thread and are
+    offered to the host, which pulls them while it posts (claunch-kkcy8)."""
+    machine, tid = pointer["machine"], pointer["thread"]
+    try:
+        records = await asyncio.to_thread(thread_images.offer, ids, actor, machine, tid)
+    except (thread_images.ThreadImageError, OSError) as exc:
+        return _json_error(400, str(exc))
+    keys = {(actor, machine, tid, r["name"]) for r in records}
+    _offers.update(keys)
+    try:
+        return await relay_guest(app, actor, pointer, "/peer/shadow/guest/post",
+                                 {**body, "images": records})
+    finally:
+        _offers.difference_update(keys)
 
 
 def merge_remote_list(app, res: dict, session: str, *, closed: bool) -> None:
@@ -509,17 +684,59 @@ def install(app, core: dict) -> None:
             return err
         return web.json_response(shadow_mod.thread_cut(res))
 
+    async def pull_offered(mm, machine: str, session: str, tid: str, names: list):
+        """Stage the images a guest's reply offers, pulled from its daemon's
+        ``/peer/shadow/guest/offered``; ``(staged ids, names not pulled)``."""
+
+        async def one(name: str) -> Optional[str]:
+            try:
+                doc = await asyncio.wait_for(
+                    mm.shadow_call(machine, session, "/peer/shadow/guest/offered",
+                                   {"thread": tid, "name": name}), PULL_TIMEOUT)
+                data = thread_images.decode(doc, name)
+                return await asyncio.to_thread(thread_images.stage_bytes, name, data)
+            except (asyncio.TimeoutError, MeshError, thread_images.ThreadImageError,
+                    opening_images.OpeningImageError, OSError) as exc:
+                log.info("threads: could not pull image %s of %s's reply from %s: %s",
+                         name, session, machine, exc)
+                return None
+
+        tasks = [asyncio.ensure_future(one(n)) for n in names]
+        done, pending = await asyncio.wait(tasks, timeout=PULL_BUDGET) if tasks else (set(), set())
+        for task in pending:
+            task.cancel()
+        staged, missing = [], []
+        for name, task in zip(names, tasks):
+            got = task.result() if task in done and not task.cancelled() and task.exception() is None \
+                else None
+            (staged if got else missing).append(got or name)
+        return staged, missing
+
     async def h_guest_post(request):
         body = await body_of(request)
         qualified = remote_guest(request, body)
         check_on()
         tid = tid_of(body)
         text = _text_of(body)
-        if text is None:
+        names = _valid_names(body.get("images"))
+        if text is None and not names:
             return _json_error(400, "'text' must be a non-empty string")
         await asyncio.to_thread(guest_row, tid, qualified)
-        res, err = await core["call"](threads.post, qualified, tid, text, reply_to=_reply_to(body))
+        kept: list = []
+        if names:
+            # The reply's images (claunch-kkcy8), pulled from the guest's own
+            # daemon; one that does not come leaves a line, not a refusal.
+            session, machine = thread_store.split_remote(qualified)
+            staged, missing = await pull_offered(request.app["mesh"], machine, session, tid, names)
+            kept = await asyncio.to_thread(thread_images.keep, staged)
+            if missing:
+                note = (f"({len(missing)} image(s) of this reply could not be fetched from daemon "
+                        f"{_one_line(machine, 80)})")
+                text = f"{text}\n{note}" if text else note
+        res, err = await core["call"](threads.post, qualified, tid, text or "",
+                                      images=kept or None, reply_to=_reply_to(body))
         if err:
+            await asyncio.to_thread(thread_images.unkeep, kept)
             return err
         t = res["thread"]
         await asyncio.to_thread(core["link"], [t], t["session"])
@@ -532,7 +749,45 @@ def install(app, core: dict) -> None:
         await asyncio.to_thread(core["mention_delivery"], res, t, qualified, guest=True, route=route)
         return web.json_response(shadow_mod.thread_cut(res))
 
+    async def h_guest_image(request):
+        """One image of a thread, for a remote guest's daemon to keep a copy
+        of (claunch-kkcy8): the guest's own thread only, an image a message
+        of that thread carries."""
+        body = await body_of(request)
+        qualified = remote_guest(request, body)
+        check_on()
+        tid = tid_of(body)
+        await asyncio.to_thread(guest_row, tid, qualified)
+        name = str(body.get("name") or "")
+        try:
+            path = thread_images.path_of(name)
+        except thread_images.ThreadImageError as exc:
+            return _json_error(404, str(exc))
+        if not (await asyncio.to_thread(threads.has_image, tid, name)) or not path.is_file():
+            return _json_error(404, f"thread {tid} has no image {name}")
+        return web.json_response(await asyncio.to_thread(thread_images.encode, path))
+
     # B. guest side: a block for a local session, from a thread's host ----- #
+
+    async def h_guest_offered(request):
+        """An image a local guest's reply offers, for the thread's daemon
+        that is posting the reply (claunch-kkcy8). Only while the reply is
+        being relayed, and only to the daemon it is relayed to."""
+        body = await body_of(request)
+        session = member_session(request, body)
+        check_on()
+        machine = str(body.get("machine") or "")
+        tid = tid_of(body)
+        name = str(body.get("name") or "")
+        if (session, machine, tid, name) not in _offers:
+            return _json_error(404, f"no image {name!r} is offered to daemon {machine!r}")
+        try:
+            path = thread_images.remote_path(session, machine, tid, name)
+        except thread_images.ThreadImageError as exc:
+            return _json_error(404, str(exc))
+        if not path.is_file():
+            return _json_error(404, f"image {name!r} is gone")
+        return web.json_response(await asyncio.to_thread(thread_images.encode, path))
 
     async def h_guest_deliver(request):
         body = await body_of(request)
@@ -567,8 +822,21 @@ def install(app, core: dict) -> None:
                                         closed_seq=seqs[0], last_seq=seqs[1])
             except thread_store.ThreadError as exc:
                 return _json_error(400, str(exc))
+        names = [] if body.get("removed") is True else _valid_names(body.get("images"))
+        local: list = []
+        if names:
+            # The message's images (claunch-kkcy8): pulled from the host and
+            # named under the block as this machine's copies, in place of the
+            # host's paths.
+            got = await pull_images(request.app, session, machine, tid, names)
+            local = [got[n] for n in names if got.get(n)]
+            missing = [n for n in names if not got.get(n)]
+            lines = body.get("image_lines") if isinstance(body.get("image_lines"), list) else []
+            text = _drop_lines(text, lines)
         block = framed_block(machine, meta, text, removed=body.get("removed") is True)
-        delivered = await asyncio.to_thread(core["deliver"], session, block)
+        if names:
+            block = "\n".join([block, *image_block_lines(machine, local, missing)])
+        delivered = await asyncio.to_thread(core["deliver"], session, block, local or None)
         return web.json_response({"delivered": bool(delivered)})
 
     r = app.router
@@ -578,6 +846,8 @@ def install(app, core: dict) -> None:
     r.add_post("/peer/shadow/guest/deliver", h_guest_deliver)
     r.add_post("/peer/shadow/guest/read", h_guest_read)
     r.add_post("/peer/shadow/guest/post", h_guest_post)
+    r.add_post("/peer/shadow/guest/image", h_guest_image)
+    r.add_post("/peer/shadow/guest/offered", h_guest_offered)
 
     # This daemon's page, about another daemon's member (feature A) -------- #
 

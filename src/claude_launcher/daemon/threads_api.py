@@ -414,6 +414,24 @@ def _image_lines(message: dict, who: str = "The user") -> list[str]:
             *(f"  - {img['path']}" for img in images)]
 
 
+def _owner_image_lines(text: str, images) -> list[str]:
+    """The lines of a block that name this machine's image paths
+    (:func:`_image_lines`): each path line, and the line above the first one
+    that says the images were attached. A remote guest's daemon drops them
+    and names its own copies instead (claunch-kkcy8)."""
+    wanted = {f"  - {img['path']}" for img in images or [] if isinstance(img, dict) and img.get("path")}
+    if not wanted:
+        return []
+    lines = (text or "").split("\n")
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        if line in wanted:
+            if not out and i > 0 and "image(s) to this message" in lines[i - 1]:
+                out.append(lines[i - 1])
+            out.append(line)
+    return out
+
+
 def user_wrote_text(thread: dict, message: dict, *, opened: bool = False, reopened: bool = False,
                     ask_qa: bool = False, mentions: Optional[list[dict]] = None,
                     note: str = "") -> str:
@@ -998,11 +1016,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         ``images``, a live session gets them pasted in ahead of the text.
 
         A remote guest (``<session>@<machine>``, claunch-zh0l8) is told on its
-        own daemon: the block crosses without images or the exited-session
-        queue, and ``thread`` names the thread its daemon records."""
+        own daemon: the block crosses without the exited-session queue, and
+        ``thread`` names the thread its daemon records. The images cross by
+        name; the guest's daemon pulls their bytes and names its own copies
+        in place of this machine's paths (claunch-kkcy8)."""
         remote = thread_store.split_remote(name)
         if remote:
-            return shadow_threads.deliver_remote(app, remote[0], remote[1], text, thread)
+            return shadow_threads.deliver_remote(app, remote[0], remote[1], text, thread,
+                                                 images=images or None,
+                                                 image_lines=_owner_image_lines(text, images))
         try:
             session = manager.get(name)
         except Exception:  # noqa: BLE001 -- gone or not deliverable
@@ -2510,9 +2532,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
         mark("pointer")
         if pointer:
-            if body.get("images") or body.get("files") or body.get("embeds"):
+            if body.get("files") or body.get("embeds"):
                 return web.json_response(
-                    {"error": "attachments and embeds do not cross to a thread of another daemon"}, status=400)
+                    {"error": "files and embeds do not cross to a thread of another daemon"}, status=400)
+            # Images do (claunch-kkcy8): the thread's daemon pulls them.
+            image_ids: list = []
+            if body.get("images") not in (None, []):
+                try:
+                    image_ids = thread_images.check(body.get("images"))
+                except thread_images.ThreadImageError as exc:
+                    return web.json_response({"error": str(exc)}, status=400)
             out = {"text": body.get("text")}
             if shell_req is not None:
                 # A shell request crosses as its text form (claunch-ontps):
@@ -2533,6 +2562,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                     return store_error(exc)
             if body.get("reply_to"):
                 out["reply_to"] = body["reply_to"]
+            if image_ids:
+                return await shadow_threads.relay_guest_post(app, actor, pointer, out, image_ids)
             return await shadow_threads.relay_guest(app, actor, pointer, "/peer/shadow/guest/post", out)
         err = await asyncio.to_thread(operator_thread, request.match_info["id"])
         mark("operator")
