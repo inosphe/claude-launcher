@@ -15985,3 +15985,22 @@ a.wb-created-name:hover { text-decoration: underline; }
 .term-header.landingq-open [data-sh="term-landingq"] {position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
   max-width: none; height: var(--lq-row); align-items: center;}
 .term-header.landingq-open [data-sh="term-details"] {top: calc(50% - (var(--lq-row) + 8px) / 2);}
+
+/* Terminals page (#/terminals, terminals-page.js, claunch-supqt.2). */
+#terminals-view { overflow: auto; padding: 12px 16px; }
+.term-admin-head { display: flex; align-items: center; gap: 12px; }
+.term-admin-head h2 { margin: 0; }
+.term-admin-section { margin-top: 16px; }
+.term-admin-section h3 { margin: 0 0 6px; font-size: 14px; }
+.term-admin-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.term-admin-table th, .term-admin-table td { text-align: left; padding: 4px 8px; border-bottom: 1px solid rgba(128, 128, 128, 0.25); vertical-align: top; }
+.term-admin-table th { font-weight: 600; opacity: 0.8; }
+.term-admin-actions { white-space: nowrap; }
+.term-admin-actions .wf-btn { margin-right: 4px; }
+.term-admin-status.pending { color: #d29922; }
+.term-admin-status.approved { color: #3fb950; }
+.term-admin-status.rejected, .term-admin-status.revoked { opacity: 0.6; }
+.term-admin-on { color: #3fb950; }
+.term-admin-off { opacity: 0.6; }
+.term-admin-cmd { font-family: ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all; max-width: 520px; }
+.term-admin-howto { padding: 8px; background: rgba(128, 128, 128, 0.12); border-radius: 4px; }

@@ -31,6 +31,7 @@ import hmac
 import json
 import logging
 import ntpath
+import os
 import posixpath
 import re
 import secrets
@@ -59,6 +60,13 @@ MAX_OUTPUT = 4 * 1024 * 1024
 MAX_READ = 256 * 1024
 #: The output head kept in the audit log (decision d-log).
 AUDIT_HEAD = 2048
+#: The audit fields a job carries (the log line adds terminal, times, head).
+AUDIT_FIELDS = ("job_id", "session", "terminal_id", "shell", "cwd", "command", "state",
+                "exit_code", "in_lease_slot", "pool_lease_active")
+#: The dashboard's history: rows by default, at most, and the log tail read.
+AUDIT_LIST = 50
+AUDIT_LIST_MAX = 500
+AUDIT_TAIL = 4 * 1024 * 1024
 #: Finished jobs kept in the state file.
 KEEP_JOBS = 200
 MAX_PENDING = 32
@@ -215,9 +223,7 @@ class TerminalHub:
             atomic.replace(tmp, self.state_path)
 
     def _audit(self, job: dict) -> None:
-        line = {k: job.get(k) for k in ("job_id", "session", "terminal_id", "shell", "cwd",
-                                         "command", "state", "exit_code", "in_lease_slot",
-                                         "pool_lease_active")}
+        line = {k: job.get(k) for k in AUDIT_FIELDS}
         line["terminal"] = (self.terminals.get(job.get("terminal_id")) or {}).get("name")
         line["created_at"] = _iso(job.get("created"))
         line["ended_at"] = _iso(job.get("ended"))
@@ -287,6 +293,61 @@ class TerminalHub:
             "grants": [self.public_grant(g) for g in self.grants.values()
                        if g.get("state") == "active"],
         }
+
+    def audit_view(self, *, limit: int = AUDIT_LIST, terminal: str = "",
+                   session: str = "") -> dict:
+        """The dashboard's command history (claunch-supqt.2): the jobs still
+        queued or running, and the newest ended ones from the audit log.
+
+        Only the audit log's own fields are read back -- the command and the
+        output head there were masked before they were written -- and only
+        the log's last ``AUDIT_TAIL`` bytes are read, so a long log costs one
+        bounded read. ``terminal`` matches a terminal's id or name."""
+        self.expire()
+        limit = max(1, min(int(limit or AUDIT_LIST), AUDIT_LIST_MAX))
+
+        def wanted(row: dict) -> bool:
+            if terminal and terminal not in (row.get("terminal_id"), row.get("terminal")):
+                return False
+            return not session or row.get("session") == session
+
+        active = []
+        for job in sorted(self.jobs.values(), key=lambda j: j.get("created", 0), reverse=True):
+            if job.get("state") in FINAL:
+                continue
+            row = {k: job.get(k) for k in AUDIT_FIELDS}
+            row["terminal"] = (self.terminals.get(job.get("terminal_id")) or {}).get("name")
+            row["created_at"] = _iso(job.get("created"))
+            row["ended_at"] = None
+            if wanted(row):
+                active.append(row)
+        ended, truncated = [], False
+        try:
+            with open(self.audit_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                start = max(0, size - AUDIT_TAIL)
+                fh.seek(start)
+                data = fh.read()
+            truncated = start > 0
+        except FileNotFoundError:
+            data = b""
+        except OSError:
+            log.warning("terminal hub: could not read %s", self.audit_path, exc_info=True)
+            data = b""
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        if truncated and lines:
+            lines = lines[1:]  # the first line was cut by the seek
+        for line in reversed(lines):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and wanted(row):
+                ended.append(row)
+                if len(ended) >= limit:
+                    break
+        return {"active": active, "ended": ended, "limit": limit, "truncated": truncated}
 
     def session_view(self, session: str) -> dict:
         """What the session's terminal header line shows."""

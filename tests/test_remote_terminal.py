@@ -823,3 +823,96 @@ def test_cli_add_daemon_writes_the_terminal_config(monkeypatch, capsys):
     assert cfg["daemons"] == {"daemon.lan-8765": {"url": "http://daemon.lan:8765"}}
     assert cli.main(["terminal", "add-daemon", "http://daemon.lan:8765"]) == 2
     assert cli.main(["terminal", "daemons", "--json"]) == 0
+
+
+# ---- the dashboard's command history (claunch-supqt.2) ------------------- #
+
+def _ran(hub, rec, command, session="s1", exit_code=0):
+    async def run():
+        job = hub.exec(session, "pc1", command, timeout=60)
+        await hub.claim(rec, 0)
+        hub.output(rec, job["job_id"], {"protocol": 1, "data": f"Bearer {TOKEN}\nout\n"})
+        hub.done(rec, job["job_id"], {"protocol": 1, "exit_code": exit_code})
+        return job["job_id"]
+    return asyncio.run(run())
+
+
+def test_audit_view_lists_running_then_ended_newest_first(tmp_path):
+    clock = Clock()
+    hub = _hub(tmp_path, clock=clock)
+    rec = _enrolled(hub)
+    _granted(hub)
+    _granted(hub, session="s2")
+    first = _ran(hub, rec, "hostname")
+    clock.now += 1
+    second = _ran(hub, rec, f"echo {TOKEN}", session="s2", exit_code=3)
+    clock.now += 1
+    queued = hub.exec("s1", "pc1", "git lfs env")["job_id"]
+
+    view = hub.audit_view()
+    assert [j["job_id"] for j in view["active"]] == [queued]
+    assert view["active"][0]["terminal"] == "pc1" and view["active"][0]["ended_at"] is None
+    assert [j["job_id"] for j in view["ended"]] == [second, first]
+    assert view["ended"][0]["exit_code"] == 3
+    # The log's own masked text: neither the command nor the head holds the token.
+    assert TOKEN not in json.dumps(view)
+    assert view["truncated"] is False
+
+    assert [j["job_id"] for j in hub.audit_view(limit=1)["ended"]] == [second]
+    assert [j["job_id"] for j in hub.audit_view(session="s1")["ended"]] == [first]
+    assert [j["job_id"] for j in hub.audit_view(terminal=rec["terminal_id"])["ended"]] == [second, first]
+    assert hub.audit_view(terminal="other")["ended"] == []
+    assert hub.audit_view(limit=10_000)["limit"] == terminal_hub.AUDIT_LIST_MAX
+
+
+def test_audit_view_reads_a_bounded_tail(tmp_path, monkeypatch):
+    hub = _hub(tmp_path)
+    assert hub.audit_view() == {"active": [], "ended": [], "limit": terminal_hub.AUDIT_LIST,
+                                "truncated": False}
+    hub.root.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps({"job_id": f"j{i}", "session": "s1", "command": "x" * 50}) for i in range(40)]
+    hub.audit_path.write_text("\n".join(lines) + "\nnot json\n", encoding="utf-8")
+    monkeypatch.setattr(terminal_hub, "AUDIT_TAIL", 500)
+    view = hub.audit_view()
+    assert view["truncated"] is True
+    ids = [j["job_id"] for j in view["ended"]]
+    assert ids and ids[0] == "j39" and "j0" not in ids
+    assert all(i.startswith("j") for i in ids)  # the cut first line and the bad line are skipped
+
+
+def test_http_audit_is_the_dashboards(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        app["cookie_sessions"].add("dash-cookie")
+        cookie = {"Cookie": f"{app['cookie_name']}=dash-cookie"}
+        bearer = {"Authorization": "Bearer secret"}
+        try:
+            hub = app["terminal_hub"]
+            rec = _enrolled(hub)
+            _granted(hub)
+            hub.exec("s1", "pc1", "hostname")
+            for headers, code in ((bearer, "dashboard_only"),
+                                  ({**bearer, actors.HEADER: "agent:s1"}, "dashboard_only"),
+                                  ({**cookie, actors.SESSION_HEADER: "s1"}, "agent_refused")):
+                resp = await client.get("/api/terminal-audit", headers=headers)
+                assert resp.status == 403 and (await resp.json())["code"] == code, headers
+            resp = await client.get("/api/terminal-audit?limit=5", headers=cookie)
+            assert resp.status == 200
+            body = await resp.json()
+            assert body["limit"] == 5 and [j["command"] for j in body["active"]] == ["hostname"]
+            resp = await client.get("/api/terminal-audit?limit=x", headers=cookie)
+            assert resp.status == 400
+            assert rec["terminal_id"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())

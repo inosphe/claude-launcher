@@ -328,6 +328,14 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
     : (SPLIT_PANES[kind] && SPLIT_PANES[kind].title) || kind),
 });
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
+/* The Terminals page (terminals-page.js, claunch-supqt.2). TERMINAL_EXPIRIES
+   is a const further down this script, so it is read when the page draws. */
+if (globalThis.TerminalsPage) {
+  globalThis.TerminalsPage.create({
+    api, post: (path, body) => terminalPost(path, body),
+    expiries: () => TERMINAL_EXPIRIES, badge: (count) => terminalNavBadge(count),
+  });
+}
 if (globalThis.MergeStatus) globalThis.MergeStatus.create({ api });
 
 /* Whether the session screen is attached to `name` and holds its size: the
@@ -35594,6 +35602,7 @@ const VIEWS = {
   chart: "chart-view",
   hive: "hive-view",
   vm: "vm-view",
+  terminals: "terminals-view",
   pr: "pr-view",
   "profile-usage": "profile-usage-view",
   sysperf: "sysperf-view",
@@ -37787,6 +37796,7 @@ function parseHash(h) {
   if (parts[0] === "chart") return { page: "chart" };
   if (parts[0] === "hive") return { page: "hive" };
   if (parts[0] === "vm") return { page: "vm" };
+  if (parts[0] === "terminals") return { page: "terminals" };
   if (parts[0] === "profile-usage") return { page: "profile-usage" };
   if (parts[0] === "sysperf") return { page: "sysperf" };
   // #/stats opens on a default session; #/stats/<name> names one.
@@ -37948,6 +37958,7 @@ function route() {
   if (r.page !== "chart") globalThis.ChartPage?.stop();
   if (r.page !== "hive") globalThis.HivePage?.stop();
   if (r.page !== "vm") globalThis.VmPage?.stop();
+  if (r.page !== "terminals") globalThis.TerminalsPage?.stop();
   if (r.page !== "pr") globalThis.PrPage?.stop();
   if (r.page !== "profile-usage") globalThis.ProfileUsagePage?.stop();
   if (r.page !== "sysperf") globalThis.SysPerfPage?.stop();
@@ -38063,6 +38074,7 @@ function routeOpen(r, fresh) {
     case "chart": showView("chart"); globalThis.ChartPage.open(); break;
     case "hive": showView("hive"); globalThis.HivePage.open(); break;
     case "vm": showView("vm"); globalThis.VmPage.open(); break;
+    case "terminals": showView("terminals"); globalThis.TerminalsPage.open(); break;
     case "pr": showView("pr"); globalThis.PrPage.open(); break;
     case "profile-usage": showView("profile-usage"); globalThis.ProfileUsagePage.open(); break;
     case "sysperf": showView("sysperf"); globalThis.SysPerfPage.open(); break;
@@ -88873,6 +88885,16 @@ const TERMINAL_EXPIRIES = [
   ["forever", "no limit", "grant it with no time limit (revoke it here at any time)"],
 ];
 
+/* The Terminals menu item's count: enrolments and session requests that
+   wait for a person (claunch-supqt.2). Set by the notice gate's poll and by
+   the Terminals page's own reads. */
+function terminalNavBadge(count) {
+  const badge = $("terminals-nav-badge");
+  if (!badge) return;
+  badge.textContent = count ? String(count) : "";
+  badge.hidden = !count;
+}
+
 /* One decision post, shared by the #term-remote line and the card: the
    refusal's reason, or "" when the daemon took it. A refusal is also a page
    notice. */
@@ -88961,6 +88983,7 @@ async function refreshTerminalGate() {
   }
   const all = terminalGateRecords(body);
   const pending = all.filter((r) => r.status === "pending");
+  terminalNavBadge(pending.length);
   gateHistorySync("terminal", pending, all);
   const seen = new Set();
   for (const rec of pending) {

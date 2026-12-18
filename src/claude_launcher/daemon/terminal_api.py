@@ -27,7 +27,7 @@ from typing import Optional
 
 from aiohttp import web
 
-from . import actors, paths
+from . import actors, paths, terminal_hub
 from .terminal_hub import DEFAULT_EXEC_WAIT, MAX_WAIT, TerminalError, TerminalHub
 
 log = logging.getLogger(__name__)
@@ -270,6 +270,20 @@ def install(app, router, *, hub: Optional[TerminalHub] = None, notify=None,
                     person(h_revoke_grant, "terminal access is revoked"))
     router.add_post("/api/terminal-jobs/{jid}/stop",
                     person(h_person_cancel, "a person stops a terminal job"))
+
+    async def h_audit(request, body):
+        # Every session's commands (masked): the dashboard's page only. A
+        # session reads its own jobs with /api/terminal-mine.
+        try:
+            limit = int(request.query.get("limit") or terminal_hub.AUDIT_LIST)
+        except ValueError:
+            raise TerminalError(400, "bad_request", "limit is a number") from None
+        return 200, hub.audit_view(limit=limit,
+                                   terminal=str(request.query.get("terminal") or ""),
+                                   session=str(request.query.get("session") or ""))
+
+    router.add_get("/api/terminal-audit",
+                   person(h_audit, "the terminal command history is read"))
 
     # ---- a session ---------------------------------------------------- #
 

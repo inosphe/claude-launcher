@@ -160,7 +160,7 @@ timeout?, wait?}`를 보낸다.
 | 누가 | 라우트 |
 |---|---|
 | 누구나 | `GET /api/terminals`(터미널·요청·grant 목록), `GET /api/sessions/{name}/terminal`(헤더 줄) |
-| 사용자 | `POST /api/terminals/{id}/{approve,reject,revoke}`(등록), `POST /api/terminal-requests/{id}/approve` `{expiry}`, `POST /api/terminal-requests/{id}/reject`, `POST /api/terminal-grants/{id}/revoke` |
+| 사용자 | `GET /api/terminal-audit?limit=&terminal=&session=`(명령 기록, 7절), `POST /api/terminals/{id}/{approve,reject,revoke}`(등록), `POST /api/terminal-requests/{id}/approve` `{expiry}`, `POST /api/terminal-requests/{id}/reject`, `POST /api/terminal-grants/{id}/revoke` |
 | 세션 | `POST /api/terminal-requests` `{session, terminal, reason}`, `POST /api/terminals/{id}/exec`, `GET /api/terminal-jobs/{id}`, `POST /api/terminal-jobs/{id}/cancel` |
 
 세션 라우트의 세션은 요청 헤더(`X-Claunch-Actor: agent:<이름>` 또는
@@ -186,6 +186,14 @@ timeout?, wait?}`를 보낸다.
 - 출력: `<데몬 디렉터리>/terminal/jobs/<job id>.log`(가린 뒤, job당 4 MiB까지).
 - 감사 기록: `<데몬 디렉터리>/terminal/audit.jsonl` — job마다 한 줄(명령, 세션,
   터미널, 셸, cwd, 종료 코드, 상태, 시작·종료 시각, 출력 앞 2 KiB).
+- 대시보드의 Terminals 페이지(`#/terminals`, `terminals-page.js`, claunch-supqt.2)가
+  이 기록을 `GET /api/terminal-audit`로 읽는다. 응답의 `active`는 아직 대기·실행 중인
+  job이고, `ended`는 감사 기록의 최신 줄부터 `limit`개(기본 50, 최대 500)다. 데몬은
+  파일 끝 4 MiB만 읽으며, 그보다 앞의 줄이 있으면 `truncated: true`다. 이 라우트는
+  모든 세션의 명령을 보여 주므로 사용자 라우트(쿠키)이고, 세션은 자기 job을
+  `GET /api/terminal-mine`으로 읽는다. 같은 페이지가 터미널 목록, 대기 중인 등록과
+  세션 요청(왼쪽 메뉴 배지의 수), grant를 보여 주고, 버튼은 위 6절의 사용자 라우트를
+  그대로 쓴다.
 
 ## 8. 하지 않는 것
 
