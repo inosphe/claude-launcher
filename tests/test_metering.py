@@ -1512,16 +1512,15 @@ def test_web_page_draws_tps_in_the_rail_the_card_and_over_the_pty():
     js = (static / "app.js").read_text(encoding="utf-8")
     css = (static / "style.css").read_text(encoding="utf-8")
     assert 'id="term-tps-overlay"' in html
-    # The header badges were moved onto the overlay as a stacked glance block
-    # (claunch-nj8xk): the header keeps its room.
+    # The header tps badges were removed (claunch-nj8xk): the header keeps
+    # its room and the overlay carries the reading once (claunch-nj8xk.1).
     assert 'id="term-tps"' not in html and 'id="term-tps-state"' not in html
     for fn in ("tpsRailLine", "tpsChip", "renderTermTps", "tpsTooltip"):
         assert f"function {fn}(" in js
     assert 'typeof tpsRailLine === "function" ? tpsRailLine(s)' in js  # on every rail row
     assert 'typeof tpsChip === "function" ? tpsChip(name)' in js  # on the open card's head
     assert 'if (typeof renderTermTps === "function") renderTermTps();' in js  # every poll
-    for sel in ("#session-list .rail-tps-line", ".sess-brief-tps", "#term-tps-overlay",
-                "#term-tps-overlay .term-tps-glance"):
+    for sel in ("#session-list .rail-tps-line", ".sess-brief-tps", "#term-tps-overlay"):
         assert sel in css
     # the base rule, anchored at line start: theme-scoped copies of the
     # selector (html[data-theme="light"] #term-tps-overlay) also contain
@@ -1551,19 +1550,24 @@ def test_the_rail_line_folds_and_the_overlay_is_two_stacked_areas():
             in css)  # the shared column rule
     assert 'el("div", "term-tps-rate")' in js and 'el("div", "term-tps-state")' in js
     assert "const rateBox = rateHas ?" in js  # the rate block stays while state changes
-    # The header's rate/state pills ride a separate stacked block on the
-    # overlay (claunch-nj8xk), without changing the blocks above it.
-    assert "#term-tps-overlay .term-tps-glance {" in css
-    assert ('el("div", "term-tps-glance")' in js
-            and 'el("span", "term-tps-glance-rate", parts.glanceRate)' in js
-            and 'el("span", "term-tps-glance-state", parts.state)' in js)
+    # The duplicated glance block is gone (claunch-nj8xk.1): the overlay
+    # draws the rate and state in their existing blocks, once.
+    assert "term-tps-glance" not in css and "term-tps-glance" not in js
+    assert ('el("div", "term-tps-rate")' in js and 'el("div", "term-tps-state")' in js
+            and "[rateBox, stateBox, usageBox, chart]" in js)
+    # An idle state word carries the overlay's muted pill; the overlay's own
+    # `idle` class also covers busy harnesses between calls (claunch-nj8xk.1).
+    assert "#term-tps-overlay .term-tps-state-text.term-tps-state-idle" in css
+    assert "#term-tps-overlay.idle .term-tps-state-text" not in css
+    assert 'parts.state === "idle"' in js
+    assert '"term-tps-state-text term-tps-state-idle"' in js
 
 
 def test_web_page_draws_an_idle_session_as_none_rather_than_its_last_number():
     """The three surfaces all read `idle` before they read `tps`.
 
-    The rail line, the card chip and the PTY overlay (with its glance pills)
-    all go through `tpsText`, so the word is written once; the overlay has its
+    The rail line, the card chip and the PTY overlay all go through `tpsText`,
+    so the word is written once; the overlay has its
     own branch for the big number and is asserted separately. The stylesheet
     gets the `idle` class so the row can be told from a number that is merely
     getting old.
@@ -1580,7 +1584,8 @@ def test_web_page_draws_an_idle_session_as_none_rather_than_its_last_number():
     assert "`median over ${t.tps_median_n} calls`" in js  # no longer "the last 10 calls"
     assert "in the last ${fmtAge(t.max_age_s)}" in js  # the median names its time bound too
     assert ".sess-brief-tps.idle" in css
-    assert "#term-tps-overlay.idle .term-tps-glance-rate" in css
+    assert "#term-tps-overlay .term-tps-state-text.term-tps-state-idle" in css
+    assert "#term-tps-overlay .term-tps-state-text.term-tps-state-idle::before" in css
     assert "#session-list .rail-tps-line.idle .rail-tps" in css
     assert "#term-tps-overlay.idle" in css
 
@@ -2196,8 +2201,8 @@ def test_claunch_tps_prints_live_totals_by_proxy(home, capsys):
 def test_web_page_draws_only_the_sessions_own_live_reading():
     """claunch-waakh: the dashboard no longer draws the shim's other sessions.
 
-    The rail line, card chip, overlay (including its glance block) and
-    tooltip carry the session's own reading only. The daemon still computes and sends
+    The rail line, card chip, overlay and tooltip carry the session's own
+    reading only. The daemon still computes and sends
     `live.parallel` (and `claunch tps` prints it), so those payload tests
     above stay; what must not come back is any dashboard code that renders
     it -- its totals made the rail line as wide as the number of peers. The

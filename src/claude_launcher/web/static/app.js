@@ -13585,7 +13585,6 @@ function renderTermTps() {
   // without the live-view half.
   const t = typeof termTpsReading === "function" ? termTpsReading(s) : (s && s.tps) || null;
   if (overlay && typeof ensureTermLivePoll === "function") ensureTermLivePoll();
-  const rateText = t && typeof tpsText === "function" ? tpsText(t) : "";
   const stateText = t && typeof tpsStateText === "function" ? tpsStateText(s, t) : "";
   const errCls = t && typeof tpsErrorClass === "function" ? tpsErrorClass(t) : "";
   if (overlay) {
@@ -13634,7 +13633,6 @@ function renderTermTps() {
           .filter(Boolean).join(" · "),
         metrics: [lastLat, avgLat, cache].filter(Boolean).join(" · "),
         state: stateText,
-        glanceRate: rateText,
         series,
         title: (l ? (awaitingText ? awaitingText.title : "")
           : (awaitingText ? awaitingText.title : tpsTooltip(t))),
@@ -13699,16 +13697,12 @@ function renderTermTps() {
         if (parts.metrics) rateBox.appendChild(el("span", "term-tps-small term-tps-metrics", parts.metrics));
       }
       const stateBox = parts.state ? el("div", "term-tps-state") : null;
-      if (stateBox) stateBox.appendChild(el("span", "term-tps-state-text", parts.state));
-      /* The badge pair that used to sit in the header, moved onto the overlay
-         as its own stacked block (claunch-nj8xk). It repeats the rate and
-         state in the header's pill form without changing the blocks above. */
-      const glanceBox = parts.glanceRate || parts.state ? el("div", "term-tps-glance") : null;
-      if (glanceBox) {
-        if (parts.glanceRate) glanceBox.appendChild(el("span", "term-tps-glance-rate", parts.glanceRate));
-        if (parts.state) glanceBox.appendChild(el("span", "term-tps-glance-state", parts.state));
+      if (stateBox) {
+        const stateWord = parts.state === "idle"
+          ? "term-tps-state-text term-tps-state-idle" : "term-tps-state-text";
+        stateBox.appendChild(el("span", stateWord, parts.state));
       }
-      overlay.replaceChildren(...[rateBox, stateBox, glanceBox, usageBox, chart].filter(Boolean));
+      overlay.replaceChildren(...[rateBox, stateBox, usageBox, chart].filter(Boolean));
       overlay.title = parts.title
         ? (parts.usage && !(t && t.live) ? `${parts.title}\n\n${parts.usage.title}` : parts.title)
         : "";

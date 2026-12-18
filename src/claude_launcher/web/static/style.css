@@ -202,6 +202,14 @@ html[data-theme="light"] #term-tps-overlay {
   color: var(--term-tps); border-color: var(--term-border);
 }
 html[data-theme="light"] #term-tps-overlay.idle { color: var(--term-tps-idle); }
+html[data-theme="light"] #term-tps-overlay .term-tps-state-text.term-tps-state-idle {
+  color: var(--term-muted);
+  background: color-mix(in srgb, var(--term-muted) 14%, transparent);
+  border-color: var(--term-divider);
+}
+html[data-theme="light"] #term-tps-overlay .term-tps-state-text.term-tps-state-idle::before {
+  background: var(--term-tps-idle);
+}
 html[data-theme="light"] #term-tps-overlay.stale {
   color: var(--term-tps-stale); border-color: var(--term-border-stale);
 }
@@ -220,11 +228,8 @@ html[data-theme="light"] #term-tps-overlay .term-usage-item.mid { color: var(--t
 html[data-theme="light"] #term-tps-overlay .term-usage-item.high { color: var(--term-tps-err); }
 html[data-theme="light"] #term-tps-overlay.idle .term-tps-chart polyline { stroke: var(--term-line-idle); }
 html[data-theme="light"] #term-tps-overlay .term-tps-rate + .term-tps-state,
-html[data-theme="light"] #term-tps-overlay .term-tps-rate + .term-tps-glance,
-html[data-theme="light"] #term-tps-overlay .term-tps-state + .term-tps-glance,
 html[data-theme="light"] #term-tps-overlay .term-tps-rate + .term-usage,
 html[data-theme="light"] #term-tps-overlay .term-tps-state + .term-usage,
-html[data-theme="light"] #term-tps-overlay .term-tps-glance + .term-usage,
 html[data-theme="light"] #term-tps-overlay .term-series-block { border-top-color: var(--term-divider); }
 html[data-theme="light"] #term-tps-overlay .term-series-compaction { stroke: var(--term-tps-err); }
 html[data-theme="light"] #term-tps-overlay .term-series-swap line { stroke: var(--term-swap); }
@@ -2074,9 +2079,7 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 #session-list .rail-tps-line.idle .rail-tps,
 #session-list .rail-tps-line.idle .rail-tps-state,
 .sess-brief-tps.idle,
-#term-tps-overlay.idle,
-#term-tps-overlay.idle .term-tps-glance-rate,
-#term-tps-overlay.idle .term-tps-glance-state { color: #6e7681; }
+#term-tps-overlay.idle { color: #6e7681; }
 /* The token-usage line under the throughput line: a stacked bar of the four
    components (fresh input, cache read, cache write, output) beside the
    conversation's total. Same indent and order as the lines above it. The
@@ -4189,28 +4192,22 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
   border-top: 1px solid rgba(139, 148, 158, 0.28);
 }
 #term-tps-overlay .term-tps-state-text { font-size: 11px; line-height: 14px; color: #c9d1d9; }
-/* The pair of pills that used to sit in the header, stacked separately on the
-   overlay (claunch-nj8xk): rate above, state below. Kept apart from the
-   rate/state blocks above so their existing layout does not move. */
-#term-tps-overlay .term-tps-glance {
-  display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
-  margin-top: 2px; padding-top: 3px;
-  border-top: 1px solid rgba(139, 148, 158, 0.28);
+/* An idle session has no live rate to sit above the state word, so give the
+   lone state word the overlay's own muted pill and indicator instead of
+   leaving it as a bare token under the divider (claunch-nj8xk.1). The class
+   follows the state word itself: the overlay's idle class also covers a busy
+   harness between calls, whose state word is "working". */
+#term-tps-overlay .term-tps-state-text.term-tps-state-idle {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 1px 7px 1px 6px; border-radius: 9px;
+  background: rgba(110, 118, 129, 0.16);
+  border: 1px solid rgba(139, 148, 158, 0.28);
+  color: #8b949e;
 }
-#term-tps-overlay .term-tps-glance-rate,
-#term-tps-overlay .term-tps-glance-state {
-  font-family: SFMono-Regular, Consolas, monospace;
-  font-size: 11px; line-height: 14px; padding: 1px 7px; border-radius: 9px;
-  white-space: nowrap;
+#term-tps-overlay .term-tps-state-text.term-tps-state-idle::before {
+  content: ""; width: 5px; height: 5px; border-radius: 50%;
+  background: #6e7681;
 }
-#term-tps-overlay .term-tps-glance-rate {
-  background: #2b2308; color: #e3b341;
-}
-#term-tps-overlay .term-tps-glance-state {
-  background: #161b22; color: #8b949e; border: 1px solid #21262d;
-}
-#term-tps-overlay.stale .term-tps-glance-rate,
-#term-tps-overlay.stale .term-tps-glance-state { background: #1c1f24; color: #7d8590; }
 #term-tps-overlay .term-tps-when,
 #term-tps-overlay .term-tps-metrics { white-space: nowrap; }
 /* The account's usage under the throughput (claunch-f5w4x.2), each window
@@ -4224,8 +4221,7 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
 #term-tps-overlay .term-usage-row { display: flex; gap: 8px; }
 #term-tps-overlay .term-usage-who { color: #c9d1d9; }
 #term-tps-overlay .term-tps-rate + .term-usage,
-#term-tps-overlay .term-tps-state + .term-usage,
-#term-tps-overlay .term-tps-glance + .term-usage {
+#term-tps-overlay .term-tps-state + .term-usage {
   margin-top: 2px; padding-top: 3px;
   border-top: 1px solid rgba(139, 148, 158, 0.28);
 }
@@ -4243,8 +4239,7 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
 }
 #term-tps-overlay.idle .term-tps-chart polyline { stroke: #484f58; }
 #session-list .rail-tps-line.live .rail-tps,
-.sess-brief-tps.live,
-#term-tps-overlay.live .term-tps-glance-rate { color: #3fb950; }
+.sess-brief-tps.live { color: #3fb950; }
 /* The last call failed (claunch-waakh.1): the upstream's HTTP status, or the
    error it put inside a 200, is drawn where the rate would be, in the alarm
    colour. This rule sits after the live one on purpose -- a retry that is
@@ -4252,11 +4247,7 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
    reader needs, not the green of the retry. */
 #session-list .rail-tps-line.err .rail-tps,
 #session-list .rail-tps-line.err .rail-tps-bolt,
-.sess-brief-tps.err,
-#term-tps-overlay.err .term-tps-glance-rate { color: #ff7b72; }
-/* The rate pill has a fill of its own, so the alarm replaces it rather than
-   sitting red on the amber one. */
-#term-tps-overlay.err .term-tps-glance-rate { background: #3a1d1d; }
+.sess-brief-tps.err { color: #ff7b72; }
 #term-tps-overlay.err { color: #ff7b72; border-color: #6e2a2a; }
 /* The daemon's notice for the person at this terminal (ws.py "Notices"):
    a banner over the grid's top edge, never a line in it. */
