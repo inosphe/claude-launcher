@@ -19,9 +19,9 @@ function cflow2NodeText(n) {
   else if (t === "loop") {
     text = `${n.mode || "loop"} (max ${n.max ?? "?"})`;
     if (n.guard) text += ` ${n.guard}`;
-    if (n.items) text += ` in ${n.items}${n.parallel ? " par" : ""}`;
+    if (n.items) text += ` in ${n.items}${n.parallel ? " concurrent" : ""}`;
   } else if (t === "choose") text = `choose (${n.chooser || "agent"})`;
-  else if (t === "par") text = `par settle=${n.settle || "all"}`;
+  else if (t === "concurrent") text = `concurrent settle=${n.settle || "all"}`;
   else if (t === "group") text = `group${n.name ? " " + n.name : ""} settle=${n.settle || "all"}`;
   else if (t === "scope") text = `call ${n.proc || "?"}`;
   // engine calls (docs/cflow-v2.md 2.17)
@@ -49,9 +49,9 @@ function cflow2NodeBits(n) {
     sub = n.title && n.title !== head ? n.title : "";
   } else if (t === "loop") {
     sub = [`${n.mode || "loop"} ≤ ${n.max ?? "?"}`, n.guard || "",
-           n.items ? `in ${n.items}${n.parallel ? " (par)" : ""}` : ""].filter(Boolean).join(" · ");
+           n.items ? `in ${n.items}${n.parallel ? " (concurrent)" : ""}` : ""].filter(Boolean).join(" · ");
   } else if (t === "choose") sub = `by ${n.chooser || "agent"}`;
-  else if (t === "par") sub = `settle ${n.settle || "all"}`;
+  else if (t === "concurrent") sub = `settle ${n.settle || "all"}`;
   else if (t === "group") { head = head || n.name || ""; sub = `settle ${n.settle || "all"}`; }
   else if (t === "scope") { head = n.proc || "?"; sub = n.label && n.label !== n.proc ? n.label : ""; }
   else if (t === "invoke") {
@@ -85,7 +85,7 @@ const CF2G_HANDLE = 16;    // a plain run's band, where its fold control sits
    as one box. A box that still has children (`on` outcomes) stacks them. */
 const CF2G_ATOMIC = new Set(["task", "wait", "control", "invoke", "await"]);
 /* Containers whose children are alternatives or concurrent branches. */
-const CF2G_BRANCHES = new Set(["par", "group", "cond", "choose", "try", "timeout"]);
+const CF2G_BRANCHES = new Set(["concurrent", "group", "cond", "choose", "try", "timeout"]);
 /* How much of the definition the graph draws, as a sub group inside the graph
    view (claunch-g6uma.2.1, thread th-e39112). `Simplified` stands on its own:
    it answers WHERE THE RUN IS and nothing else — the path down to every live
@@ -130,13 +130,13 @@ function cflow2GraphLoopText(n) {
   const parts = [`↻ ${n.mode || "loop"}`];
   if (n.max != null) parts.push(`≤ ${n.max}`);
   if (n.guard) parts.push(cflow2GraphClip(n.guard, 48));
-  else if (n.items) parts.push(`in ${cflow2GraphClip(n.items, 28)}` + (n.parallel ? " ×par" : ""));
+  else if (n.items) parts.push(`in ${cflow2GraphClip(n.items, 28)}` + (n.parallel ? " ×concurrent" : ""));
   return parts.join(" ");
 }
 
 function cflow2GraphChip(n) {
   const t = n.type;
-  if (t === "par") return `∥ par · settle ${n.settle || "all"}`;
+  if (t === "concurrent") return `∥ concurrent · settle ${n.settle || "all"}`;
   if (t === "group") return `⧉ group${n.name ? " " + n.name : ""} · settle ${n.settle || "all"}`;
   if (t === "choose") return `◇ choose · by ${n.chooser || "agent"}`;
   if (t === "cond") return "? cond · one branch runs";

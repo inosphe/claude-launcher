@@ -8,7 +8,7 @@ Every check reads only the IR. Codes:
 - ``must-pass``         a path from the start to ``spec.paths.*.to`` skips a
                         ``must_pass`` node (the message carries the path)
 - ``no-end``            no path reaches completion
-- ``par-write-overlap`` (warning) parallel branches that write and whose
+- ``concurrent-write-overlap`` (warning) parallel branches that write and whose
                         ``paths`` overlap or are undeclared
 - ``unknown-capability`` a ``needs`` entry that ``caps.CAPABILITIES`` lacks
 - ``unknown-rule``      a task names a rule the chart does not define
@@ -84,11 +84,11 @@ its ``returns`` keys, its ask's outcomes, ``fail`` and ``timeout`` (a probing
 wait adds ``undecidable``, one with ``wake`` adds ``woken``). ``ok`` continues normally; any other outcome
 travels up to the nearest ``on`` handler for it on the node or an
 ancestor, or the ``catch`` of an enclosing ``try`` (``*`` catches all), with
-every ``finally`` on the way run first; a retry tries again; a par settles
-by its mode. An outcome nothing handles ends the run: a path to ``END`` only
-when the chart's ``returns`` declares it. Control signals (``end``,
+every ``finally`` on the way run first; a retry tries again; a concurrent
+block settles by its mode. An outcome nothing handles ends the run: a path to
+``END`` only when the chart's ``returns`` declares it. Control signals (``end``,
 ``return``, ``break``, ``continue``) also run every ``finally`` they leave.
-A cond with no true guard and no ``else`` finishes ``fail``. ``par`` with
+A cond with no true guard and no ``else`` finishes ``fail``. ``concurrent`` with
 ``all``/``allSettled`` runs every branch (modelled one after another in
 declaration order); ``race``/``any``/``quorum`` branches are alternatives.
 A ``group`` member runs zero or more times before its ``do`` tree.
@@ -321,7 +321,7 @@ class _Builder:
                     return [sp.v(_loop_again(parent))] + self.propagate(sp, pid, outcome, False)
                 cur = pid
                 continue
-            if t == ir.T_PAR:
+            if t == ir.T_CONCURRENT:
                 settle = str(parent.get("settle") or ir.SETTLE_ALL).split(":", 1)[0]
                 if settle == ir.SETTLE_ALL_SETTLED:
                     kids = list((parent.get("branches") or {}).values())
@@ -424,7 +424,7 @@ class _Builder:
             add(v(_out(child)), v(_loop_again(node)))
             if between:
                 add(v(_out(between)), v(_in(child)))
-        elif t == ir.T_PAR:
+        elif t == ir.T_CONCURRENT:
             kids = list((p.get("branches") or {}).values())
             settle = str(p.get("settle") or ir.SETTLE_ALL)
             if settle in (ir.SETTLE_ALL, ir.SETTLE_ALL_SETTLED):
@@ -870,7 +870,7 @@ def _mutex_checks(chart: ir.Chart, nodes: List[ir.Node]) -> List[Finding]:
                 break
             below, cur = cur, parent.parent
     for n in nodes:
-        if n.type == ir.T_PAR:
+        if n.type == ir.T_CONCURRENT:
             regions = [(str(k), c) for k, c in (n.get("branches") or {}).items()]
         elif n.type == ir.T_GROUP:
             regions = [(k, n.get(k)) for k in ("child", "member") if n.get(k)]
@@ -990,7 +990,7 @@ def check(chart: ir.Chart) -> List[Finding]:
                                    f"effects (or effects: [] for none)", t.id))
 
     for n in nodes:
-        if n.type == ir.T_PAR:
+        if n.type == ir.T_CONCURRENT:
             regions = list((n.get("branches") or {}).items())
         elif n.type == ir.T_GROUP:
             regions = [("do", n.get("child"))]
@@ -1008,7 +1008,7 @@ def check(chart: ir.Chart) -> List[Finding]:
             continue
         undeclared = [name for name, paths in writers if paths is None]
         if undeclared:
-            out.append(Finding(WARNING, "par-write-overlap",
+            out.append(Finding(WARNING, "concurrent-write-overlap",
                                f"{n.type} {n.id}: branches {', '.join(sorted(set(undeclared)))} write "
                                f"without declared paths; the runtime will isolate or serialize them", n.id))
             continue
@@ -1017,7 +1017,7 @@ def check(chart: ir.Chart) -> List[Finding]:
                 (na, pa), (nb, pb) = writers[i], writers[j]
                 hit = next(((a, b) for a in pa for b in pb if _globs_overlap(a, b)), None)
                 if hit:
-                    out.append(Finding(WARNING, "par-write-overlap",
+                    out.append(Finding(WARNING, "concurrent-write-overlap",
                                        f"{n.type} {n.id}: branches {na} and {nb} write overlapping "
                                        f"paths {hit[0]!r} / {hit[1]!r}; the runtime will isolate or "
                                        f"serialize them", n.id))

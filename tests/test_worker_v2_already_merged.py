@@ -137,7 +137,7 @@ def test_the_recheck_measures_the_rounds_commit_once_and_confirms_before_landed(
     assert then[1] == {"call": "landing-status", "bind": "landing",
                        "with": {"landing": "$data.landing", "status": "merged"}}
     assert then[2]["return"] == "landed"
-    confirm = doc["procedures"]["confirm-landed"]["body"]["par"]["branches"]["probe"]
+    confirm = doc["procedures"]["confirm-landed"]["body"]["concurrent"]["branches"]["probe"]
     assert "claunch gate landed-check" in confirm["wait"]["probe"]
 
 

@@ -1477,6 +1477,16 @@ def _en_task(r: Run, iid: str, node: ir.Node) -> None:
                           {"reason": f"value of {node.label or node.id} refused: "
                                      + "; ".join(problems)})
                 return
+            # claunch-u7zh7.1: resolve commit-typed fields the way a report
+            # does (_check_report), so a short hash in a value map is stored
+            # as the full hash the checkout names.
+            try:
+                value = resolve_commits(
+                    returns_of(node), ir.OUTCOME_OK, value, _commit_checkout(r))
+            except FlowError as exc:
+                _complete(r, iid, ir.OUTCOME_FAIL,
+                          {"reason": f"value of {node.label or node.id} refused: {exc}"})
+                return
         r.emit("engine_done", node=node.id, instance=iid,
                label=shown_label(r.chart, node))
         _complete(r, iid, ir.OUTCOME_OK, value)
@@ -2383,7 +2393,7 @@ def _par_child_done(r: Run, iid: str, role: str, outcome: str, value: Any) -> No
     if decided is None:
         return
     frame["decided"] = True
-    _cancel_children(r, iid, f"par settled ({node.get('settle')})")
+    _cancel_children(r, iid, f"concurrent settled ({node.get('settle')})")
     _complete(r, iid, decided[0], decided[1])
 
 
@@ -2425,7 +2435,7 @@ def optional_choice(inst: Dict[str, Dict[str, Any]], chart, iid: str) -> bool:
             node = chart.node(rec.get("node"))
         except ir.IRError:
             return False
-        if node.type == ir.T_PAR:
+        if node.type == ir.T_CONCURRENT:
             names = list((node.get("branches") or {}).keys())
             if len(names) < 2:
                 return False
@@ -2709,7 +2719,7 @@ def _child_done(r: Run, iid: str, child: str, role: str, outcome: str, value: An
         _complete(r, iid, outcome, value)
     elif t == ir.T_LOOP:
         _loop_child_done(r, iid, role, outcome, value)
-    elif t == ir.T_PAR:
+    elif t == ir.T_CONCURRENT:
         _par_child_done(r, iid, role, outcome, value)
     elif t in (ir.T_TIMEOUT, ir.T_MUTEX):
         _complete(r, iid, outcome, value)
@@ -14338,7 +14348,7 @@ class HolderIndex:
 
 _ENTER: Dict[str, Callable[[Run, str, ir.Node], None]] = {
     ir.T_TASK: _en_task, ir.T_WAIT: _en_wait, ir.T_SEQ: _en_seq, ir.T_COND: _en_cond,
-    ir.T_CHOOSE: _en_choose, ir.T_LOOP: _en_loop, ir.T_PAR: _en_par,
+    ir.T_CHOOSE: _en_choose, ir.T_LOOP: _en_loop, ir.T_CONCURRENT: _en_par,
     ir.T_TIMEOUT: _en_timeout, ir.T_MUTEX: _en_mutex, ir.T_TRY: _en_try, ir.T_GROUP: _en_group,
     ir.T_SCOPE: _en_scope, ir.T_CONTROL: _en_control,
     ir.T_INVOKE: _en_invoke, ir.T_AWAIT: _en_await,

@@ -54,7 +54,7 @@ def test_unknown_task_key_and_combinator_key():
     with pytest.raises(FrontendError, match=r"t.yaml:\d+: unknown key 'promt' in task 'x'"):
         compile_text("cflow: 2\nname: t\nnodes:\n  x: {promt: hi}\nbody: x\n",
                      source="t.yaml", resolve_include=lambda n: None)
-    assert "unknown key 'max'" in err("body:\n  par: {branches: {x: a}, max: 2}\n")
+    assert "unknown key 'max'" in err("body:\n  concurrent: {branches: {x: a}, max: 2}\n")
     assert "unknown key 'foo'" in err("body:\n  seq: [a]\n  foo: 1\n")
 
 
@@ -282,7 +282,7 @@ body:
 def test_foreach_loop_retry():
     chart = C("""
 body:
-  - foreach: {in: "$data.items", as: it, do: a, par: true}
+  - foreach: {in: "$data.items", as: it, do: a, concurrent: true}
   - loop: {while: "$data.n < 3", max: 5, do: b}
   - loop: {until: "$data.done", max: 2, do: b, between: c, every: 10}
   - retry: {do: a, max: 3, every: 5, until: "$prev.ok", between: c, carry: resume}
@@ -351,13 +351,37 @@ body:
         "body:\n  loop: {while: 'true', max: 2, do: a, rounds: 'yes'}\n")
 
 
-def test_par_settle():
-    chart = C("body:\n  par: {branches: {x: a, y: [b, c]}, settle: 'quorum:1'}\n")
+def test_concurrent_settle():
+    chart = C("body:\n  concurrent: {branches: {x: a, y: [b, c]}, settle: 'quorum:1'}\n")
     node = chart.node("body")
-    assert node.type == ir.T_PAR and node.get("branches") == {"x": "a", "y": "body.y"}
+    assert node.type == ir.T_CONCURRENT and node.get("branches") == {"x": "a", "y": "body.y"}
     assert node.get("settle") == "quorum:1"
-    assert C("body:\n  par: {branches: {x: a}}\n").node("body").get("settle") == "all"
+    assert C("body:\n  concurrent: {branches: {x: a}}\n").node("body").get("settle") == "all"
+    assert "settle" in err("body:\n  concurrent: {branches: {x: a}, settle: most}\n")
+
+
+def test_old_par_key_is_an_alias_for_concurrent():
+    """Workflow files and overlays written before the par -> concurrent
+    rename keep compiling to the same node (no parse error)."""
+    new = C("body:\n  concurrent: {branches: {x: a, y: [b, c]}, settle: 'quorum:1'}\n")
+    old = C("body:\n  par: {branches: {x: a, y: [b, c]}, settle: 'quorum:1'}\n")
+    a, b = new.node("body"), old.node("body")
+    assert a.type == b.type == ir.T_CONCURRENT
+    assert a.get("branches") == b.get("branches") and a.get("settle") == b.get("settle")
+    # the old spelling gets the same diagnostics as the new one
     assert "settle" in err("body:\n  par: {branches: {x: a}, settle: most}\n")
+    assert "unknown key 'max'" in err("body:\n  par: {branches: {x: a}, max: 2}\n")
+    # both spellings in one mapping are refused, not silently picked
+    assert "more than one combinator" in err(
+        "body:\n  {concurrent: {branches: {x: a}}, par: {branches: {x: a}}}\n")
+    # foreach takes the new modifier and the old one; both together are refused
+    fe_new = C("body:\n  foreach: {in: '$data.items', as: it, do: a, concurrent: true}\n").node("body")
+    fe_old = C("body:\n  foreach: {in: '$data.items', as: it, do: a, par: true}\n").node("body")
+    assert fe_new.get("parallel") is True and fe_old.get("parallel") is True
+    assert "names both concurrent and par" in err(
+        "body:\n  foreach: {in: '$data.items', do: a, concurrent: true, par: true}\n")
+    assert "foreach.par must be true or false" in err(
+        "body:\n  foreach: {in: '$data.items', do: a, par: 'yes'}\n")
 
 
 def test_timeout_try_wait():
@@ -605,7 +629,7 @@ def test_spec_shape():
 def test_json_round_trip():
     chart = C("""
 body:
-  - try: {par: {branches: {x: a, y: b}}}
+  - try: {concurrent: {branches: {x: a, y: b}}}
     catch: {fail: c}
   - {choose: {options: {o: {then: a}}}}
 """)
@@ -690,7 +714,7 @@ def test_sample_v2_compiles_without_check_errors():
                          resolve_include=lambda n: None)
     assert chart.name == "sample-v2"
     types = {n.type for n in chart.walk()}
-    assert {"seq", "choose", "loop", "try", "par", "scope", "task"} <= types
+    assert {"seq", "choose", "loop", "try", "concurrent", "scope", "task"} <= types
     assert check.errors(chart) == []
     assert ir.Chart.from_json(chart.to_json()) == chart
 

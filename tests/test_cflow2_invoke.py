@@ -681,7 +681,7 @@ def test_an_invoke_inside_a_fork_copy_runs_inline(tmp_path, monkeypatch):
      "  - {invoke: {procedure: probe, bind: v}}\n  - {await: {of: [h]}}\n", "v"),
     ("  - {invoke: {procedure: probe, mode: sometimes}}\n", "mode"),
     ("  - {invoke: {procedure: probe, fail: shrug}}\n", "fail"),
-    ("  - par:\n      branches:\n        a: {invoke: {procedure: probe, async: h}}\n"
+    ("  - concurrent:\n      branches:\n        a: {invoke: {procedure: probe, async: h}}\n"
      "        b: {await: {of: [h]}}\n", "seq"),
 ])
 def test_the_compiler_refuses_bad_handles(body, msg):

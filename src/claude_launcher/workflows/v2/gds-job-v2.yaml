@@ -45,7 +45,7 @@ description: >-
 # · succeeded → finish: 세션이 finish_idle_seconds 동안 idle이 되기를 최대
 #   900초 기다린 뒤 끝난다(판정 불가·상한도 끝). gds6가 승인 직후 세션을
 #   retire하면 probe가 「종료됨」으로 0을 내므로 바로 끝난다.
-# · exhausted → budget: chooser user인 선택형 게이트(settle race par 안의
+# · exhausted → budget: chooser user인 선택형 게이트(settle race concurrent 안의
 #   choose — 레일과 터미널 위 답변 스트립에 optional로 뜬다). extend를 누르면
 #   status를 extend_requested로 쓰고, gds6가 한도를 올리고 재개 지시를
 #   타이핑한 뒤 pending으로 되돌리기를 최대 600초 기다렸다가 제출 대기로
@@ -120,7 +120,7 @@ body:
     seconds: 43200
     do:
       id: job
-      par:
+      concurrent:
         settle: race
         branches:
           lifecycle:
@@ -131,7 +131,7 @@ body:
               do:
                 seq:
                   - id: awaiting-submission
-                    par:
+                    concurrent:
                       settle: race
                       branches:
                         idle:
@@ -177,7 +177,7 @@ body:
                         then:
                           seq:
                             - id: budget
-                              par:
+                              concurrent:
                                 settle: race
                                 branches:
                                   ask:

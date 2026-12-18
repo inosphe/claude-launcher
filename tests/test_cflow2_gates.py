@@ -187,7 +187,7 @@ def test_a_run_that_moved_while_verify_ran_applies_nothing(tmp_path):
           a: {prompt: a, verify: t}
           b: {prompt: b}
         body:
-          par: {branches: {x: a, y: b}, settle: race}
+          concurrent: {branches: {x: a, y: b}, settle: race}
     """)
 
     def runner(*_a):
@@ -314,7 +314,7 @@ def test_ask_cancelled_with_its_instance(tmp_path):
           a: {prompt: a, ask: {prompt: p}}
           b: {prompt: b}
         body:
-          par: {branches: {x: a, y: b}, settle: race}
+          concurrent: {branches: {x: a, y: b}, settle: race}
     """)
     assert d.status()["status"] == "waiting_approval"
     d.report("b")

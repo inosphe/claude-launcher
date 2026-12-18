@@ -88,8 +88,8 @@ def test_a_round_without_a_page_writes_one_after_wrapup_then_stamps_it():
     order = _siblings(chart, write)
     # claunch-smufv: the report stands before the three wrapup calls and the
     # stamp follows them.
-    assert order.index("round-report-write") + 1 == order.index("category-refresh")
-    assert order.index("round-report-stamp") - 1 == order.index("glossary-post")
+    assert order.index("round-report-write") + 1 == order.index("bookkeeping")
+    assert order.index("round-report-stamp") - 1 == order.index("bookkeeping")
 
 
 def test_each_round_starts_with_an_empty_page_path_and_its_start_time():

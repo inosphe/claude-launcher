@@ -61,32 +61,33 @@ def test_nodes_stand_right_after_the_pre_coding_and_wrapup_calls():
     # now stands right after the pre-coding consult.
     assert seq[i - 1]["id"] == "pre-coding-consult"
     assert seq[i]["cond"][0]["then"] == ["knowledge-recall"]
-    found = _find(doc["procedures"], "knowledge-post") or _find(doc["body"], "knowledge-post")
-    assert found, "knowledge-post"
+    found = _find(doc["procedures"], "bookkeeping") or _find(doc["body"], "bookkeeping")
+    assert found, "bookkeeping"
     seq, i = found
-    assert seq[i - 1] == "category-refresh"
-    assert seq[i]["cond"][0]["then"] == ["knowledge-record"]
+    assert seq[i - 1]["id"] == "round-report-write"
+    block = seq[i]["concurrent"]
+    assert block["settle"] == "all"
+    branches = block["branches"]
+    assert branches["category"] == "category-refresh"
+    assert branches["knowledge"]["cond"][0]["then"] == ["knowledge-record"]
+    assert branches["glossary"]["cond"][0]["then"] == ["glossary-draft"]
     labels = {n.label for n in layers.load("improv-worker-v2").nodes.values()}
     assert {"knowledge-recall", "knowledge-record", "glossary-draft"} <= labels
-    # claunch-ar8jn: the glossary drafts stand right after the knowledge
-    # records; claunch-smufv moved the round report before all three wrapup
-    # calls, so the stamp follows the glossary.
-    seq, i = _find(doc["procedures"], "glossary-post") or _find(doc["body"], "glossary-post")
-    assert seq[i - 1]["id"] == "knowledge-post" and seq[i + 1]["id"] == "round-report-stamp"
-    assert seq[i]["cond"][0]["then"] == ["glossary-draft"]
+    # claunch-smufv moved the round report before all three wrapup calls; the
+    # stamp follows the concurrent block that holds them.
+    assert seq[i + 1]["id"] == "round-report-stamp"
 
 
 def test_the_round_report_stands_before_the_three_wrapup_calls():
     """claunch-smufv: the report procedure reads only issue, since and kind,
-    so it stands before category-refresh, knowledge-post and glossary-post."""
+    so it stands before the bookkeeping concurrent block."""
     doc = _doc()
     found = _find(doc["procedures"], "round-report-write") or _find(doc["body"], "round-report-write")
     assert found, "round-report-write"
     seq, i = found
     order = [item.get("id") if isinstance(item, dict) else item for item in seq]
     report = order.index("round-report-write")
-    for later in ("category-refresh", "knowledge-post", "glossary-post"):
-        assert order.index(later) > report, later
+    assert order.index("bookkeeping") > report
     # the report still stands after the wrapup that binds round_close
     assert any(isinstance(item, dict) and item.get("bind") == "round_close"
                for item in seq[:report])
@@ -100,7 +101,8 @@ def test_the_pre_coding_sequence_no_longer_calls_the_category_procedure():
     order = [item.get("id") if isinstance(item, dict) else item for item in body]
     assert "category-tag" not in order
     assert "category-tag" not in doc["nodes"]
-    assert "category-refresh" in order
+    book = [item for item in body if isinstance(item, dict) and item.get("id") == "bookkeeping"][0]
+    assert book["concurrent"]["branches"]["category"] == "category-refresh"
     worker = {n.label: n for n in layers.load("improv-worker-v2").nodes.values()}
     assert "category-tag" not in worker
     assert worker["category-refresh"].get("calls") == ["improv-category-v2"]
@@ -173,9 +175,8 @@ def _run(tmp_path, monkeypatch, values):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     doc = _doc()
     pre = _find(doc["procedures"], "knowledge-pre") or _find(doc["body"], "knowledge-pre")
-    post = _find(doc["procedures"], "knowledge-post") or _find(doc["body"], "knowledge-post")
-    gloss = _find(doc["procedures"], "glossary-post") or _find(doc["body"], "glossary-post")
-    doc["body"] = [pre[0][pre[1]], "category-refresh", post[0][post[1]], gloss[0][gloss[1]]]
+    book = _find(doc["procedures"], "bookkeeping") or _find(doc["body"], "bookkeeping")
+    doc["body"] = [pre[0][pre[1]], book[0][book[1]]]
     doc.pop("spec", None)
     doc["nodes"]["category-refresh"] = {"prompt": "category-refresh"}
     # The bookkeeping prompts read the intake's goal; the fixture has no intake.
@@ -188,12 +189,12 @@ def _run(tmp_path, monkeypatch, values):
     st = runtime.start(chart, caps={}, **kw)
     seen = []
     while st["status"] != "done":
-        [task] = st["tasks"]
-        seen.append(task["label"])
-        value = {"knowledge-recall": {"records": [], "note": "", "query": "q"},
-                 "knowledge-record": {"draft_ids": [], "note": ""},
-                 "glossary-draft": {"draft_ids": [], "note": "", "pending": 0}}.get(task["label"], {})
-        st = runtime.report(task["instance"], "ok", value, **kw)
+        for task in st["tasks"]:
+            seen.append(task["label"])
+            value = {"knowledge-recall": {"records": [], "note": "", "query": "q"},
+                     "knowledge-record": {"draft_ids": [], "note": ""},
+                     "glossary-draft": {"draft_ids": [], "note": "", "pending": 0}}.get(task["label"], {})
+            st = runtime.report(task["instance"], "ok", value, **kw)
     return seen
 
 
@@ -208,3 +209,53 @@ def _run(tmp_path, monkeypatch, values):
 ])
 def test_switches_route_the_two_nodes(tmp_path, monkeypatch, values, expected):
     assert _run(tmp_path, monkeypatch, values) == expected
+
+
+def _bookkeeping_only(tmp_path, monkeypatch, values):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = _doc()
+    book = _find(doc["procedures"], "bookkeeping") or _find(doc["body"], "bookkeeping")
+    doc["body"] = [book[0][book[1]]]
+    doc.pop("spec", None)
+    for name in ("category-refresh", "knowledge-record", "glossary-draft"):
+        doc["nodes"][name]["prompt"] = name
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    chart = inputs.apply(chart, values)
+    kw = {"cwd": str(tmp_path), "scope": "bookkeeping", "now": 1.0}
+    return runtime.start(chart, caps={}, **kw), kw
+
+
+_BK_VALUES = {
+    "category-refresh": {"assigned": False, "note": ""},
+    "knowledge-record": {"draft_ids": [], "note": ""},
+    "glossary-draft": {"draft_ids": [], "note": "", "pending": 0},
+}
+
+
+def test_bookkeeping_opens_three_tasks_and_reports_them_in_one_batch(tmp_path, monkeypatch):
+    """claunch-u7zh7: the three wrapup bookkeeping tasks sit in one concurrent
+    block, so they are open together and report_steps applies all three in one
+    call before the round moves on."""
+    st, kw = _bookkeeping_only(tmp_path, monkeypatch, {})
+    labels = [t["label"] for t in st["tasks"]]
+    assert labels == ["category-refresh", "knowledge-record", "glossary-draft"]
+    out = runtime.report_steps(
+        runtime.batch_steps([{"node": label, "outcome": "ok", "value": _BK_VALUES[label]}
+                             for label in labels]),
+        **kw)
+    assert out["batch"]["applied"] == 3 and out["status"] == "done"
+    events = [e for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+              if e.get("event") == "reported"]
+    assert sorted(e.get("node", "").rsplit("/", 1)[-1] for e in events) == sorted(labels)
+
+
+def test_bookkeeping_switch_off_drops_that_branch(tmp_path, monkeypatch):
+    st, kw = _bookkeeping_only(tmp_path, monkeypatch, {"knowledge_record": False})
+    labels = [t["label"] for t in st["tasks"]]
+    assert labels == ["category-refresh", "glossary-draft"]
+    out = runtime.report_steps(
+        runtime.batch_steps([{"node": label, "outcome": "ok", "value": _BK_VALUES[label]}
+                             for label in labels]),
+        **kw)
+    assert out["batch"]["applied"] == 2 and out["status"] == "done"

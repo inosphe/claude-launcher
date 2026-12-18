@@ -182,7 +182,7 @@ const server = http.createServer((req, res) => {
     assert.equal(actions[1].body.run, 'r-layout');
     assert.equal(actions[1].body.outcome, 'ok');
     await overview.click();
-    detail.chart.nodes.frame.type = 'par';
+    detail.chart.nodes.frame.type = 'concurrent';
     detail.chart.nodes.frame.children.push('other');
     detail.chart.nodes.other = {id: 'other', type: 'task', label: 'Review a very long parallel branch name for mobile layout', children: [], roles: []};
     detail.instances.push({node: 'other', instance: 'other@1', parent: 'frame@1', await: 'report', frame: {}});

@@ -93,11 +93,11 @@ def _tree_lines(chart: ir.Chart, nid: str, depth: int = 0, role: str = "") -> Li
         if node.get("guard"):
             desc += f" {node.get('guard')}"
         if node.get("items"):
-            desc += f" in {node.get('items')}" + (" par" if node.get("parallel") else "")
+            desc += f" in {node.get('items')}" + (" concurrent" if node.get("parallel") else "")
     elif node.type == ir.T_CONTROL:
         desc = f"{node.get('op')}" + (f" {node.get('outcome')}" if node.get("outcome") else "") \
             + (f" -> {node.get('target')}" if node.get("target") else "")
-    elif node.type in (ir.T_PAR, ir.T_GROUP):
+    elif node.type in (ir.T_CONCURRENT, ir.T_GROUP):
         desc = f"{node.type} settle={node.get('settle')}"
         if node.type == ir.T_GROUP:
             desc += f" limit={node.get('limit')}"
@@ -139,7 +139,7 @@ def _tree_lines(chart: ir.Chart, nid: str, depth: int = 0, role: str = "") -> Li
         for opt in node.get("options") or []:
             role_ = f"option {opt['name']}" + (f" when {opt['guard']}" if opt.get("guard") else "")
             out += _tree_lines(chart, opt["child"], depth + 1, role_)
-    elif t == ir.T_PAR:
+    elif t == ir.T_CONCURRENT:
         for name, c in (node.get("branches") or {}).items():
             out += _tree_lines(chart, c, depth + 1, f"branch {name}")
     elif t == ir.T_LOOP:

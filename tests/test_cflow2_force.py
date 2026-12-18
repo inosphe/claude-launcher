@@ -98,7 +98,7 @@ def test_step_out_preserves_parallel_sibling_and_cancels_asks(tmp_path):
           b: {prompt: B}
           c: {prompt: C}
         body:
-          par:
+          concurrent:
             branches:
               x: {seq: [{id: frame, seq: [a]}, c]}
               y: b
@@ -227,7 +227,7 @@ MARKED = "{id: m, seq: [plain], force_target: true}"
 
 
 @pytest.mark.parametrize("body, why", [
-    ("{par: {branches: {x: %s, y: b}}}" % MARKED, "par"),
+    ("{concurrent: {branches: {x: %s, y: b}}}" % MARKED, "concurrent"),
     ("{foreach: {in: '$data.xs', do: %s}}" % MARKED, "foreach"),
     ("{try: b, catch: {fail: %s}}" % MARKED, "catch"),
     ("{seq: [b], on: {fail: %s}}" % MARKED, "'on' handler"),
@@ -240,7 +240,7 @@ def test_a_mapping_mark_a_move_cannot_rebuild_is_a_compile_error(body, why):
 
 
 @pytest.mark.parametrize("body, why", [
-    ("{par: {branches: {x: a, y: b}}}", "par"),
+    ("{concurrent: {branches: {x: a, y: b}}}", "concurrent"),
     ("{foreach: {in: '$data.xs', do: a}}", "foreach"),
     ("{try: b, catch: {fail: a}}", "catch"),
     ("{seq: [b], on: {fail: a}}", "'on' handler"),

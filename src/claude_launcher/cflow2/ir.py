@@ -27,7 +27,7 @@ choose     external choice                             prompt, chooser,
 loop       compound state with a self transition       mode, guard, max, child,
                                                        between, every, items,
                                                        as_name, parallel, carry
-par        parallel regions                            branches{name: child},
+concurrent concurrent regions (old key: par)         branches{name: child},
                                                        settle
 timeout    compound state with a timed transition      child, seconds, else_child
 try        compound state with outcome transitions     child, catch{outcome:
@@ -73,7 +73,7 @@ T_SEQ = "seq"
 T_COND = "cond"
 T_CHOOSE = "choose"
 T_LOOP = "loop"
-T_PAR = "par"
+T_CONCURRENT = "concurrent"
 T_TIMEOUT = "timeout"
 T_TRY = "try"
 T_WAIT = "wait"
@@ -90,7 +90,7 @@ T_AWAIT = "await"
 #: the block instance holds a named key of the machine's resource table.
 T_MUTEX = "mutex"
 NODE_TYPES = (
-    T_TASK, T_SEQ, T_COND, T_CHOOSE, T_LOOP, T_PAR, T_TIMEOUT, T_TRY,
+    T_TASK, T_SEQ, T_COND, T_CHOOSE, T_LOOP, T_CONCURRENT, T_TIMEOUT, T_TRY,
     T_WAIT, T_GROUP, T_CONTROL, T_SCOPE, T_INVOKE, T_AWAIT, T_MUTEX,
 )
 #: ``mutex.scope`` values: what qualifies the key (docs 2.17.2).
@@ -534,7 +534,7 @@ CHILD_KEYS: Dict[str, Tuple[str, ...]] = {
     T_COND: ("branches",),
     T_CHOOSE: ("options",),
     T_LOOP: ("child", "between"),
-    T_PAR: ("branches",),
+    T_CONCURRENT: ("branches",),
     T_TIMEOUT: ("child", "else_child"),
     T_TRY: ("child", "catch", "finally_child"),
     T_WAIT: (),
@@ -896,7 +896,7 @@ def force_slot(chart: Chart, parent_id: str, child_id: str) -> Tuple[Optional[Di
         return {"role": "body"}, ""
     elif t == T_MUTEX:
         return None, f"{child_id} is inside mutex {parent_id}: a move cannot take its lock"
-    elif t in (T_PAR, T_GROUP):
+    elif t in (T_CONCURRENT, T_GROUP):
         return None, f"{child_id} is under {t} {parent_id}, whose siblings a move cannot rebuild"
     return None, f"{child_id} cannot be seated under {t} {parent_id}"
 
@@ -968,7 +968,7 @@ def validate(chart: Chart) -> None:
                 raise IRError(f"{chart.name}: loop {nid!r} has unknown mode {mode!r}")
             if not isinstance(node.get("max"), int) or node.get("max") < 1:
                 raise IRError(f"{chart.name}: loop {nid!r} needs a positive integer max")
-        if node.type in (T_PAR, T_GROUP):
+        if node.type in (T_CONCURRENT, T_GROUP):
             settle = str(node.get("settle") or "")
             base = settle.split(":", 1)[0]
             if base not in SETTLE_MODES:

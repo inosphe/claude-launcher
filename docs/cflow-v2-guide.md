@@ -56,13 +56,13 @@ v1의 실행 단위는 스텝 하나이고, 스텝 사이의 연결은 `next`와
 | 절차 재사용 | 복사, 또는 `extends`로 정의 전체를 물려받기 | `procedures` + `call` |
 | 공통 규칙 | 복사 | `fragments`, `rules` |
 | 역할·상황에 따른 분기 | 산문의 조건문 | `cond`, `choose`의 `when` |
-| 병렬 작업과 결과 모으기 | 서브 런 + 산문 + 체크리스트 | `par`, `group` |
+| 병렬 작업과 결과 모으기 | 서브 런 + 산문 + 체크리스트 | `concurrent`, `group` |
 | 무거운 작업을 다른 컨텍스트에 맡기기 | 리더 산문의 「실행은 subagent」 규칙 | 노드의 `executor` |
 | 불변식 | 산문 반복 + 문자열 테스트 | `spec` |
 
 ### 1.3 v2의 접근
 
-- **조합자 문법.** 절차를 `seq`, `par`, `retry` 같은 조합자의 중첩으로 쓴다.
+- **조합자 문법.** 절차를 `seq`, `concurrent`, `retry` 같은 조합자의 중첩으로 쓴다.
   제어 흐름은 전부 문법에 있고, 산문에는 「이 작업에서 무엇을 하는가」만 남는다.
 - **IR 분리.** 문법은 컴파일 시점에 statechart IR로 바뀐다. 런타임, 정적 검사,
   웹 화면은 IR만 읽는다. 런은 시작 시점의 IR을 스냅샷하므로, 정의를 고쳐도
@@ -109,7 +109,7 @@ nodes:
 | 에이전트나 사용자가 고름 | `choose` |
 | 목록 항목마다 | `foreach` |
 | 조건이 맞는 동안 반복 | `loop` (`max` 필수) |
-| 동시에 실행하고 결과 모으기 | `par` |
+| 동시에 실행하고 결과 모으기 | `concurrent` |
 | 실패하면 다시 시도 | `retry` (`max` 필수) |
 | 시간 제한 | `timeout` |
 | 실패 종류별 처리와 정리 | `try` / `catch` / `finally` |
@@ -233,7 +233,7 @@ probe·`verify`에는 `${...}`를 쓸 수 없다(컴파일 오류). 런의 값�
 ```yaml
 - id: verify-change
   executor: [session, subagent, inline]   # 앞에서부터 가능한 것을 씀
-  par:
+  concurrent:
     branches:
       tests:   targeted-test
       surface: surface-scan
@@ -305,7 +305,7 @@ claunch cflow2 validate <절차 파일 경로> --profile <자식 프로필>     
 
 출력 내용:
 - 컴파일 오류(파일:줄)
-- 정적 검사 결과(`unbounded-loop`, `never-effect`, `must-pass`, `par-write-overlap`, `delegated-ask`, `delegated-user-gate`, `effects-undeclared` 등)
+- 정적 검사 결과(`unbounded-loop`, `never-effect`, `must-pass`, `concurrent-write-overlap`, `delegated-ask`, `delegated-user-gate`, `effects-undeclared` 등)
 - 위임 노드마다 그 프로필에서 선택될 실행 주체와 fallback 경로
 
 fallback 경로가 기대와 다르면 노드의 `executor` 목록이나 `needs`를 고친다.
@@ -517,7 +517,7 @@ profile)을 보여 준다.
 | `skip: true` + `editable` + 에이전트의 `set_state` | `cond: [{if: "$data.stack_open", then: …}]` |
 | 공통 블록 복사 | `fragments` + `${frag:이름}` |
 | 같은 금지 문장을 여러 스텝에 | `rules` + `deliver` |
-| 서브 런 시작을 산문으로 지시 | `group` 또는 `par` |
+| 서브 런 시작을 산문으로 지시 | `group` 또는 `concurrent` |
 | 「subagent를 띄워서 돌리고 영수증을 확인」 산문 | `executor` + `returns` + `spec.ensures` |
 | `extends` overlay | `include` + `call` |
 | `landing_queue:` | `collections: {landing: {type: landing-queue, env: {TARGET: master}}}` |

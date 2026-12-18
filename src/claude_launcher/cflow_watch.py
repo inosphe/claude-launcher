@@ -270,12 +270,14 @@ def _detail(event: dict) -> str:
 #: of th-1a6429 closed that way and nothing told the parent.
 CLOSING_EVENTS = ("ask_answered", "ask_timeout", "ask_withdrawn", "selected")
 
-#: The ``why`` of a ``left`` that a ``par`` wrote when it settled and dropped
-#: its other branches (``runtime._par_child_done``: ``par settled (<settle>)``).
+#: The ``why`` of a ``left`` that a ``concurrent`` block wrote when it settled
+#: and dropped its other branches (``runtime._par_child_done``:
+#: ``concurrent settled (<settle>)``; journals written before the ``par``
+#: rename say ``par settled (<settle>)``).
 #: A gate inside a dropped branch closes with this and no ``ask_*`` event --
 #: ``ask_withdrawn`` is written only while mesh responders are still owed, so a
 #: user-only ask leaves nothing else behind (claunch-p332n).
-PAR_SETTLED = "par settled"
+PAR_SETTLED = ("par settled", "concurrent settled")
 
 
 def _closure(record: dict) -> str:

@@ -124,7 +124,7 @@ TOOLS = [
             "flow_extend once that check passes. 'person_picks' are choices a "
             "person took for you, newest last: each 'reason' is their note, an "
             "instruction to follow. Several tasks can be active at "
-            "once under par/foreach/group: each has its own 'instance' id. "
+            "once under concurrent/foreach/group: each has its own 'instance' id. "
             "'result' holds completed nodes' {outcome, value} in brief: one entry per "
             "distinct record ('same' lists the other keys holding it), a value field "
             "over 80 characters elided as '<elided: N chars>'; 'results' or 'full' "

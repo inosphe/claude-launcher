@@ -869,7 +869,7 @@ HEAD 에서 확인을 다시 요청한다(8절). side 런은 확인을 다시 �
 |---|---|
 | `pick` | `request list` 에서 끝나지 않은 가장 오래된 요청. 없으면 런이 끝난다 |
 | `classify` | 범위 안/밖 판정, 건드릴 파일 목록, thread_ask 질문(권장안 첫째) |
-| `request-wake` | `par race`: 1800초 타이머, `answered`(답·철회를 `confirm`/`end` 로 기록) |
+| `request-wake` | `concurrent race`: 1800초 타이머, `answered`(답·철회를 `confirm`/`end` 로 기록) |
 | `poll` | `request poll`. 끝났거나 기한이 지났으면 대기를 끝낸다 |
 | `notify` | 요청 thread 에 끝 알림 한 줄 |
 

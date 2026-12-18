@@ -985,8 +985,8 @@ def _blocked():
 
 def test_the_blocked_wait_races_a_persons_disposition():
     race = _find(_blocked()["body"], "id", "blocked-race-par")
-    assert race["par"]["settle"] == "race"
-    branches = race["par"]["branches"]
+    assert race["concurrent"]["settle"] == "race"
+    branches = race["concurrent"]["branches"]
     assert branches["wait"]["wait"]["seconds"] == 1800
     choose = branches["choose"]["choose"]
     assert choose["chooser"] == ["user"], "only a person disposes of a blocked landing"

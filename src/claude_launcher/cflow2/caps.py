@@ -551,7 +551,7 @@ def _effects_readonly(effects: Any) -> bool:
 
 
 def _width(node: ir.Node) -> int:
-    if node.type == ir.T_PAR:
+    if node.type == ir.T_CONCURRENT:
         return len(node.get("branches") or {})
     if node.type == ir.T_GROUP:
         limit = node.get("limit")

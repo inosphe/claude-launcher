@@ -115,7 +115,7 @@ def test_blocked_before_settle_waits_and_keeps_the_round_loop_running():
     proc = doc["procedures"]["blocked-before-settle"]
     # 대기는 사람의 처분 선택과 race로 선다(claunch-az237.6) — 대기 갈래를 찾는다.
     race = _node(_node(proc["body"], "blocked-race")["try"], "blocked-race-par")
-    wait = race["par"]["branches"]["wait"]
+    wait = race["concurrent"]["branches"]["wait"]
     assert wait["id"] == "blocked-wait", "the gate no longer waits — a blocked round would spin"
     assert wait["wait"]["seconds"] > 0
     assert wait["wait"].get("probe") is None  # 타이머다(차단은 재는 값이 아니다)

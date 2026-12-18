@@ -128,7 +128,7 @@ function fixture() {
       lp: { id: "lp", type: "loop", mode: "until", max: 3, guard: "done", children: ["lb"],
             roles: ["do"] },
       lb: { id: "lb", type: "task", label: "body", children: [], roles: [] },
-      pa: { id: "pa", type: "par", settle: "all", children: ["a1", "a2"],
+      pa: { id: "pa", type: "concurrent", settle: "all", children: ["a1", "a2"],
             roles: ["branch w1", "branch w2"] },
       a1: { id: "a1", type: "task", label: "a1", children: [], roles: [] },
       a2: { id: "a2", type: "task", label: "a2", children: [], roles: [] },
@@ -207,7 +207,7 @@ const inside = (outer, inner) => inner.x >= outer.x && inner.y >= outer.y &&
   ok("the join lands on the group's bottom edge",
      joins.every((e) => e.d.endsWith(`${pa.x + pa.w / 2} ${pa.y + pa.h}`)), joins[0].d);
   check("the group is captioned with its settle mode",
-        g.chips.find((c) => c.id === "pa").text, "∥ par · settle all");
+        g.chips.find((c) => c.id === "pa").text, "∥ concurrent · settle all");
 }
 
 /* ---- one shared node for a procedure called twice --------------------- */
@@ -276,7 +276,7 @@ const inside = (outer, inner) => inner.x >= outer.x && inner.y >= outer.y &&
     root: "n",
     nodes: {
       n: { id: "n", type: "seq", children: ["p", "t"], roles: ["", ""] },
-      p: { id: "p", type: "par", settle: "allSettled", children: ["lp", "ch"],
+      p: { id: "p", type: "concurrent", settle: "allSettled", children: ["lp", "ch"],
            roles: ["branch a", "branch b"] },
       lp: { id: "lp", type: "loop", mode: "while", max: 4, children: ["s"], roles: ["do"] },
       s: { id: "s", type: "seq", children: ["s1", "s2"], roles: ["", ""] },
@@ -370,7 +370,7 @@ function deep() {
             roles: ["do"] },
       d2: { id: "d2", type: "seq", children: ["b", "d3"], roles: ["", ""] },
       b: { id: "b", type: "task", label: "b", children: [], roles: [] },
-      d3: { id: "d3", type: "par", settle: "all", children: ["c1", "c2"], roles: ["", ""] },
+      d3: { id: "d3", type: "concurrent", settle: "all", children: ["c1", "c2"], roles: ["", ""] },
       c1: { id: "c1", type: "task", label: "c1", children: [], roles: [] },
       c2: { id: "c2", type: "task", label: "c2", children: [], roles: [] },
     },
@@ -600,8 +600,8 @@ function nest() {
         narrow.filter(([, node]) => !clears(layoutFor(node))).map(([k]) => k), []);
   ok("a cut caption says so", layoutFor(narrow[1][1]).chips[0].text.endsWith("…"));
   check("a wide group keeps its caption whole",
-        layoutFor({ id: "g", type: "par", settle: "all", children: ["t", "u"], roles: ["", ""] })
-          .chips[0].text, "∥ par · settle all");
+        layoutFor({ id: "g", type: "concurrent", settle: "all", children: ["t", "u"], roles: ["", ""] })
+          .chips[0].text, "∥ concurrent · settle all");
 }
 
 

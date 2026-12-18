@@ -94,7 +94,7 @@ HALT = """
       m: {prompt: M}
     data: {tip: abc}
     body:
-      par: {branches: {x: [a, b], y: c, z: {group: {name: g, run: p, do: m}}}}
+      concurrent: {branches: {x: [a, b], y: c, z: {group: {name: g, run: p, do: m}}}}
     procedures:
       p:
         nodes:
@@ -168,7 +168,7 @@ def test_a_human_ask_holds_only_its_own_task(tmp_path):
           a: {prompt: A, ask: {prompt: "ok?"}}
           c: {prompt: C}
         body:
-          par: {branches: {x: a, y: c}}
+          concurrent: {branches: {x: a, y: c}}
     """)
     st = d.status()
     assert st["status"] == "waiting_approval" and st["reason"] == "ask"
@@ -544,7 +544,7 @@ def test_parallel_foreach_break_keeps_finished_values(tmp_path):
         data: {xs: [1, 2, 3]}
         body:
           id: L
-          foreach: {in: "$data.xs", par: true, do: {seq: [s], on: {stop: {break: L}}}}
+          foreach: {in: "$data.xs", concurrent: true, do: {seq: [s], on: {stop: {break: L}}}}
     """)
     ids = {t["prompt"]: t["instance"] for t in d.st["tasks"]}
     d.report(ids["s 1"], "ok", {"n": 1})
@@ -959,7 +959,7 @@ def test_fork_refuses_undeclared_keys_and_null_required(tmp_path):
           lead: {prompt: lead}
           lead2: {prompt: lead2}
         body:
-          par:
+          concurrent:
             branches:
               x: {group: {name: g, run: bare, do: lead}}
               y: {group: {name: h, run: req, do: lead2}}

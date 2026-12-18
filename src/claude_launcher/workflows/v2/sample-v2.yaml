@@ -103,7 +103,7 @@ body:
       finally: review
     - call: verify
       with: {target: "$params.goal"}
-    - par:
+    - concurrent:
         branches:
           lint: lint
           review: review

@@ -126,7 +126,7 @@ body:
       do:
         - relay
         - id: wake
-          par:
+          concurrent:
             settle: race
             branches:
               timer:

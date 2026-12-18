@@ -204,7 +204,7 @@ def test_pre_existing_waits_do_not_stop_a_batch(tmp_path):
           a: {prompt: A}
           b: {prompt: B}
         body:
-          par:
+          concurrent:
             settle: all
             branches:
               w: {wait: {seconds: 999}}

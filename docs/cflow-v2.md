@@ -710,14 +710,14 @@ ask 레코드의 `expired`에 남긴다. 다음 질문의 라우팅은 같은 �
   다시 시작한다. 데몬과의 연결이 끊겼다 돌아오면 그 값을 버리고 다음 응답에서
   다시 읽는다. `flow_status`의 `asks`·`choices`·`loop_limits`·`visit_limits` 항목도
   같은 `opened_at`을 싣는다.
-- 런을 세우지 않는 게이트(claunch-hbmhk): `settle: race`·`any` par의 갈래에 서 있는
+- 런을 세우지 않는 게이트(claunch-hbmhk): `settle: race`·`any` concurrent의 갈래에 서 있는
   `choose`는 형제 갈래가 끝나면 엔진이 그 갈래를 취소하므로(`_par_child_done`이
   `_cancel_children`을 부른다) 고르지 않아도 런이 진행된다. 레일은 그런 선택을
   `owed`에 넣지 않고 행의 `optional` 목록(`optional: <라벨>`)에 싣고, 행의
   `blocking`이 `owed`가 비었는지를 말한다(`gated`는 둘 중 하나가 있으면 참).
   `answers[]`의 `choose` 항목과 `flow_status`의 `choices` 항목도 `optional`을 싣는다.
   판정은 워크플로 선언이 아니라 구조다 — `runtime.optional_choice`가 인스턴스의 부모
-  사슬에서 가장 가까운 `par`을 찾아 settle로 답한다(`race`/`any`는 갈래가 둘 이상일
+  사슬에서 가장 가까운 `concurrent`을 찾아 settle로 답한다(`race`/`any`는 갈래가 둘 이상일
   때, `quorum:K`는 K가 갈래 수보다 작을 때 optional이고, `all`·`allSettled`와
   판독할 수 없는 구조는 막는 게이트로 남는다). 화면은 이 값을 나눠 쓴다: 세션 레일
   칩은 `○`와 평범한 색으로 그리고 호버에 「런은 이 선택 없이 계속된다」를 덧붙이며
@@ -907,7 +907,7 @@ ask 레코드의 `expired`에 남긴다. 다음 질문의 라우팅은 같은 �
   그룹으로 간다. 이미 기권한 응답자의 두 번째 답은 거절된다.
 - 질문 철회 통지: 질문을 받고 아직 답하지 않은 응답자에게는 질문이 닫힐 때 `fyi`
   메시지가 간다. 닫히는 경우는 사람의 답, 다른 응답자의 답, 기한 초과로 다음
-  그룹으로 이동, 작업 인스턴스 취소(par 결정, abort 등), 그룹 전원 기권이다. 저널에
+  그룹으로 이동, 작업 인스턴스 취소(concurrent 결정, abort 등), 그룹 전원 기권이다. 저널에
   `ask_withdrawn`이 남는다.
 - 기한: 데몬 클럭이 매 틱 `asks.tick`을 호출한다. `asked` 그룹이 `deadline`을
   넘기면 `ask_timeout`을 남기고 다음 그룹으로 간다. 그룹이 남지 않으면 `otherwise`로
@@ -1033,8 +1033,8 @@ body:
   - `$result.<작업>`, `$data`: 런 전체의 이름 공간이므로 그대로다.
   - `raise`: 결과처럼 splice 위치에서 위로 올라가므로, 컴파일 검사도 splice 위치를
     감싸는 `try`(프로시저의 것과 호출 지점의 것)로 한다.
-  - `par` 분기: 분기는 자기 영역이다(직접 쓴 `continue`가 분기 밖 반복에 닿지 않는
-    규칙). 블록이 프로시저의 `par` 분기 안에 놓이면 블록의 `continue`·`break`도 호출
+  - `concurrent` 분기: 분기는 자기 영역이다(직접 쓴 `continue`가 분기 밖 반복에 닿지 않는
+    규칙). 블록이 프로시저의 `concurrent` 분기 안에 놓이면 블록의 `continue`·`break`도 호출
     지점의 반복에 닿지 않고 컴파일 오류다.
   - 오류 위치: 블록 안의 오류는 호출 지점의 파일:줄로 보고된다. 블록 노드의 `src`도
     호출 지점이다.
@@ -1079,9 +1079,9 @@ body:
 | `waterfall` | `waterfall: [a, b]` | `seq`와 같고, 각 항목의 결과 값을 다음 항목의 `$prev`로 넘긴다 |
 | `cond` | `cond: [{if: EXPR, then: T}, …, {else: T}]` | 식으로 기계가 고르는 분기 |
 | `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」, 늘어나는 간격은 「대기 간격 전략」). 옵션의 `fields:`는 선택과 함께 넘길 값, `quiet: true`는 드라이버를 보내지 않는 에이전트 선택이다(아래 「choose fields·quiet」) |
-| `foreach` | `foreach: {in: EXPR, as: item, do: T, par: false}` | 목록의 항목마다 실행 |
+| `foreach` | `foreach: {in: EXPR, as: item, do: T, concurrent: false}` | 목록의 항목마다 실행. `concurrent: true`면 항목을 동시에 연다(옛 키 `par`도 받는다) |
 | `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다). `limit_hold: {extend, timeout, release}`는 이 반복의 상한 카드와 본문에 걸린 방문 상한의 답(연장 폭, 입력을 끄고 정상 종료, 시간 초과 시 그 종료)이다(4.2). `visit_hold`는 `limit_hold`의 이전 이름이고 같은 뜻으로 읽힌다(검사 경고 `visit-hold-alias`) |
-| `par` | `par: {branches: {a: T, b: T}, settle: all}` | 병렬 실행. `settle`은 `all`, `allSettled`, `race`, `any`, `quorum:K` |
+| `concurrent` | `concurrent: {branches: {a: T, b: T}, settle: all}` | 동시성(concurrent) 영역. 갈래가 동시에 열려 각자 상태를 가지고 진행한다. 물리적으로 같은 시각에 도는 일은 task의 `fork_calls` quick-fork 사본이 맡는다. `settle`은 `all`, `allSettled`, `race`, `any`, `quorum:K`. 옛 키 `par:`도 같은 노드로 컴파일된다 |
 | `retry` | `retry: {do: T, max: N, every: SECONDS, until: EXPR, between: T}` | 재시도. `between`은 시도 사이에 실행하는 트리 |
 | `timeout` | `timeout: {do: T, seconds: N, else: T}` | 기한 초과 시 `else`로 감. `seconds`는 시작 입력 참조도 받는다(아래 「seconds의 시작 입력 참조」) |
 | `try` | `try: T, catch: {OUTCOME: T}, finally: T` | 결과 종류로 예외 경로를 처리하고, 마지막에 정리 트리를 실행 |
@@ -1192,7 +1192,7 @@ event: woke
 - `backoff`: 들어갈 때마다 `same`을 평가한다. 다음 세 조건이 모두 참이면 대기 길이는
   직전 대기 × `factor`(기본 2, 1보다 커야 함)이고 `max`가 상한이다. 하나라도 거짓이면
   `seconds`다.
-  - 같은 노드의 직전 대기가 자기 타이머로 끝났다. 같은 `par`의 다른 갈래가 이겨
+  - 같은 노드의 직전 대기가 자기 타이머로 끝났다. 같은 `concurrent`의 다른 갈래가 이겨
     취소됐으면 거짓이다.
   - 그 뒤 사람이 런에 입력하지 않았다. 사람의 select와 `cflow2 input --user`가
     입력이다(상태 `person_seq`).
@@ -1204,7 +1204,7 @@ event: woke
   `seconds`」로 당겨진다(저널 `wait_reset`).
 - 노드별 직전 대기는 상태 `wait_backoff.<노드 id>`(`key`, `seconds`, `fired`,
   `person`)에 있다.
-- `park`: 들어갈 때 참이면 그 대기에는 만료 시각이 없다. 같은 `par`의 다른 갈래가
+- `park`: 들어갈 때 참이면 그 대기에는 만료 시각이 없다. 같은 `concurrent`의 다른 갈래가
   이길 때만 끝난다. 데몬이 내려가 있는 동안 그 갈래를 끝낼 사건(드라이버 터미널로
   간 메시지)을 놓쳤을 수 있다. 그래서 데몬 클럭은 기동 전에 들어간 park 대기를
   기동 뒤 첫 틱에서 한 번 끝내고(`runtime.wake_parked`, 저널 `wait_unparked`, 값
@@ -3016,7 +3016,7 @@ wait, 30분 상한)가 하고, 남은 항목·주체·명령은 `data.settle_pro
 `end-decision`의 brief에 실린다.
 `test-continue-gate`(claunch-uucld, 착지 트리 측정의 keep-continue 선택 문)는 claunch-az237.8.4에서 없어졌다: preview_land 측정도 헤더바의 Defer로 결과 대기를 한다. 허용 목록은 `tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`다.
 
-루프의 몸통은 합류형이다(claunch-fnu6g.8, 사용자 결정 th-468227): `tests-launch`가 측정 실행을 띄우고(구현 `improv-work-v2`의 implement가 이미 띄웠으면 같은 실행에 붙는다 — 런치 소유자는 한 곳이고, 실행의 done 파일은 실행마다 다른 이름 `$CLAUNCH_SCRATCH/<measure>-launch-<stamp>.exit`이며 tests-wait과 targeted-test는 포인터 `<measure>-launch.current`가 가리키는 그 경로를 읽는다 — claunch-asfp8, 지난 회차의 done 파일이 이번 회차의 결과로 읽히지 않는다; implement는 구현 앞에서 measure를 재고 preview 회차에는 띄우지 않는다 — claunch-dkoie), `tests-join`(par `settle: all`)이 `tests-wait`와 `review`를 함께 기다린 뒤 `targeted-test`가 그 실행의 결과를 걷는다. 회차의 측정 종류는 진입의 `tests-measure`가 한 번 정하고, 루프의 `tests-route`가 `tests-preview`(착지 트리, `preview-launch.current`)와 `tests-direct`(자기 트리, `targeted-launch.current`) 두 프로시저로 라우팅한다 — 아래 「테스트 측정 종류」 절. `tests-wait`의 프로브는 `claunch gate targeted-done --current <포인터>`이고, 포인터가 없거나 이 회차의 시작보다 오래됐으면 2(판정 불가)를 낸다(게이트는 프롬프트와 달리 템플릿을 풀지 않으므로 `--since`를 주지 않으면 run data `$CFLOW_DATA_ROUND_START`의 `since`를 쓴다). done 파일 없이 pid가 사라진 실행(exit 3)이나 판정 불가(exit 2)가 `undecided_max` 세 번 이어지면 wait가 `undecidable`로 끝나 `on`이 `cannot-tell`을 올린다 — `tests-gate`의 catch가 `tests-cannot-tell`로 보내 이슈에 `TESTS CANNOT TELL @ <해시>`를 남기고, 회차는 수치 없이 커밋으로 간다. 통과로 접지 않는다. 창의 세션당 targeted 폭 1 때문에 리뷰가 preview_land 측정도 필요로 하는 회차는 두 측정이 동시에 창을 들지 못한다(둘째가 큐에 선다) — 합류형이 줄이는 것은 회차 지연이고 머신 처리량이 아니다.
+루프의 몸통은 합류형이다(claunch-fnu6g.8, 사용자 결정 th-468227): `tests-launch`가 측정 실행을 띄우고(구현 `improv-work-v2`의 implement가 이미 띄웠으면 같은 실행에 붙는다 — 런치 소유자는 한 곳이고, 실행의 done 파일은 실행마다 다른 이름 `$CLAUNCH_SCRATCH/<measure>-launch-<stamp>.exit`이며 tests-wait과 targeted-test는 포인터 `<measure>-launch.current`가 가리키는 그 경로를 읽는다 — claunch-asfp8, 지난 회차의 done 파일이 이번 회차의 결과로 읽히지 않는다; implement는 구현 앞에서 measure를 재고 preview 회차에는 띄우지 않는다 — claunch-dkoie), `tests-join`(concurrent `settle: all`)이 `tests-wait`와 `review`를 함께 기다린 뒤 `targeted-test`가 그 실행의 결과를 걷는다. 회차의 측정 종류는 진입의 `tests-measure`가 한 번 정하고, 루프의 `tests-route`가 `tests-preview`(착지 트리, `preview-launch.current`)와 `tests-direct`(자기 트리, `targeted-launch.current`) 두 프로시저로 라우팅한다 — 아래 「테스트 측정 종류」 절. `tests-wait`의 프로브는 `claunch gate targeted-done --current <포인터>`이고, 포인터가 없거나 이 회차의 시작보다 오래됐으면 2(판정 불가)를 낸다(게이트는 프롬프트와 달리 템플릿을 풀지 않으므로 `--since`를 주지 않으면 run data `$CFLOW_DATA_ROUND_START`의 `since`를 쓴다). done 파일 없이 pid가 사라진 실행(exit 3)이나 판정 불가(exit 2)가 `undecided_max` 세 번 이어지면 wait가 `undecidable`로 끝나 `on`이 `cannot-tell`을 올린다 — `tests-gate`의 catch가 `tests-cannot-tell`로 보내 이슈에 `TESTS CANNOT TELL @ <해시>`를 남기고, 회차는 수치 없이 커밋으로 간다. 통과로 접지 않는다. 창의 세션당 targeted 폭 1 때문에 리뷰가 preview_land 측정도 필요로 하는 회차는 두 측정이 동시에 창을 들지 못한다(둘째가 큐에 선다) — 합류형이 줄이는 것은 회차 지연이고 머신 처리량이 아니다.
 
 사람의 창 판정 가운데 skip은 통과도 실패도 아니다(claunch-fnu6g.9). 영수증의 `ran`이 false이고 `human_verdict.verdict`가 `skip`이면 `targeted-test`는 수치를 비운 채 `skipped: true`·`skip_reason`·`skipped_by`·`receipt`·`done`으로 보고하고(합계를 0으로 적지 않는다 — 그것이 초록으로 접히는 길이다), 루프의 `until`이 그 값으로 먼저 끝난다(재측정하지 않는다). 합류 뒤의 `cond`가 그 보고를 `test-skipped-user`로 보내고, 그 노드가 커밋 전 HEAD 기준으로 이슈에 `TESTS SKIPPED @ <HEAD>: user — <사유> — receipt: <경로> — files: <바뀐 파일>` 마커를 남긴 뒤 회차는 커밋과 정상 착지 경로로 간다(claunch-az237.33). 착지 결정의 확인 2가 사유가 `user — `로 시작하는 생략 마커를 이미 유효한 근거로 받으므로(claunch-az237.8.1) 그 회차는 착지 요청을 세운다 — 결과 대기(`pending_tests`)에 올려 draft PR로 멈추지 않는다(실측: gds6 PR #240). 그래서 표적 실행 중의 skip은 `pending_tests` 항목을 만들지 않는다. `pending_tests`의 `skipped` 상태는 결과 대기에 올렸던 실행(헤더바 defer)을 나중에 사람이 skip한 경우에 남는다 — 회차 경계 `pending-collect`가 영수증을 읽어 status `skipped`로 옮긴다. `skipped`는 정식 상태이고 settled다 — 60초 watch가 프로브하는 대상(unsettled)에서 빠지므로 finished로 되돌아가지 않고, `count()` 식이 세는 running·lost·finished·green 어디에도 들지 않아 회차 종료를 막지 않는다. green이 아니므로 land-only 회차의 착지 대상이 되지 않고, red처럼 착지를 막지도 않는다. 집계는 `pending_tests`가 `lifecycle.reset_at`을 선언하지 않아 회차 경계에 초기화되지 않는다는 사실에 기대고, 그 자리에 reset_at을 더하면 settled 항목이 사라져 이 증거가 없어진다 — 선언 옆 주석이 그 조건을 적는다. 같은 규칙이 재측정(`integration-validation`)에도 적용되어, skip된 재측정은 마커(`TESTS SKIPPED @`)만 남기고 초록으로 세지 않는다. 판정 전문은 `test-policy` 팩의 「사람의 창 skip은 red도 초록도 아니다」 절이다.
 
@@ -3252,7 +3252,7 @@ body:
 | `timeout` | `do` | `phase = body`. 살아 있으면 기존 기한을 유지하고, 새로 세우면 지금부터 `seconds`다(시작 입력 참조면 그 자리에서 읽고, 쓸 수 없는 값이면 이동을 거절한다) |
 | 프로시저 호출(`scope`) | 본문 | `params`를 호출 지점의 `with`로 다시 계산한다 |
 
-거절하는 자리: `par` 가지, `group`의 `do`·멤버(형제·멤버의 상태를 만들 수 없음),
+거절하는 자리: `concurrent` 가지, `group`의 `do`·멤버(형제·멤버의 상태를 만들 수 없음),
 `foreach`의 본문(항목이 없음), `loop`의 `between`, `try`의 `catch`·`finally`,
 `timeout`의 `else`, `on` 핸들러(그 자리에 이른 결과가 없음), 위임 하위 트리
 (`executor`가 `inline`이 아닌 조상 아래, 하위 트리는 실행 주체가 통째로 실행함),
@@ -3438,8 +3438,8 @@ verify가 사라져 작업이 `verifying`으로 남았다.
   주 런 이름을 만들어 부모를 주 런의 다른 gate로 보낸다. 그래서 중첩 런의 사람 gate는
   그 슬롯을 보는 쪽(`flow_status`·대시보드)이 답하고, 부모 위임은 그 범위 밖이다.
 - 데몬의 닫힘 알림(claunch-xznwr): 같은 gate가 닫히면 — 누가 답했든, 바깥 `timeout`이
-  대기를 취소했든, `par`의 다른 갈래가 먼저 끝나 그 gate가 취소됐든
-  (`left why="par settled (race)"`, claunch-p332n) — 부모 터미널에 `<자식> gate closed: <항목> -- <어떻게>` 줄이
+  대기를 취소했든, `concurrent`의 다른 갈래가 먼저 끝나 그 gate가 취소됐든
+  (`left why="concurrent settled (race)"`, claunch-p332n) — 부모 터미널에 `<자식> gate closed: <항목> -- <어떻게>` 줄이
   cflow watch 블록으로 한 번 타이핑된다. cflow watch 보드가 부모마다 살아 있거나
   hold된 자식에 닫힘 전용 구독 행(`auto: "child"`)을 부모의 `loops.json`에 두고,
   직전에 읽은 대기 집합(`rail_entry`의 `owed`)을 그 행에 저장한다. 그래서 데몬 재기동을
@@ -4071,7 +4071,7 @@ improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호�
 | 자리 | 시점 | 방식 | phase |
 |---|---|---|---|
 | land의 `round-report-early` | 착지 요청(integration-request)과 landing-nudge 직후 | 비동기(`async: round_report_job`). 드라이버는 착지 감시로 가고, confirm-landed 뒤 `round-report-early-wait`(await, 1800 s)가 받는다 | landing-wait |
-| worker-round의 `round-report` | 마감(wrapup) 뒤, bookkeeping 세 호출(`category-refresh`·`knowledge-post`·`glossary-post`) 앞 — `round_report.path`가 빈 회차만 (claunch-smufv) | 동기 | after-wrapup |
+| worker-round의 `round-report` | 마감(wrapup) 뒤, bookkeeping `concurrent` 블록(category·knowledge·glossary 세 갈래) 앞 — `round_report.path`가 빈 회차만 (claunch-smufv) | 동기 | after-wrapup |
 | worker-round의 `round-report-stamp` | 그 뒤 | wait 프로브 `claunch report stamp --from-run` | — |
 
 - 두 invoke 모두 fork가 서면 드라이버의 quick-fork가 드라이버의 대화를 가진 채로 쓴다.
@@ -4165,7 +4165,7 @@ IR의 병렬 진행은 별도의 LLM 대화나 작업 디렉터리를 만들지 
 (그때 이 런을 abort한다). 진행 중 런을 강제 교체해 미완료 일감을 삭제하지 않는다. 실행 중인 서비스의 반영·재시작 조건은 각 일감에
 명시하며, 이 정의에 서비스 재시작 동작은 없다.
 
-정적 검사 경고 `par-write-overlap`은 의도한 구성이다. 동적 멤버의 파일
+정적 검사 경고 `concurrent-write-overlap`은 의도한 구성이다. 동적 멤버의 파일
 경로를 검사기가 확정할 수 없어 발생한다. 실제 부모 파일 쓰기는 `direct` 슬롯으로
 직렬화하고 자식은 별도 워크트리를 사용한다. `max_visits: 0`은 세션 수명의 총
 노드 방문 수를 제한하지 않는다는 선언이고, 각 반복과 멤버 수에는 위의 상한이 있다.
@@ -4489,7 +4489,7 @@ body:
 
 **await.**
 
-- `of`는 같은 seq 안에서 앞서 시작한 핸들 목록이다. `settle`은 par와 같다(`all`,
+- `of`는 같은 seq 안에서 앞서 시작한 핸들 목록이다. `settle`은 concurrent와 같다(`all`,
   `allSettled`, `race`, `any`, `quorum:K`, 기본 `allSettled`). 값은 핸들 이름 →
   `{outcome, value}`이다.
 - 판정이 끝나면 아직 열린 핸들은 취소된다. `seconds`가 지나면 `timeout`
@@ -4578,7 +4578,7 @@ yaml 전환(.11.7)은 이 절의 범위가 아니다.
 **소유자와 재진입(d-lock-owner).** 소유자는 키를 얻은 블록 인스턴스(런 slot + 인스턴스)다.
 같은 런에서 이 블록을 감싼 mutex가 이미 쥔 키를 요청하면 기다리지 않고 `lock_reentry`로
 끝난다. 호출 결과를 기다리는 caller의 블록이 쥔 키도 같다. 기준은 아래 「호출 경계」다.
-같은 런이라도 par 분기 둘은 서로 다른 소유자이므로 차례로 실행된다. callee 런이
+같은 런이라도 concurrent 분기 둘은 서로 다른 소유자이므로 차례로 실행된다. callee 런이
 잡은 키는 그 callee 런의 것이다.
 
 **대기.** 자리가 없으면 키별 대기열의 끝에 선다(엄격한 FIFO). 인스턴스는 `await:
@@ -4652,10 +4652,10 @@ caller의 블록이 목록을 복사한 뒤 키를 놓았으면(호출을 기다
 | `wait` 없음 | 오류 |
 | `scope`가 네 값 밖 | 오류 |
 | 같은 정적 이름(같은 scope)의 mutex를 그 `do` 안에서 다시 잡음 | 오류 `mutex-reentry` |
-| par 분기, group의 `do`와 `member`가 정적 이름 둘 이상을 서로 다른 순서로 잡음 | 오류 `mutex-order` |
+| concurrent 분기, group의 `do`와 `member`가 정적 이름 둘 이상을 서로 다른 순서로 잡음 | 오류 `mutex-order` |
 | `name`이 식(`${...}`) | 경고 `mutex-dynamic-name` |
 
-중첩 검사는 어휘적 포함에만 걸린다. `else` 안이나 다른 par 분기의 같은 이름은 중첩이 아니다.
+중첩 검사는 어휘적 포함에만 걸린다. `else` 안이나 다른 concurrent 분기의 같은 이름은 중첩이 아니다.
 동적 호출(invoke) callee 안의 mutex는 정적으로 보이지 않는다. 오류는 컴파일(`compile_text`)이
 거절하고, 같은 판정이 `claunch cflow2 check`에도 나온다. 강제 이동(2.11)의 대상은 mutex
 안에 둘 수 없다(이동이 키를 얻지 않는다).
@@ -4703,7 +4703,7 @@ wait 노드에는 `undecided_max`가 붙는다.
 | `cond` | 가드 전이를 가진 복합 상태 | `branches: [{guard, child}]` |
 | `choose` | 외부 선택 전이 | `prompt`, `chooser`, `options: [{name, description, guard, child}]` |
 | `loop` | 복합 상태 + 자기 전이 | `mode`(while/until/foreach/retry), `guard`, `max`, `child`, `between`, `every`, `items`, `as`, `parallel`, `rounds`(선언한 루프의 반복이 회차라는 표시, 2.1) |
-| `par` | 병렬 영역 | `branches: {name: child}`, `settle` |
+| `concurrent` | 동시성 영역 | `branches: {name: child}`, `settle` |
 | `timeout` | 시간 전이를 가진 복합 상태 | `child`, `seconds`, `else` |
 | `try` | 복합 상태 + 결과 전이 | `child`, `catch: {outcome: child}`, `finally` |
 | `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`(`poll_pace`), `seconds`(`seconds_pace`), `undecided_max`, `wake`, `describe`; `wait until`이면 `until`, `consume`; 타이머면 `backoff`(`same`, `factor`, `max`), `park` |
@@ -4799,10 +4799,10 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 ### 4.2 실행 의미
 
 - 활성 구성은 현재 진행 중인 원자 상태(task, wait)와 그 조상 복합 상태의
-  집합이다. `par`와 `group` 아래에서는 원자 상태가 여럿일 수 있다.
+  집합이다. `concurrent`와 `group` 아래에서는 원자 상태가 여럿일 수 있다.
 - 원자 상태 하나는 `pending → active → done(outcome, value)`로 진행한다.
 - 결과가 나오면 엔진은 부모로 올라가며 다음 활성 상태를 정한다(`advance`).
-  `on` 매핑, `try`의 `catch`, 반복의 `continue`/`break`, `par`의 `settle`이
+  `on` 매핑, `try`의 `catch`, 반복의 `continue`/`break`, `concurrent`의 `settle`이
   이 단계에서 평가된다.
 - 반복 상한: `loop.max`(`retry`·`foreach`의 `max` 포함)는 반복에 한 번 들어갈
   때마다의 회차 상한이다. 반복을 다시 들어가면 다시 0부터 센다. 상한에 닿았는데
@@ -4887,7 +4887,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 
 - 런 전체 대기(halt)가 기록된 채 런이 끝나는 경로는 없다. 끝난 런에서도 그 기록은
   남고 `resume`으로 지울 수 있다. 인스턴스에 묶인 대기는 인스턴스와 함께 지워진다.
-- 취소: 어떤 경로로 인스턴스가 사라지든(timeout 만료, par 결정, group 취소,
+- 취소: 어떤 경로로 인스턴스가 사라지든(timeout 만료, concurrent 결정, group 취소,
   break/continue/return 전파, abort) 그 인스턴스의 대기·위임·ask가 함께 정리되고,
   런의 `status`/`reason`은 남은 대기 항목에서 다시 계산된다.
 - `bind`가 있으면 노드 자신의 결과 값을 `data`에 저장한다. `spec.ensures`가 실패해
@@ -5207,7 +5207,7 @@ true`와 `reply.note`의 `recall` 안내와 함께 싣는다. `flow_status {reca
 | id | 의미 | 사용하는 곳 |
 |---|---|---|
 | `subagent.spawn` | 드라이버 에이전트가 하네스 안에서 새 컨텍스트의 하위 에이전트를 띄울 수 있다 | `subagent` 실행 주체 |
-| `subagent.parallel` | 하위 에이전트 여럿을 동시에 띄울 수 있다 | `par`·`group` + `subagent` |
+| `subagent.parallel` | 하위 에이전트 여럿을 동시에 띄울 수 있다 | `concurrent`·`group` + `subagent` |
 | `subagent.tools.restrict` | 하위 에이전트의 도구를 제한할 수 있다 | 읽기 전용 위임 |
 | `subagent.worktree` | 하위 에이전트를 별도 git worktree에서 실행할 수 있다 | 쓰기 효과가 있는 병렬 위임 |
 | `mcp.claunch` | 실행 주체 안에서 claunch MCP 툴을 부를 수 있다 | `flow_delegate`로 결과 제출 |
@@ -5570,7 +5570,7 @@ fallback하게 한다(`Cflow2Clock.stalled`).
   | 하위 트리 | 실행 방식 | 실행 주체 |
   |---|---|---|
   | 평탄함(task·seq만, 루트 아래에 `on`·`bind`·`ensures` 없음) | 브리프 하나, 결과 제출 하나. `ok` 결과는 하위 작업의 verify가 통과해야 받아들인다(2.2) | `session`, `subagent` |
-  | 그 밖(loop, cond, choose(agent), par, try, on, ensures 등) | 중첩 위임 런 | `session`, `subagent`(`mcp.claunch`가 있을 때) |
+  | 그 밖(loop, cond, choose(agent), concurrent, try, on, ensures 등) | 중첩 위임 런 | `session`, `subagent`(`mcp.claunch`가 있을 때) |
   | `chooser: user` 선택이나 `ask`가 있음 | 위임하지 않음. 그 자리에서 실행하고 `fallback`을 남긴다(정적 검사 오류이기도 하다) | `inline` |
 
 - 중첩 위임 런: 엔진이 같은 디렉터리에 scope `<scope>~<위임 id>`로 새 런을 시작한다.
@@ -5661,7 +5661,7 @@ spec:
 | `unknown-capability`, `unknown-rule` | 오류 | 모르는 capability·규칙 이름 |
 | `delegated-ask` | 오류 | `ask`가 있는 작업이 위임 실행 단위(비-inline `executor`를 가진 노드나 그 조상의 하위 트리) 안에 있음 |
 | `delegated-user-gate` | 오류 | `chooser: user`인 `choose`가 위임 실행 단위 안에 있음. `delegated-ask`와 같은 규칙(사람을 기다리는 게이트는 위임 안에 둘 수 없다 — 위임받은 쪽이 답하거나 건너뛴다)이며, 기존 코드를 유지하려고 두 코드로 나눴다 |
-| `par-write-overlap` | 경고 | 병렬 분기가 겹치는(또는 선언되지 않은) 경로에 씀 |
+| `concurrent-write-overlap` | 경고 | 병렬 분기가 겹치는(또는 선언되지 않은) 경로에 씀 |
 | `effects-undeclared` | 경고 | `never_effect` 불변식이나 규칙 `effect`가 있는 차트에서 `effects` 키가 없는 작업. 그 작업은 `never-effect` 검사에 보이지 않는다. 효과가 없으면 `effects: []`로 선언한다 |
 
 `must-pass`·`no-end`가 쓰는 제어 흐름 그래프는 런타임의 결과 전파를 따른다:
@@ -5670,7 +5670,7 @@ spec:
   `on_decline`), `fail`, `timeout`이다. probe가 있는 wait는 `undecidable`이 더해진다.
 - `ok`가 아닌 결과는 노드 자신과 조상의 `on` 처리기, 감싸는 `try`의 `catch`
   (`*` 포함) 중 가장 가까운 것으로 간다. 처리하는 곳이 없으면 런이 끝나며, 차트의
-  `returns`가 그 결과를 선언할 때만 완료로 본다. `retry`는 다시 시도하고, `par`는
+  `returns`가 그 결과를 선언할 때만 완료로 본다. `retry`는 다시 시도하고, `concurrent`는
   `settle`에 따라 정한다.
 - 결과 전파와 제어(`end`, `return`, `break`, `continue`)는 빠져나가는 모든
   `finally`를 먼저 지난다. 그래프는 그 경로마다 `finally` 하위 트리의 사본을 두어
@@ -6409,7 +6409,7 @@ PR은 닫고 브랜치는 지웠다.
 | 값 | 대기 | 만료·판정 불가 |
 |---|---|---|
 | true | `closure-wait`, `seconds` 없음 | 판정 불가 세 번이면 `plan-wait-unclear`(사람이 계속 기다림·진행을 고른다) |
-| false | `closure-gate-precheck`가 게이트 probe를 한 번 잰다(창 10초, `--all-user`). 0(남은 것이 없거나 전부 사용자 몫)이면 경주를 세우지 않고 정산으로 간다. 1(세션 몫 행이 남음)이거나 판정 불가면 `closure-race`(`par`, `settle: race`): `closure-wait-timed`(`seconds` 없음, `--all-user`)와 pause/skip/reject 질문 `closure-choice`가 같은 300초 창(`closure-choice-deadline`) 안에서 함께 선다 | 남은 것이 없거나 전부 사용자 몫이 되면 probe 갈래가 먼저 끝나 질문을 닫고 정산으로 진행한다. 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 진행한다. 판정 불가 세 번이면 probe 갈래는 `closure-probe-unclear`로 창이 닫힐 때까지 서 있고 질문은 열린 채 남는다 |
+| false | `closure-gate-precheck`가 게이트 probe를 한 번 잰다(창 10초, `--all-user`). 0(남은 것이 없거나 전부 사용자 몫)이면 경주를 세우지 않고 정산으로 간다. 1(세션 몫 행이 남음)이거나 판정 불가면 `closure-race`(`concurrent`, `settle: race`): `closure-wait-timed`(`seconds` 없음, `--all-user`)와 pause/skip/reject 질문 `closure-choice`가 같은 300초 창(`closure-choice-deadline`) 안에서 함께 선다 | 남은 것이 없거나 전부 사용자 몫이 되면 probe 갈래가 먼저 끝나 질문을 닫고 정산으로 진행한다. 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 진행한다. 판정 불가 세 번이면 probe 갈래는 `closure-probe-unclear`로 창이 닫힐 때까지 서 있고 질문은 열린 채 남는다 |
 
 false 갈래는 60초 대기 뒤 300초 질문으로 이어지는 두 단계였다(claunch-umf88.1). 사용자 지시
 (2026-11-16, claunch-kjh99.2)로 300초 창 하나로 합쳤다. 기한은 바깥 `timeout`의 300초 하나다. 질문 카드의 마감(`enclosing_deadline`)이 이것이고, `wait`에는

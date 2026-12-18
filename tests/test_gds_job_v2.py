@@ -223,10 +223,10 @@ def _wait():
     """The idle watch: the ``idle`` branch of the awaiting-submission race
     (claunch-l0pak) -- its own loop around the session-idle wait."""
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    watch = doc["body"]["timeout"]["do"]["par"]["branches"]["lifecycle"]
+    watch = doc["body"]["timeout"]["do"]["concurrent"]["branches"]["lifecycle"]
     race = watch["loop"]["do"]["seq"][0]
-    assert race["par"]["settle"] == "race"
-    loop = race["par"]["branches"]["idle"]["loop"]
+    assert race["concurrent"]["settle"] == "race"
+    loop = race["concurrent"]["branches"]["idle"]["loop"]
     return doc, loop, loop["do"]["seq"][0]
 
 

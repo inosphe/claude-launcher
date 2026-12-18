@@ -298,7 +298,7 @@ def test_loop_limit_reset_refusals(tmp_path):
     d = Drv(tmp_path, TASKS + """
         data: {xs: [1, 2, 3]}
         body:
-          foreach: {in: "$data.xs", par: true, max: 2, do: a}
+          foreach: {in: "$data.xs", concurrent: true, max: 2, do: a}
     """)
     with pytest.raises(runtime.FlowError, match="no iterations to reset"):
         runtime.extend_loop(None, reset=True, **d.kw())
@@ -423,7 +423,7 @@ def test_foreach_parallel_instances(tmp_path):
         nodes:
           s: {prompt: "n=${item}", returns: {ok: {sq: int}}}
         body:
-          foreach: {in: "$data.xs", par: true, do: s}
+          foreach: {in: "$data.xs", concurrent: true, do: s}
     """)
     ts = d.st["tasks"]
     assert len(ts) == 3 and len({t["instance"] for t in ts}) == 3
@@ -440,7 +440,7 @@ def test_foreach_parallel_over_max_waits_for_approval(tmp_path):
     d = Drv(tmp_path, TASKS + """
         data: {xs: [1, 2, 3]}
         body:
-          foreach: {in: "$data.xs", par: true, max: 2, do: a}
+          foreach: {in: "$data.xs", concurrent: true, max: 2, do: a}
     """)
     assert d.st["status"] == "waiting_approval"
     d.st = runtime.extend_loop(None, 1, **d.kw())
@@ -483,7 +483,7 @@ def test_retry_until_and_every_pause(tmp_path):
 
 PAR = TASKS + """
 body:
-  par:
+  concurrent:
     settle: {settle}
     branches:
       x: f
@@ -548,7 +548,7 @@ def test_par_quorum_unreachable(tmp_path):
 
 GATE = TASKS + """
 body:
-  par:
+  concurrent:
     settle: {settle}
     branches:
       work: {loop: {while: "true", max: 2, do: a}}
@@ -592,7 +592,7 @@ def test_optional_choice_is_the_settle_of_the_region_around_it(tmp_path):
     (sub / "solo").mkdir()
     assert _optional_of(Drv(sub / "solo", TASKS + """
         body:
-          par:
+          concurrent:
             settle: race
             branches:
               gate:
@@ -902,7 +902,7 @@ def test_parallel_foreach_item_reads_its_own_result(tmp_path):
               t: {prompt: "t=${params.n}"}
             body: [s, t, {return: ok, value: {sq: "$result.s.value.sq"}}]
         body:
-          foreach: {in: "$data.xs", par: true, do: {call: sub, with: {n: "$item"}}}
+          foreach: {in: "$data.xs", concurrent: true, do: {call: sub, with: {n: "$item"}}}
     """)
     for t in [t for t in d.st["tasks"] if t["label"] == "s"]:
         n = int(t["prompt"].split("=")[1])

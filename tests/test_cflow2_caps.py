@@ -250,7 +250,7 @@ def test_plan_node_strict_budget_skips_executor():
 
 def test_plan_node_needs_and_parallel_and_retry():
     claude = caps.resolve("claude", doc={})
-    node = _node(type=ir.T_PAR, executor=["subagent"], needs=["subagent.worktree"],
+    node = _node(type=ir.T_CONCURRENT, executor=["subagent"], needs=["subagent.worktree"],
                  props={"branches": {"a": "x", "b": "y"}, "settle": "all"})
     plan = caps.plan_node(node, claude)
     assert plan.route == "subagent"

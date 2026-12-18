@@ -96,7 +96,7 @@ several watches stays attributable. Forms you will see, and what each means:
   <who>`, `<node> ask timed out`, `<node> ask withdrawn: <reason>`, or
   `<node> cancelled by timeout` (an enclosing `timeout` ended the wait — the
   case of th-1a6429), or `<node> closed: another branch settled first` (a
-  `par` with `settle: race` cancelled the gate when another branch finished,
+  `concurrent` with `settle: race` cancelled the gate when another branch finished,
   claunch-p332n). `the run ended` when the run ended with the gate open;
   `not in the journal stretch read` when the journal named nothing (a v1 gate,
   or an approval released in state). The owed set the line compares against

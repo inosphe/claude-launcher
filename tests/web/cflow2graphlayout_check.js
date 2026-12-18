@@ -34,7 +34,7 @@ assert.equal(g.cflow2NodeText({ type: "task", id: "t", executor: ["inline"] }), 
 assert.deepStrictEqual(g.cflow2NodeBits({ type: "task", label: "t1", title: "first" }),
                        { head: "t1", sub: "first", executor: "" });
 assert.deepStrictEqual(g.cflow2NodeBits({ type: "loop", mode: "while", max: 2, items: "xs", parallel: true }),
-                       { head: "", sub: "while ≤ 2 · in xs (par)", executor: "" });
+                       { head: "", sub: "while ≤ 2 · in xs (concurrent)", executor: "" });
 assert.deepStrictEqual(g.cflow2NodeBits({ type: "scope", proc: "P", label: "P", executor: ["vm"] }),
                        { head: "P", sub: "", executor: "vm" });
 
@@ -54,8 +54,8 @@ assert.equal(g.cflow2GraphClip("abcdef", 4), "abc…");
 assert.equal(g.cflow2GraphClip(null, 4), "");
 assert.equal(g.cflow2GraphLoopText({ mode: "until", max: 3, guard: "done" }), "↻ until ≤ 3 done");
 assert.equal(g.cflow2GraphLoopText({ max: null, items: "x".repeat(40), parallel: true }),
-             `↻ loop in ${g.cflow2GraphClip("x".repeat(40), 28)} ×par`);
-assert.equal(g.cflow2GraphChip({ type: "par" }), "∥ par · settle all");
+             `↻ loop in ${g.cflow2GraphClip("x".repeat(40), 28)} ×concurrent`);
+assert.equal(g.cflow2GraphChip({ type: "concurrent" }), "∥ concurrent · settle all");
 assert.equal(g.cflow2GraphChip({ type: "timeout", seconds: 30 }), "⏱ timeout 30s · else after the wait");
 /* seconds naming a start input (claunch-jzqu7.2): the reference, no unit */
 const ref = { type: "timeout", seconds: "$data.inputs.win", seconds_input: "win" };

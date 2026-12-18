@@ -679,7 +679,7 @@ nodes:
   a: {prompt: 'A task'}
 body:
   seq:
-    - par:
+    - concurrent:
         settle: race
         branches:
           resolved:
