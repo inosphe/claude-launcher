@@ -9,6 +9,7 @@
 const { UlanziHost } = require("./host");
 const claunch = require("./claunch");
 const keys = require("./keys");
+const render = require("./render");
 
 const MAIN_UUID = "com.ulanzi.ulanzistudio.claunch";
 const POLL_MS = 3000;
@@ -82,7 +83,9 @@ function paint(force = false) {
     const text = keys.render(c.action, c.settings, view);
     if (force || text !== c.shown) {
       c.shown = text;
-      host.setText(context, text);
+      // Ulanzi Studio 3.4.16 drew no textData on the keys: the text goes
+      // into the image instead.
+      host.setImage(context, render.keyImage(text, keys.colourOf(c.action)));
     }
   }
 }
@@ -151,7 +154,33 @@ host.on("clear", (m) => {
   for (const item of m.param || []) contexts.delete(item.context);
   schedule();
 });
-host.on("run", (m) => { run(m.context).catch((err) => host.log(String(err && err.stack || err), "error")); });
+// The SDK's main entry is `run`, but Ulanzi Studio 3.1.9 was seen logging
+// only keydown/keyup for a press. Take whichever of run/keyup comes first
+// and drop the other one of the same press.
+/* One press acts once. Ulanzi Studio 3.4.16 sends run and then keyup for a
+   press; 3.1.9 sent keyup alone. A run acts and marks the key: the keyup
+   that follows is that press's release, however long the key was held,
+   and is dropped. A keyup with no run before it acts. A keyup that came
+   first (PRESS_MS) drops the run of the same press. */
+const PRESS_MS = 600;
+const heldByRun = new Set();
+const keyupAt = new Map();
+function act(context) {
+  run(context).catch((err) => host.log(String(err && err.stack || err), "error"));
+}
+host.on("run", (m) => {
+  if (Date.now() - (keyupAt.get(m.context) || -Infinity) < PRESS_MS) {
+    keyupAt.delete(m.context);
+    return;
+  }
+  heldByRun.add(m.context);
+  act(m.context);
+});
+host.on("keyup", (m) => {
+  if (heldByRun.delete(m.context)) return;
+  keyupAt.set(m.context, Date.now());
+  act(m.context);
+});
 host.on("didReceiveGlobalSettings", (m) => {
   const s = (m && (m.settings || m.param)) || {};
   if (typeof s.daemon === "string" && s.daemon) prefs.daemon = s.daemon;

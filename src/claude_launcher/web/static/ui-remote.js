@@ -155,6 +155,34 @@
     return true;
   }
 
+  /* Close `pane` on `name` if the session screen shows it; false when it is
+     not showing (or the layout helpers are absent, as on the canvas), so the
+     caller opens it instead. threads and qa share one "both" pane: closing
+     one of them leaves the other. */
+  function hidePane(name, pane) {
+    if (typeof sessLayoutFor !== "function" || typeof setSessLayout !== "function") return false;
+    if (globalThis.CanvasPage) return false;
+    const talk = pane === "threads" || pane === "qa";
+    const other = pane === "qa" ? "threads" : "qa";
+    const lay = sessLayoutFor(name) || {};
+    if (lay.float) {
+      const shown = Array.isArray(lay.floatPanes) ? lay.floatPanes : [];
+      if (shown.includes(pane)) {
+        setSessLayout(name, { floatPanes: shown.filter((k) => k !== pane) });
+        return true;
+      }
+      if (talk && shown.includes("both")) {
+        setSessLayout(name, { floatPanes: shown.map((k) => (k === "both" ? other : k)) });
+        return true;
+      }
+      return false;
+    }
+    if (!lay.split) return false;
+    if (lay.pane === pane) { setSessLayout(name, { split: false }); return true; }
+    if (talk && lay.pane === "both") { setSessLayout(name, { pane: other }); return true; }
+    return false;
+  }
+
   const ACTIONS = {
     open_session(args) { return go(String(args.session || "")); },
     session_prev() { return step(-1); },
@@ -166,8 +194,32 @@
       // `item` names the question or thread to land on (a QA key's oldest
       // waiting question); openSessionPane opens the pane alone without one.
       const item = String(args.item || "");
+      // A pane key toggles: the pane already showing on the session on
+      // screen is closed. A press that names an item always opens.
+      if (!item && args.toggle !== false && session === sessionOf(location.hash) && hidePane(session, pane)) return true;
       if (typeof openSessionPane === "function") openSessionPane(session, pane, item, String(args.mid || ""));
       else location.hash = `#/s/${encodeURIComponent(session)}?pane=${encodeURIComponent(pane)}`;
+      return true;
+    },
+    /* Open the session a gate request came from and put that request's
+       card up: a card hidden by hand, by Remind or kept quiet at page load
+       comes back (the dashboard's own "Show card"), then scrolls into view.
+       The card lives in the notice stack, not on the session screen. */
+    show_gate(args) {
+      const type = String(args.type || "");
+      const rid = String(args.rid || "");
+      const session = String(args.session || "");
+      if (!type || !rid) return false;
+      if (session) go(session);
+      if (typeof gateUnhide === "function") gateUnhide(type, rid);
+      const key = `${type}-gate-${rid}`;
+      const reveal = () => {
+        const card = typeof notices !== "undefined" && notices.get ? notices.get(key) : null;
+        if (card && card.node && card.node.scrollIntoView) card.node.scrollIntoView({ block: "nearest" });
+        return !!card;
+      };
+      // the card is (re)built by the gate refresh gateUnhide starts
+      if (!reveal()) setTimeout(reveal, 400);
       return true;
     },
     open_hash(args) {

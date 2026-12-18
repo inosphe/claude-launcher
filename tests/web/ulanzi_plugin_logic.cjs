@@ -17,6 +17,7 @@ const { WsClient, encodeFrame, decodeFrames } = require(P("ws.js"));
 const { UlanziHost } = require(P("host.js"));
 const claunch = require(P("claunch.js"));
 const keys = require(P("keys.js"));
+const render = require(P("render.js"));
 const SCRATCH = process.argv[2];
 assert.ok(SCRATCH && fs.existsSync(SCRATCH), "pass a scratch directory");
 
@@ -166,18 +167,33 @@ async function testClaunch(home, daemon) {
   assert.strictEqual(live[0].webUrl("#/s/x"), `http://127.0.0.1:${daemon.port}/#/s/x`);
 }
 
+function testRender() {
+  const url = render.keyImage("Approve\n12", "#3a2b2b");
+  assert.ok(url.startsWith("data:image/png;base64,"));
+  const png = Buffer.from(url.split(",")[1], "base64");
+  assert.strictEqual(png.readUInt32BE(16), 144, "144 wide");
+  assert.strictEqual(png.readUInt32BE(20), 144, "144 high");
+  // the IHDR chunk's CRC is the standard one
+  assert.strictEqual(render.crc32(png.subarray(12, 29)), png.readUInt32BE(29));
+  assert.notStrictEqual(url, render.keyImage("Approve\n13", "#3a2b2b"), "the text changes the image");
+  assert.deepStrictEqual(render.fit("12", 5), { line: "12", scale: 5 });
+  const cut = render.fit("s1469-qf1-promises-long", 3);
+  assert.strictEqual(cut.scale, 2);
+  assert.ok(cut.line.endsWith("\u2026") && Array.from(cut.line).length <= 11, cut.line);
+}
+
 function testKeys() {
   assert.strictEqual(keys.actionOf(`${PFX}.prev`), "prev");
   assert.strictEqual(keys.actionOf(`${PFX}.nope`), "");
   const fig = keys.figures({
     spawnRequests: { requests: [{ status: "pending", session: "b", requested_at: "2" },
-                                { status: "failed", session: "a", requested_at: "1" },
+                                { status: "failed", session: "a", requested_at: "1", id: 41 },
                                 { status: "approved", session: "z", requested_at: "0" }] },
     qaRail: { sessions: { s1: { unresolved: 1, waiting: [{ id: "q2", updated_at: "5" }] },
                           s2: { unresolved: 2, waiting: [{ id: "q1", updated_at: "3" }] } } },
     sessions: { counts: { running: 7 } },
   });
-  assert.deepStrictEqual(fig.approvals, { count: 2, first: { session: "a" } });
+  assert.deepStrictEqual(fig.approvals, { count: 2, first: { session: "a", id: "41" } });
   assert.deepStrictEqual(fig.qa, { count: 3, first: { session: "s2", item: "q1" } });
   assert.strictEqual(fig.sessions.count, 7);
   assert.deepStrictEqual(keys.figures({}), { approvals: null, qa: null, sessions: null });
@@ -192,7 +208,11 @@ function testKeys() {
   assert.strictEqual(keys.render("daemon", {}, { ...view, daemon: null }), "Daemon\noff");
   assert.deepStrictEqual(keys.press("status", { kind: "qa" }, view),
     { action: "open_pane", args: { session: "s2", pane: "qa", item: "q1" }, fallback: "#/s/s2?pane=qa&item=q1" });
+  // the approvals key opens the asking session and puts its gate card up
   assert.deepStrictEqual(keys.press("status", {}, view),
+    { action: "show_gate", args: { type: "spawn", rid: "41", session: "a" }, fallback: "#/s/a" });
+  const noId = { ...view, figures: { ...fig, approvals: { count: 1, first: { session: "a", id: "" } } } };
+  assert.deepStrictEqual(keys.press("status", {}, noId),
     { action: "open_session", args: { session: "a" }, fallback: "#/s/a" });
   assert.deepStrictEqual(keys.press("pane", { pane: "bogus" }, view),
     { action: "open_pane", args: { pane: "threads" }, fallback: "#/s/s-current-long-name?pane=threads" });
@@ -215,18 +235,40 @@ async function testApp(home, daemon) {
     await until(() => srv.texts().some((t) => t.cmd === "connected"));
     srv.send({ cmd: "add", uuid: `${PFX}.prev`, key: "0_0", actionid: "p", param: {} });
     srv.send({ cmd: "add", uuid: `${PFX}.status`, key: "0_1", actionid: "s", param: { kind: "sessions" } });
-    const shown = (text) => srv.texts().some((t) => t.cmd === "state" &&
-      t.param.statelist[0].textData === text);
-    await until(() => shown("◀ Prev\ns8") && shown("Running\n5"), 8000);
+    // the key text is drawn into the image the plugin sends (state type 1)
+    const shown = (action, text) => srv.texts().some((t) => t.cmd === "state" &&
+      t.param.statelist[0].type === 1 &&
+      t.param.statelist[0].data === render.keyImage(text, keys.colourOf(action)));
+    await until(() => shown("prev", "◀ Prev\ns8") && shown("status", "Running\n5"), 8000);
+    // one press may arrive as run and keyup both: it acts once
     srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    srv.send({ cmd: "keyup", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
     await until(() => daemon.posts.length === 1);
     assert.deepStrictEqual(daemon.posts[0], { target: "auto", action: "session_prev", args: {} });
+    await sleep(700);
+    assert.strictEqual(daemon.posts.length, 1, "the keyup of the same press is dropped");
+    // a key held past the old 600 ms window still acts once (review of #2540)
+    srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    await until(() => daemon.posts.length === 2);
+    await sleep(700);
+    srv.send({ cmd: "keyup", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    await sleep(300);
+    assert.strictEqual(daemon.posts.length, 2, "a long press's keyup is dropped");
+    // a press that arrives as keyup alone (Ulanzi Studio 3.1.9) acts
+    srv.send({ cmd: "keyup", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    await until(() => daemon.posts.length === 3);
+    // and a run right after it, the same press, is dropped
+    srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    await sleep(300);
+    assert.strictEqual(daemon.posts.length, 3, "the run after a keyup of the same press is dropped");
+    await sleep(700);
     // nobody took the command: the dashboard is opened in a new tab
     daemon.delivered = false;
     srv.send({ cmd: "run", uuid: `${PFX}.status`, key: "0_1", actionid: "s" });
     const opened = await until(() => srv.texts().find((t) => t.cmd === "openurl"));
     assert.strictEqual(opened.url, `http://127.0.0.1:${daemon.port}/#/`);
     // prev with nobody to take it: an alert, no new tab
+    await sleep(700);
     srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
     await until(() => srv.texts().some((t) => t.cmd === "showAlert"));
   } catch (err) {
@@ -242,6 +284,7 @@ async function testApp(home, daemon) {
   await testWs();
   await testHost();
   testKeys();
+  testRender();
   const home = path.join(SCRATCH, "launcher-home");
   const daemon = await fakeDaemon("tok");
   try {
