@@ -163,7 +163,10 @@
       const pane = String(args.pane || "");
       const session = String(args.session || "") || sessionOf(location.hash);
       if (!pane || !session || !panes().includes(pane)) return false;
-      if (typeof openSessionPane === "function") openSessionPane(session, pane);
+      // `item` names the question or thread to land on (a QA key's oldest
+      // waiting question); openSessionPane opens the pane alone without one.
+      const item = String(args.item || "");
+      if (typeof openSessionPane === "function") openSessionPane(session, pane, item, String(args.mid || ""));
       else location.hash = `#/s/${encodeURIComponent(session)}?pane=${encodeURIComponent(pane)}`;
       return true;
     },

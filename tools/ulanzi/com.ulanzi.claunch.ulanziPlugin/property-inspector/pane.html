@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+  body { font: 13px "Segoe UI", sans-serif; color: #ddd; background: transparent; margin: 12px; }
+  label { display: block; margin-bottom: 6px; }
+  select { width: 100%; padding: 4px; }
+</style>
+</head>
+<body data-uuid="com.ulanzi.ulanzistudio.claunch.pane">
+  <label for="pane">Pane / 패널</label>
+  <!-- The dashboard's ADDRESS_PANES (web/static/app.js); test_ulanzi_plugin
+       checks that this list and keys.js PANES match it. -->
+  <select id="pane" name="pane">
+    <option value="threads">Threads / 스레드</option>
+    <option value="run">Run</option>
+    <option value="qa">QA</option>
+    <option value="plan">Plan</option>
+    <option value="wrapup">Wrapup</option>
+  </select>
+  <script src="pi.js"></script>
+</body>
+</html>

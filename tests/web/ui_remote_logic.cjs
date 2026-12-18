@@ -44,7 +44,7 @@ vm.runInContext(`
     return p[0] === "s" && p[1] ? { page: "terminal", name: p[1] } : { page: "home" };
   }
   function openSession(name) { __opened.push(name); location.hash = "#/s/" + encodeURIComponent(name); __nav(); }
-  function openSessionPane(s, pane) { __panes.push([s, pane]); }
+  function openSessionPane(s, pane, item) { __panes.push(item ? [s, pane, item] : [s, pane]); }
 `, Object.assign(ctx, {
   __sent: sent, __opened: opened, __panes: panesOpened,
   __nav: () => (listeners.hashchange || []).forEach((fn) => fn()),
@@ -94,6 +94,8 @@ assert.deepStrictEqual(rec(), { list: ["a", "c", "b", "d"], cursor: 3 });
 assert.strictEqual(U.command({ action: "open_pane", args: { pane: "threads" } }), true);
 assert.deepStrictEqual(Array.from(panesOpened[panesOpened.length - 1]), ["d", "threads"]);
 assert.strictEqual(U.command({ action: "open_pane", args: { pane: "nope" } }), false);
+assert.strictEqual(U.command({ action: "open_pane", args: { pane: "qa", session: "q1", item: "qa-1" } }), true);
+assert.deepStrictEqual(Array.from(panesOpened[panesOpened.length - 1]), ["q1", "qa", "qa-1"]);
 ctx.location.hash = "#/";
 assert.strictEqual(U.command({ action: "open_pane", args: { pane: "run" } }), false);
 assert.strictEqual(U.command({ action: "open_pane", args: { pane: "run", session: "x" } }), true);
