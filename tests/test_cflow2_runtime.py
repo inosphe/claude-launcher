@@ -7,7 +7,7 @@ import textwrap
 
 import pytest
 
-from claude_launcher.cflow2 import executors, frontend, runtime
+from claude_launcher.cflow2 import executors, frontend, ir, runtime
 from claude_launcher.cflow2.store import RunStore
 
 T0 = 1_000_000.0
@@ -490,6 +490,25 @@ body:
       y: b
       z: c
 """
+
+
+def test_a_snapshot_with_the_old_par_type_is_read_as_concurrent(tmp_path):
+    """claunch-u7zh7.2: a run snapshot saved before the rename holds type
+    "par"; loading it keeps the branches, settle and runtime entry."""
+    src = "cflow: 2\nname: t\n" + TASKS + textwrap.dedent(PAR[len(TASKS):])
+    chart = frontend.compile_text(src.replace("{settle}", "all"))
+    raw = chart.to_dict()
+    raw["nodes"]["body"]["type"] = "par"
+    loaded = ir.Chart.from_dict(raw)
+    body = loaded.node("body")
+    assert body.type == ir.T_CONCURRENT
+    assert {"body", "f", "b", "c"} <= {n.id for n in loaded.walk("body")}
+    st = runtime.start(loaded, cwd=str(tmp_path), scope="t", caps={}, now=T0)
+    assert sorted(t["label"] for t in st["tasks"]) == ["b", "c", "f"]
+    f_inst = next(t["instance"] for t in st["tasks"] if t["label"] == "f")
+    st = runtime.report(f_inst, "ok", None, cwd=str(tmp_path), scope="t", now=T0)
+    assert st["status"] == "running"
+    assert sorted(t["label"] for t in st["tasks"]) == ["b", "c"]
 
 
 def test_par_all_fails_fast_and_cancels(tmp_path):

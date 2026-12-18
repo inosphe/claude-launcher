@@ -168,6 +168,11 @@ SESSION_EXECUTORS = (EXEC_SESSION, EXEC_FORK)
 #: (a global-layer workflow, an old run) falls through to its next executor
 #: instead of failing to compile.
 REMOVED_EXECUTORS = ("headless",)
+#: Node types saved in a run's chart snapshot under an older spelling
+#: (claunch-u7zh7.2 renamed ``par`` to :data:`T_CONCURRENT`): a loaded IR
+#: reads them as the current type, so snapshots taken before the rename keep
+#: walking their children and entering their runtime branches.
+LEGACY_TYPES = {"par": T_CONCURRENT}
 
 
 def delegated(executor: Optional[List[str]]) -> bool:
@@ -510,9 +515,10 @@ class Node:
     def from_dict(cls, raw: Dict[str, Any]) -> "Node":
         common = {"id", "type", "parent", "src", "label", "executor", "needs",
                   "budget", "bind", "on"}
+        node_type = str(raw["type"])
         return cls(
             id=str(raw["id"]),
-            type=str(raw["type"]),
+            type=LEGACY_TYPES.get(node_type, node_type),
             parent=raw.get("parent"),
             src=str(raw.get("src") or ""),
             label=str(raw.get("label") or ""),
