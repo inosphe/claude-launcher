@@ -17304,6 +17304,11 @@ def _attach_keepwarm(app, info: dict, name: str) -> None:
 RAIL_FIELDS = {
     "name", "harness", "profile", "cwd", "args", "model", "effort",
     "tools", "restore", "conversation_id", "role", "parent", "borrow",
+    # The session's explicit MCP server list (claunch-lbkt6). The spawn form
+    # reads a parent row's ``mcp_servers`` off this list to seed the child's
+    # boxes; left out of the whitelist it arrived as undefined and the child
+    # was seeded from the profile default instead of the parent's choice.
+    "mcp_servers",
     # The parent a top-level row lost when its record was removed: the rail
     # draws such a row as an orphan, not a root (railOrphanOf, claunch-ikiys).
     "orphan_of",

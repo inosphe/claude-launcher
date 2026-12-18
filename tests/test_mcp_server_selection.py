@@ -180,6 +180,14 @@ def test_the_profile_listing_publishes_servers_and_exclusions(home):
     assert row["mcp_servers_excluded"] == ["varco-sound"]
 
 
+def test_the_session_listing_projection_carries_the_selection():
+    """The spawn form seeds a child's MCP boxes from the parent row in the
+    session list, which keeps only RAIL_FIELDS; an explicit selection left out
+    of that whitelist reaches the form as undefined."""
+    assert "mcp_servers" in api.RAIL_FIELDS
+    assert "mcp_servers" in api.LISTING_FIELDS
+
+
 def test_the_cli_sets_the_profile_exclusion(home, capsys):
     _claude_profile()
     rc = cli._cmd_mcp_servers(

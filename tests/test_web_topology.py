@@ -836,6 +836,7 @@ CHECKS = [
         "railscroll_check.js",
         "railquiet_check.js",
         "spawnform_check.js",
+        "mcpselect_check.js",
         "autocompact_check.js",
         "toolsearch_check.js",
         "sandboxpanel_check.js",
