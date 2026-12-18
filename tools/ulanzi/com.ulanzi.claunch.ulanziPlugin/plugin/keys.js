@@ -31,7 +31,8 @@ function figures(raw) {
     // refreshSpawnGate): both still wait on the person.
     const open = sr.requests.filter((r) => r && (r.status === "pending" || r.status === "failed"))
       .sort((a, b) => String(a.requested_at || "").localeCompare(String(b.requested_at || "")));
-    out.approvals = { count: open.length, first: open[0] ? { session: open[0].session || "" } : null };
+    out.approvals = { count: open.length,
+      first: open[0] ? { session: open[0].session || "", id: String(open[0].id || "") } : null };
   }
   const qa = raw.qaRail;
   if (qa && qa.sessions && typeof qa.sessions === "object") {
@@ -105,8 +106,12 @@ function press(action, settings, view) {
       const kind = KINDS[s.kind] ? s.kind : "approvals";
       const fig = view.figures ? view.figures[kind] : null;
       const first = fig && fig.first;
-      if (kind === "approvals" && first && first.session) {
-        return { action: "open_session", args: { session: first.session },
+      if (kind === "approvals" && first && (first.session || first.id)) {
+        // the session that asked, and the request's own gate card (a
+        // failed request's card waits for Retry / Manual / Reject)
+        return { action: first.id ? "show_gate" : "open_session",
+                 args: first.id ? { type: "spawn", rid: first.id, session: first.session }
+                                : { session: first.session },
                  fallback: `#/s/${encodeURIComponent(first.session)}` };
       }
       if (kind === "qa" && first && first.session) {

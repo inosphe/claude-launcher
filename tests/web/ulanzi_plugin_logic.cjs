@@ -187,13 +187,13 @@ function testKeys() {
   assert.strictEqual(keys.actionOf(`${PFX}.nope`), "");
   const fig = keys.figures({
     spawnRequests: { requests: [{ status: "pending", session: "b", requested_at: "2" },
-                                { status: "failed", session: "a", requested_at: "1" },
+                                { status: "failed", session: "a", requested_at: "1", id: 41 },
                                 { status: "approved", session: "z", requested_at: "0" }] },
     qaRail: { sessions: { s1: { unresolved: 1, waiting: [{ id: "q2", updated_at: "5" }] },
                           s2: { unresolved: 2, waiting: [{ id: "q1", updated_at: "3" }] } } },
     sessions: { counts: { running: 7 } },
   });
-  assert.deepStrictEqual(fig.approvals, { count: 2, first: { session: "a" } });
+  assert.deepStrictEqual(fig.approvals, { count: 2, first: { session: "a", id: "41" } });
   assert.deepStrictEqual(fig.qa, { count: 3, first: { session: "s2", item: "q1" } });
   assert.strictEqual(fig.sessions.count, 7);
   assert.deepStrictEqual(keys.figures({}), { approvals: null, qa: null, sessions: null });
@@ -208,7 +208,11 @@ function testKeys() {
   assert.strictEqual(keys.render("daemon", {}, { ...view, daemon: null }), "Daemon\noff");
   assert.deepStrictEqual(keys.press("status", { kind: "qa" }, view),
     { action: "open_pane", args: { session: "s2", pane: "qa", item: "q1" }, fallback: "#/s/s2?pane=qa&item=q1" });
+  // the approvals key opens the asking session and puts its gate card up
   assert.deepStrictEqual(keys.press("status", {}, view),
+    { action: "show_gate", args: { type: "spawn", rid: "41", session: "a" }, fallback: "#/s/a" });
+  const noId = { ...view, figures: { ...fig, approvals: { count: 1, first: { session: "a", id: "" } } } };
+  assert.deepStrictEqual(keys.press("status", {}, noId),
     { action: "open_session", args: { session: "a" }, fallback: "#/s/a" });
   assert.deepStrictEqual(keys.press("pane", { pane: "bogus" }, view),
     { action: "open_pane", args: { pane: "threads" }, fallback: "#/s/s-current-long-name?pane=threads" });

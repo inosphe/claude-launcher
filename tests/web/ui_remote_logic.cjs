@@ -48,6 +48,12 @@ vm.runInContext(`
   const __layouts = {};
   function sessLayoutFor(n) { return __layouts[n] || {}; }
   function setSessLayout(n, patch) { __layouts[n] = { ...sessLayoutFor(n), ...patch }; }
+  const __unhid = [];
+  const notices = new Map();
+  function gateUnhide(type, rid) {
+    __unhid.push([type, rid]);
+    notices.set(type + "-gate-" + rid, { node: { scrollIntoView() { __unhid.push("scrolled"); } } });
+  }
 `, Object.assign(ctx, {
   __sent: sent, __opened: opened, __panes: panesOpened,
   __nav: () => (listeners.hashchange || []).forEach((fn) => fn()),
@@ -127,6 +133,12 @@ assert.strictEqual(U.command({ action: "open_hash", args: { hash: "javascript:al
 assert.strictEqual(U.command({ action: "toString", args: {} }), false);
 assert.strictEqual(U.command({ action: "open_session", args: { session: "z" } }), true);
 assert.strictEqual(opened[opened.length - 1], "z");
+
+// show_gate opens the asking session and puts that request's card up
+assert.strictEqual(U.command({ action: "show_gate", args: { type: "spawn", rid: "41", session: "w" } }), true);
+assert.strictEqual(opened[opened.length - 1], "w");
+assert.deepStrictEqual(JSON.parse(vm.runInContext("JSON.stringify(__unhid)", ctx)), [["spawn", "41"], "scrolled"]);
+assert.strictEqual(U.command({ action: "show_gate", args: { type: "spawn" } }), false, "no request id");
 
 // a label set by the person is said again
 const before = sent.length;
