@@ -1962,17 +1962,18 @@ already *includes* the cached part, so it is the denominator on its own
 (34,688 of 36,486 reads 95.1%). A record that cannot say -- no path, or no
 input counts -- carries no ratio and the line draws nothing there; a call that
 read nothing from the cache is a measured `0%`. The rail and the card chip
-show the bare percentage to fit the column, the PTY overlay's rate pill and
-metrics show `cache 97%`, and the tooltip gives the share beside both token
+show the bare percentage to fit the column, the PTY overlay's metrics show
+`cache 97%`, and the tooltip gives the share beside both token
 counts and the share over the whole window.
 
 The overlay over the terminal is two stacked areas now: what is running right
 now on top (the live state and its thirty-second chart), and how the last
 finished call went underneath (model, its rate and age, then that call's
 latency with the window's mean and the cache share). The divider between them
-is drawn only when both are on screen. A separate stacked glance block inside
-the overlay carries the rate and state pills that used to sit in the session
-header (claunch-nj8xk), so the header keeps its room.
+is drawn only when both are on screen. The rate and state the session header
+used to show live in these areas (claunch-nj8xk), so the header keeps its
+room and the overlay shows the reading once; an idle session draws its lone
+state word as a muted pill in the overlay's own style (claunch-nj8xk.1).
 
 At the foot of the overlay, under the last block, it draws one token timeline
 (claunch-0af4e): the context size of each request, as stacked areas of write,
@@ -2027,7 +2028,7 @@ returns it to the small view (claunch-a27zc).
 
 A call that failed is drawn where the rate would be (claunch-waakh.1): a
 non-2xx last call shows the upstream's own HTTP status (`HTTP 429`) in the rail
-line, the card chip, the overlay and its glance block, and the tooltip, in an alarm
+line, the card chip, the overlay and the tooltip, in an alarm
 colour, and keeps showing it while the retry is already in flight — Claude Code
 shows the session only the harness's "API error", so this reading is where the
 cause stays readable. A backend that answers 200 and then ends the body with an
@@ -2072,8 +2073,8 @@ alone hides. `claunch tps` prints a `live now` section with the call counts
 per shim and per session.
 
 The dashboard does not draw those other sessions (claunch-waakh). A session's
-rail line, card chip, terminal overlay (including its glance block) and
-tooltip carry that session's own reading only — the rail and badge used to append the shim's
+rail line, card chip, terminal overlay and tooltip carry that session's own
+reading only — the rail and badge used to append the shim's
 `×3 (1+2) Σ≈120 avg≈40`, which grew as wide as the number of peers on the
 shim. Its subagent calls are already inside those figures: they run under the
 same session name, so the shim records them against the session. A session

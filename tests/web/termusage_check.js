@@ -129,16 +129,12 @@ const anthropic = {
         overlay.title,
         "nc usage\n5h 2.0% (resets in 2h16m)\n7d 98.0% (resets in 88h56m) [allowed_warning]");
 
-  // Under the throughput and its glance when there is one.
+  // Under the throughput when there is one.
   s.tps = { tps: 41.3, counted: true, model: "claude-opus", age_s: 3 };
   ctx.render();
   check("with a throughput reading the usage is the last area",
         overlay.kids.map((k) => k.className),
-        ["term-tps-rate", "term-tps-glance", "term-usage"]);
-  check("the overlay's glance carries the rate pill",
-        overlay.kids.find((k) => k.className === "term-tps-glance").kids
-          .map((k) => [k.className, k.textContent]),
-        [["term-tps-glance-rate", "41.3 tok/s"]]);
+        ["term-tps-rate", "term-usage"]);
 
   // One read per selector per TTL; a second session of the profile shares it.
   ctx.line({ name: "s2", profile: "nc", harness: "claude" });
