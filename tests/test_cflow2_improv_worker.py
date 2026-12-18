@@ -1643,7 +1643,7 @@ def test_rules_and_master_merge_invariant():
 
 MODE = "$result['branch-setup'].value.mode"
 
-def _procedure_run(tmp_path, monkeypatch, body, values):
+def _procedure_run(tmp_path, monkeypatch, body, values, data=None):
     """A run of the real definition with ``body`` replaced and ``values``
     applied as start inputs."""
     import json
@@ -1653,6 +1653,8 @@ def _procedure_run(tmp_path, monkeypatch, body, values):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     doc = _tracked_yaml(V2)
     doc["body"] = body
+    if data:
+        doc.setdefault("data", {}).update(data)
     doc.pop("spec", None)
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                   resolve_include=layers.resolver())
@@ -1661,13 +1663,10 @@ def _procedure_run(tmp_path, monkeypatch, body, values):
     return runtime.start(chart, caps={}, **kw), kw
 
 
-def _branch_setup(st, kw, mode):
-    from claude_launcher.cflow2 import runtime
-
-    [task] = [t for t in st["tasks"] if t["label"] == "branch-setup"]
-    value = {"branch": "master" if mode == "main" else "s-x", "base": "master",
-             "base_hash": "0" * 40, "shared": False, "mode": mode}
-    return runtime.report(task["instance"], "ok", value, **kw)
+def _branch_path(mode):
+    """The path node result a branch-setup engine task reads (claunch-u7zh7)."""
+    return {"branch": "master" if mode == "main" else "s-x", "base": "master",
+            "base_hash": "0" * 40, "shared": False, "mode": mode}
 
 
 def test_allow_work_on_main_is_a_user_input_read_by_the_branch_nodes():
@@ -1763,8 +1762,8 @@ def test_land_skips_to_landed_with_the_master_commit_when_working_on_main(tmp_pa
 
     body = [{"try": ["branch-setup", {"call": "land"}],
              "catch": {"landed": ["wrapup"]}}]
-    st, kw = _procedure_run(tmp_path, monkeypatch, body, {"allow_work_on_main": True})
-    st = _branch_setup(st, kw, "main")
+    st, kw = _procedure_run(tmp_path, monkeypatch, body, {"allow_work_on_main": True},
+                            data={"branch_setup_path": _branch_path("main")})
     [task] = st["tasks"]
     assert task["label"] == "main-landed"
     st = runtime.report(task["instance"], "ok", {"tip": "abc123", "commits": ["abc123"]}, **kw)
@@ -1803,11 +1802,11 @@ def test_land_is_unchanged_when_the_input_is_off(tmp_path, monkeypatch):
     (False, "main", True)])
 def test_land_follows_the_mode_branch_setup_recorded(tmp_path, monkeypatch, flag, mode, skips):
     body = [{"try": ["branch-setup", {"call": "land"}], "catch": {"landed": ["wrapup"]}}]
-    st, kw = _procedure_run(tmp_path, monkeypatch, body, {"allow_work_on_main": not flag})
+    st, kw = _procedure_run(tmp_path, monkeypatch, body, {"allow_work_on_main": not flag},
+                            data={"branch_setup_path": _branch_path(mode)})
     from claude_launcher.cflow2 import runtime
 
     runtime.set_input("allow_work_on_main", flag, caller=runtime.CALLER_USER, **kw)
-    st = _branch_setup(st, kw, mode)
     if skips:
         assert [t["label"] for t in st["tasks"]] == ["main-landed"]
     else:
@@ -1822,8 +1821,8 @@ def test_a_stack_only_land_ignores_the_mode_a_past_round_left(tmp_path, monkeypa
     cut is next (review CHANGES REQUESTED @ ea06fa49)."""
     body = [{"try": ["branch-setup", {"call": "land", "with": {"mode": "stack-only"}}],
              "catch": {"landed": ["wrapup"]}}]
-    st, kw = _procedure_run(tmp_path, monkeypatch, body, {"allow_work_on_main": True})
-    st = _branch_setup(st, kw, "main")
+    st, kw = _procedure_run(tmp_path, monkeypatch, body, {"allow_work_on_main": True},
+                            data={"branch_setup_path": _branch_path("main")})
     labels = [t["label"] for t in st["tasks"]]
     assert "main-landed" not in labels
     assert labels == ["stack-cut"]
@@ -6190,20 +6189,23 @@ def test_the_land_only_round_carries_its_covered_branches_to_the_wrapup(tmp_path
     ``result['branch-setup'].value.covers`` in the wrapup prompt (``:7000``),
     so every node between the plan and the wrapup has to carry the field.
 
-    Held at three levels: the returns declare it (the schema is what a report
-    is checked against), the setup prompt names both sources and the tie-break,
-    and the value the wrapup sentence references renders to the list the plan
-    reported. The settlement itself is an agent sentence, not a gate -- that
-    limit is on the issue (claunch-jsnxt)."""
+    claunch-u7zh7 made branch-setup an engine task: the value map computes
+    ``covers`` from ``result['branch-plan'].value.covers`` rather than the
+    agent copying it from the setup prompt. Held at three levels: the returns
+    declare it (the schema is what a report is checked against), the engine
+    task's value names the plan's list, and the value the wrapup sentence
+    references renders to the list the plan reported. The settlement itself
+    is an agent sentence, not a gate -- that limit is on the issue
+    (claunch-jsnxt)."""
     from claude_launcher.cflow2 import runtime
 
     doc = _tracked_yaml(V2)
     for name in ("branch-plan", "branch-setup", "branch-reuse",
                  "branch-in-place", "worktree-create"):
         assert "covers" in doc["nodes"][name]["returns"]["ok"], name
-    setup_prompt = " ".join(doc["nodes"]["branch-setup"]["prompt"].split())
-    assert "result['branch-plan'].value.covers" in setup_prompt
-    assert "경로 노드의 값" in setup_prompt  # the tie-break is written down
+    setup = doc["nodes"]["branch-setup"]
+    assert setup["executor"] == ["engine"]
+    assert setup["value"]["covers"] == "$result['branch-plan'].value.covers"
     wrapup = " ".join(doc["nodes"]["wrapup"]["prompt"].split())
     assert "${result['branch-setup'].value.covers}" in wrapup
 
@@ -6220,22 +6222,28 @@ def test_the_land_only_round_carries_its_covered_branches_to_the_wrapup(tmp_path
     assert rendered == '["s1-a", "s1-b"]'
 
 
-def test_the_plan_covers_reaches_the_wrapup_when_the_path_node_reports_none():
-    """claunch-jsnxt, review CHANGES REQUESTED @ c9324cefa: holding the schema
-    alone is not the contract. A land-only round takes ``branch-reuse`` (it
-    creates no branch), and the earlier test filled ``branch-setup``'s value by
-    hand -- so the node-to-node stretch was green while empty. Here the path
-    node reports no ``covers``, which is the normal land-only path, and the
-    value must still reach the wrapup sentence.
+def test_the_plan_covers_reaches_the_wrapup_when_the_path_node_reports_none(
+    tmp_path, monkeypatch,
+):
+    """claunch-jsnxt, review CHANGES REQUESTED @ c9324cefa, and claunch-u7zh7:
+    holding the schema alone is not the contract. A land-only round takes
+    ``branch-reuse`` (it creates no branch), and the earlier test filled
+    ``branch-setup``'s value by hand -- so the node-to-node stretch was green
+    while empty. Here the path node reports no ``covers``, which is the normal
+    land-only path, and the engine task branch-setup still fills it from the
+    plan.
 
-    The setup prompt interpolates ``branch-plan``'s list, so the agent reading
-    it sees the values it must carry; the same list then survives
-    ``fill_optional`` and renders in the wrapup sentence. The settlement is
-    still an agent sentence (the issue records that limit), but it is now
-    executable from the input the plan alone supplies."""
-    from claude_launcher.cflow2 import runtime
+    A real mini-run feeds branch-plan's list through branch-reuse (which
+    reports no covers), lets the engine branch-setup compute its value, and
+    reads the list in the next task's prompt; the same list then survives
+    ``fill_optional`` and renders in the wrapup sentence."""
+    import json
 
+    from claude_launcher.cflow2 import frontend, runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     doc = _tracked_yaml(V2)
+    doc.pop("spec", None)
     covered = ["s1-a", "s1-b"]
     plan_value = {"path": "branch-reuse", "mode": "reuse", "branch": "s1-b",
                   "base": "master", "base_hash": "0" * 40,
@@ -6245,17 +6253,34 @@ def test_the_plan_covers_reaches_the_wrapup_when_the_path_node_reports_none():
     path_without = {"branch": "s1-b", "base": "master", "base_hash": "0" * 40,
                     "worktree": "/w", "shared": False, "mode": "reuse"}
 
-    # 1) the fallback is a rendered expression, not a backtick literal: the
-    #    setup prompt the agent reads already carries the plan's list
-    setup_prompt = doc["nodes"]["branch-setup"]["prompt"]
-    rendered_setup = runtime.render(
-        setup_prompt,
-        {"data": {"branch_setup_path": path_without},
-         "result": {"branch-plan": {"value": plan_value}}})
-    assert '["s1-a", "s1-b"]' in rendered_setup
-    # and the tie-break says the path node's non-empty value wins
-    flat = " ".join(setup_prompt.split())
-    assert "이긴다" in flat
+    # 1) the engine task takes covers from the plan, whatever the path node
+    #    reported: a mini-run of the real nodes with a probe as the reader
+    doc["body"] = [
+        "branch-plan",
+        {"cond": [{"if": "$result['branch-plan'].value.path == 'branch-reuse'",
+                   "then": [{"seq": ["branch-reuse"], "bind": "branch_setup_path"}]}]},
+        "branch-setup",
+        "covers-probe",
+    ]
+    doc["nodes"]["covers-probe"] = {
+        "prompt": "covered=${result['branch-setup'].value.covers}",
+        "returns": {"ok": {}},
+    }
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(tmp_path), "scope": "covers", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+    [task] = st["tasks"]
+    assert task["label"] == "branch-plan"
+    st = runtime.report(task["instance"], "ok", plan_value, **kw)
+    [task] = st["tasks"]
+    assert task["label"] == "branch-reuse"
+    st = runtime.report(task["instance"], "ok", path_without, **kw)
+    [task] = st["tasks"]
+    assert task["label"] == "covers-probe"
+    assert '["s1-a", "s1-b"]' in task["prompt"]
+    setup_value = st["result"]["branch-setup"]["value"]
+    assert setup_value["branch"] == "s1-b" and setup_value["mode"] == "reuse"
 
     # 2) three path nodes say they must report the list, prompt and done_when --
     #    the rule "a workflow prose fix reaches done_when" points here
@@ -6266,9 +6291,8 @@ def test_the_plan_covers_reaches_the_wrapup_when_the_path_node_reports_none():
         assert "covers" in done, name
 
     # 3) the value the plan alone supplies survives to the wrapup sentence:
-    #    branch-setup reports it as the fallback told it to, fill_optional keeps
-    #    it, and the wrapup interpolates the list rather than the raw token
-    setup_value = dict(path_without, covers=covered)
+    #    fill_optional keeps it, and the wrapup interpolates the list rather
+    #    than the raw token
     filled = runtime.fill_optional({"ok": doc["nodes"]["branch-setup"]["returns"]["ok"]},
                                    "ok", setup_value)
     assert filled["covers"] == covered
@@ -8091,8 +8115,8 @@ def _work_setup_location_cond():
 
 def test_round_without_selected_location_passes_the_location_cond(tmp_path, monkeypatch):
     body = ["branch-setup", _work_setup_location_cond(), "wrapup"]
-    st, kw = _procedure_run(tmp_path, monkeypatch, body, {})
-    st = _branch_setup(st, kw, "new")
+    st, kw = _procedure_run(tmp_path, monkeypatch, body, {},
+                            data={"branch_setup_path": _branch_path("new")})
     # workspace_move.worktree is null: the cond passes on, the round goes on
     assert [t["label"] for t in st["tasks"]] == ["wrapup"]
     assert st["status"] == "running"
@@ -8568,6 +8592,98 @@ def test_an_engine_task_may_not_hand_work_to_somebody_else():
     with pytest.raises(frontend.FrontendError) as err:
         compile_text(doc)
     assert "executor 'engine'" in str(err.value)
+
+
+def test_an_engine_task_value_builds_its_result_from_data(tmp_path, monkeypatch):
+    """claunch-u7zh7: ``value:`` on an engine task gives the engine-computed
+    result the shape the downstream already reads (``result['<node>'].value``
+    and ``bind``) -- expressions over data bound by ``do:`` at enter and over
+    earlier results. Without this an engine task ends with value None."""
+    import sys
+
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    d = tmp_path / "run"
+    d.mkdir()
+    script = d / "v.py"
+    script.write_text('print(\'{"word": "hi"}\')\n', encoding="utf-8")
+    doc = {
+        "cflow": 2, "name": "engine-value",
+        "data": {"seed": {"n": 7}},
+        "nodes": {
+            "first": {"prompt": "first", "returns": {"ok": {"word": "str"}}},
+            "join": {
+                "title": "join", "executor": ["engine"], "effects": ["process.run"],
+                "do": [{"run": {"cmd": [f"'{Path(sys.executable).as_posix()}'",
+                                        f"'{script.as_posix()}'"],
+                                 "into": "v", "parse": "json"}, "at": "enter"}],
+                "returns": {"ok": {"word": "str", "from_first": "str", "n": "int"}},
+                "value": {"word": "$data.v.value.word",
+                          "from_first": "$result['first'].value.word",
+                          "n": "$data.seed.n"},
+            },
+            "after": {"prompt": "word=${result['join'].value.word} "
+                                "n=${result['join'].value.n} joined=${data.joined.word}"},
+        },
+        "body": ["first", {"seq": ["join"], "bind": "joined"}, "after"],
+    }
+    chart = frontend.compile_text(json.dumps(doc), resolve_include=layers.resolver())
+    kw = {"cwd": str(d), "scope": "ev", "now": 1.0}
+    runtime.start(chart, caps={}, **kw)
+    [task] = runtime.status(**kw)["tasks"]
+    assert task["label"] == "first"
+    st = runtime.report(task["instance"], "ok", {"word": "hello"}, **kw)
+    expected = {"word": "hi", "from_first": "hello", "n": 7}
+    assert [t["label"] for t in st["tasks"]] == ["after"]
+    assert st["result"]["join"] == {"outcome": "ok", "value": expected}
+    assert st["data"]["joined"] == expected
+    assert "word=hi n=7 joined=hi" in st["tasks"][0]["prompt"]
+
+
+def test_an_engine_task_value_is_checked_against_returns(tmp_path, monkeypatch):
+    """A value that does not fit the declared ``returns`` fails the node the
+    way a failing enter step does, and the try/catch around it catches fail."""
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    d = tmp_path / "run"
+    d.mkdir()
+    doc = {
+        "cflow": 2, "name": "engine-value-bad",
+        "nodes": {
+            "bad": {"title": "bad", "executor": ["engine"],
+                    "returns": {"ok": {"n": "int"}},
+                    "value": {"n": "not an int"}},
+            "after": {"prompt": "after"},
+        },
+        "body": [{"try": ["bad"], "catch": {"fail": ["after"]}}],
+    }
+    chart = frontend.compile_text(json.dumps(doc), resolve_include=layers.resolver())
+    kw = {"cwd": str(d), "scope": "evb", "now": 1.0}
+    runtime.start(chart, caps={}, **kw)
+    st = runtime.status(**kw)
+    assert [t["label"] for t in st["tasks"]] == ["after"], st
+    res = st["result"]["bad"]
+    assert res["outcome"] == "fail" and "refused" in res["value"]["reason"]
+    assert "must be int" in res["value"]["reason"]
+
+
+def test_value_is_refused_for_a_task_the_agent_reports():
+    """Only an engine task's result is built by the engine; an agent task's
+    value is its report."""
+    doc = textwrap.dedent('''
+        cflow: 2
+        name: t
+        body: [a]
+        nodes:
+          a:
+            prompt: a
+            value: {x: "'v'"}
+    ''')
+    with pytest.raises(frontend.FrontendError) as err:
+        compile_text(doc)
+    assert "'value' is for an engine task" in str(err.value)
 
 
 # -- claunch-5l7mj: retry option and the recheck before a person ------------

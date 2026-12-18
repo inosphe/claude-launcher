@@ -1456,9 +1456,30 @@ def _en_task(r: Run, iid: str, node: ir.Node) -> None:
         # claunch-vrlus.1: the engine already ran the node's enter steps
         # (``do:`` at enter, above in _enter_body) and nobody is asked to
         # report -- the node is finished here, with what its steps bound.
+        # claunch-u7zh7: ``value:`` builds the result from expressions over
+        # what the steps bound (data) and earlier results; without it the
+        # result value stays None as before.
+        value = None
+        spec = node.get("value")
+        if spec is not None:
+            try:
+                value = _values(r, iid, spec)
+            except expr_mod.ExprError as exc:
+                _complete(r, iid, ir.OUTCOME_FAIL,
+                          {"reason": f"value of {node.label or node.id}: {exc}"})
+                return
+            problems = validate_result(
+                returns_of(node), ir.OUTCOME_OK, value,
+                qtypes=(r.chart.meta or {}).get("question_types"),
+                params=r.env(iid).get("params"))
+            if problems:
+                _complete(r, iid, ir.OUTCOME_FAIL,
+                          {"reason": f"value of {node.label or node.id} refused: "
+                                     + "; ".join(problems)})
+                return
         r.emit("engine_done", node=node.id, instance=iid,
                label=shown_label(r.chart, node))
-        _complete(r, iid, ir.OUTCOME_OK, None)
+        _complete(r, iid, ir.OUTCOME_OK, value)
         return
     r.inst[iid]["await"] = AW_TASK
 

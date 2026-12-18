@@ -346,6 +346,10 @@ TASK_KEYS = (
     "title", "prompt", "done_when", "verify", "ask", "executor", "needs",
     "returns", "effects", "paths", "budget", "rules", "strict_budget",
     "do", "triggers", "restart", "force_target", "session_workflow", "session_inputs",
+    # an engine task's result value, built from expressions over data/result
+    # (claunch-u7zh7): the engine finishes the task with this object instead
+    # of an agent's report
+    "value",
     "routing_slot", "calls",
     "sims",
     # the task may run a forkable callee in a quick-fork (docs 2.12.2)
@@ -1243,6 +1247,13 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
             if raw.get(key) is not None:
                 raise ctx.err(tfile, tline, f"task {name!r}: '{key}' needs somebody "
                               f"to run the task, and executor 'engine' finishes it here")
+    value_spec = None
+    if raw.get("value") is not None:
+        vline = _key_line(raw, "value", tline)
+        if ir.EXEC_ENGINE not in executor:
+            raise ctx.err(tfile, vline, f"task {name!r}: 'value' is for an engine task "
+                          f"(executor: [engine]); an agent task's value comes from its report")
+        value_spec = _values(ctx, tfile, raw["value"], f"task {name!r} value", vline)
     session_workflow = _session_workflow(ctx, tfile, name, raw, executor, tline)
     session_inputs = _session_inputs(ctx, tfile, name, raw, session_workflow, tline)
     routing_slot = _routing_slot(ctx, tfile, name, raw, executor, tline)
@@ -1274,6 +1285,8 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
     requires = _requires(ctx, tfile, raw, f"task {name!r}", tline)
     if requires is not None:
         node.props["requires"] = requires
+    if value_spec is not None:
+        node.props["value"] = value_spec
     if session_workflow:
         node.props["session_workflow"] = session_workflow
     if session_inputs:

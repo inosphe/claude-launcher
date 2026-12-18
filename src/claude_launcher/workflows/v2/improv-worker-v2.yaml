@@ -2144,20 +2144,32 @@ nodes:
 
   workspace-restore:
     title: 세션 작업 위치 복원
-    prompt: |
-      런 저장 위치에서 `claunch workspace location`을 실행하고 JSON 객체를
-      그대로 보고한다. 보고값은 일곱 키(worktree, repository, branch, base,
-      base_hash, board_cwd, run_cwd)를 모두 가진 객체다. 저장된 작업 위치가
-      없으면 일곱 키 모두 null인 객체를 보고한다 — `{}`로 줄이지 않는다.
-      명령이 실패하면 원인을 확인해 고칠 수 있으면 고치고 다시 실행한 뒤 보고한다.
-      고칠 수 없으면 fail로 보고한다 — 이 단계와 다음 검증은 한 쌍으로 최대 3회
-      다시 돌고(workspace-restore-attempts), 세 번 모두 실패하면 회차를 정산으로
-      보내지 않고 질문이 선다. 다음 검증(`claunch workspace verify-location`)은
-      보고값과 세션 기록을 비교하며, 보고에서 빠진 키는 null로 읽는다.
+    # claunch-u7zh7: 기계적 명령 하나(`claunch workspace location`)를 실행해
+    # 결과를 보고하는 일이므로 에이전트 턴을 쓰지 않고 엔진이 실행 주체로 돈다.
+    # 명령이 실패하면 노드가 fail로 끝나고 호출부(workspace-restore-attempts)의
+    # 재시도·질문 루프가 그대로 받는다. 결과 값은 `value:`가 일곱 키 객체로
+    # 조립해 result['workspace-restore'].value와 bind: workspace_restore에
+    # 지금과 같은 모양으로 흘러가고, 다음 검증(`verify-location --data
+    # workspace_restore`)도 그 값을 그대로 읽는다.
+    executor: [engine]
+    effects: [fs.read, process.run]
+    do:
+      - run:
+          cmd: ["'claunch'", "'workspace'", "'location'"]
+          into: workspace_location_raw
+          parse: json
+        at: enter
     returns:
       ok: {worktree: "str?", repository: "str?", branch: "str?", base: "str?",
            base_hash: "str?", board_cwd: "str?", run_cwd: "str?"}
-    effects: [fs.read]
+    value:
+      worktree: "$data.workspace_location_raw.value.worktree"
+      repository: "$data.workspace_location_raw.value.repository"
+      branch: "$data.workspace_location_raw.value.branch"
+      base: "$data.workspace_location_raw.value.base"
+      base_hash: "$data.workspace_location_raw.value.base_hash"
+      board_cwd: "$data.workspace_location_raw.value.board_cwd"
+      run_cwd: "$data.workspace_location_raw.value.run_cwd"
 
   workspace-restore-check:
     title: 복원한 작업 위치 검증
@@ -2562,45 +2574,28 @@ nodes:
 
   branch-setup:
     title: 작업 브랜치 준비 (경로 결과 합류)
-    prompt: |
-      branch-plan이 판정하고 경로 노드가 실행한 결과를 합쳐 이 회차의 작업
-      브랜치 보고를 만든다. 판정과 실행은 앞 노드들이 끝냈다 — 여기서
-      브랜치를 만들거나 체크아웃을 옮기지 않는다.
-
-      · 고른 경로: ${result['branch-plan'].value.path}
-      · 경로 노드의 결과: ${data.branch_setup_path}
-
-      경로 노드의 결과에서 브랜치(branch), 기준(base), 기준 해시(base_hash),
-      워크트리 경로(worktree), 공유 판정(shared), mode를 그대로 옮긴다.
-      값이 비어 있거나 이상하면 지어내지 않고 fail로 보고한다.
-      결과 대기 항목의 목록(covers, claunch-jsnxt)도 옮긴다. 이 값은
-      branch-plan이 판정한 목록이 정본이고, 그것이 아래 식으로 이미 렌더된
-      프롬프트에 실려 있다:
-      · branch-plan의 covers: ${result['branch-plan'].value.covers}
-      아래 줄이 `${...}` 꼴 그대로 보이면 branch-plan이 이 회차에 covers를
-      싣지 않은 것이다(land-only가 아닌 회차다). 그때는 목록이 없는 회차이므로
-      그 문자열을 `covers`에 옮기지 말고 **칸을 비우거나 빈 목록 `[]`으로**
-      보고한다 — 문자열을 옮기면 반환값 검사가 `must be list`로 거절한다.
-      경로 노드의 결과에 그 칸이 있고 비어 있지 않으면 그 값이 이긴다 —
-      경로 노드는 지금 실행된 결과이고, branch-plan은 그 판정이다. 경로
-      노드의 값이 비었거나 칸이 없으면(land-only 회차의 branch-reuse가 그
-      정상 경로다) 위의 branch-plan 값을 그대로 보고한다. 이 목록이 없으면
-      land-only 회차가 착지한 뒤 wrapup이 초록 항목을 landed로 정산하지 못한다
-      (wrapup 프롬프트의 「결과 대기 항목을 착지시킨 land-only 회차」 절).
-      시작 입력 allow_work_on_main은 이미 branch-plan이 mode=main으로
-      반영했다.
-    done_when: |
-      이 회차가 작업 위치로 삼은 브랜치가 정해졌고, 보고에 브랜치·재사용
-      여부와 근거·기준 해시·작업 위치·공유 판정·mode가 있다. 공유 체크아웃에서
-      새로 팠으면 새 워크트리 경로가, 재사용했으면 그 브랜치의 기존 커밋을
-      덮어쓰지 않았다는 근거가 함께 있다. land-only 회차면 보고의 `covers`에
-      이 회차가 함께 싣는 결과 대기 항목의 branch 목록이 있다(빈 목록이면
-      싣는 항목이 없는 회차다 — 그 사실이 보고에 있다).
+    # claunch-u7zh7: branch-plan이 판정하고 경로 노드가 실행한 결과를 합쳐
+    # 보고하는 relay다. 에이전트 턴을 쓰지 않고 엔진이 값으로 합친다.
+    # 값의 정본은 경로 노드 결과(`data.branch_setup_path`)와 branch-plan의
+    # covers다(claunch-jsnxt). `$result['branch-plan'].value.covers`는
+    # land-only가 아닌 회차에서 null로 평가되고, 필드 타입이 "list?"라
+    # 반환값 검사에 통과한다. 식 문법에 조건 선택이 없어 경로 노드와
+    # branch-plan의 covers가 다를 때의 tie-break는 정본인 branch-plan 값을
+    # 쓴다(두 노드는 같은 목록을 받아 보고하므로 정상 경로에서 같다).
+    executor: [engine]
     returns:
       # covers: 결과 대기 항목의 branch 목록(claunch-jsnxt). wrapup이 이
       # 값을 읽어 land-only 회차가 착지시킨 초록 항목을 landed로 정산한다.
       ok: {branch: str, base: str, base_hash: str, worktree: "str?", shared: bool,
            mode: "str?", covers: "list?"}
+    value:
+      branch: "$data.branch_setup_path.branch"
+      base: "$data.branch_setup_path.base"
+      base_hash: "$data.branch_setup_path.base_hash"
+      worktree: "$data.branch_setup_path.worktree"
+      shared: "$data.branch_setup_path.shared"
+      mode: "$data.branch_setup_path.mode"
+      covers: "$result['branch-plan'].value.covers"
     effects: [fs.read]
 
   # branch-setup이 mode=main을 기록한 회차의 착지 대체(claunch-cetzf.2). land

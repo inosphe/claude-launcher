@@ -5329,6 +5329,36 @@ pending-verdict:
 `test_an_engine_task_runs_its_steps_and_finishes_without_a_report`와
 `test_a_task_node_with_do_run_still_waits_for_the_agent`가 두 성질을 각각 잰다).
 
+**엔진 태스크의 결과 값(`value:`, claunch-u7zh7).** `executor: [engine]`인 태스크는
+`value:` 맵으로 결과 값을 만든다. 값은 `with:`와 같은 식 맵(`{필드: "EXPR"}`,
+`{필드: {expr: "EXPR"}}`, `{필드: {lit: V}}` 꼴)이고,
+enter 스텝이 끝난 뒤(`do: run`·`do: set`이 남긴 `data`를 읽을 수 있는 시점) 평가해
+`returns`의 `ok` 스키마로 검사한 다음 `ok` 결과의 `value`로 기록한다. 그래서
+하류의 `result['<노드>'].value.*`와 `bind:`가 에이전트 태스크의 보고와 같은 모양으로
+동작한다. `value:`를 생략하면 결과 값은 종전처럼 `null`이다. `executor`에 `engine`이
+없는 태스크에 `value:`를 쓰면 컴파일 오류다(에이전트 태스크의 값은 보고가 정한다).
+평가 오류나 `returns` 검사 실패는 노드를 `fail`로 끝낸다(`{"reason": ...}`).
+
+```yaml
+branch-setup:
+  executor: [engine]
+  returns: {ok: {branch: str, base: str, base_hash: str, worktree: "str?", shared: bool,
+                 mode: "str?", covers: "list?"}}
+  value:
+    branch: "$data.branch_setup_path.branch"
+    base: "$data.branch_setup_path.base"
+    base_hash: "$data.branch_setup_path.base_hash"
+    worktree: "$data.branch_setup_path.worktree"
+    shared: "$data.branch_setup_path.shared"
+    mode: "$data.branch_setup_path.mode"
+    covers: "$result['branch-plan'].value.covers"
+```
+
+`value:`의 식은 기존 식 문법(2.4)을 그대로 쓴다. 식 문법에 조건 선택이 없으므로
+두 출처 가운데 하나를 고르는 값은 미리 정해진 정본 하나를 식으로 읽는다
+(`branch-setup`의 `covers`가 그 예다 — `branch-plan`의 목록이 정본이고, 없으면
+`null`로 평가되어 `"list?"` 필드에 통과한다).
+
 **반환값 수집.**
 
 | 조건 | 경로 |
