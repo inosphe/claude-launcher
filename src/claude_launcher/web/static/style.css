@@ -15220,6 +15220,12 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .fl-prun { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--fl-border); }
 .fl-prun.fl-decision { border-left: 3px solid var(--fl-bad); padding-left: 8px; }
 .fl-decision-link { color: var(--fl-accent); }
+/* claunch-qssy1.3: a waiting scope in the 결정 대기 banner -- its id, the
+   link that opens its decision and the button that reaches its row. */
+.fl-st-wait { white-space: nowrap; }
+.fl-st-wait .fl-decision-link { margin-left: 4px; }
+.fl-st-goto { margin-left: 6px; padding: 1px 8px; border-radius: 6px; font: inherit; font-weight: 500;
+  font-size: 0.9em; cursor: pointer; color: var(--fl-text); background: transparent; border: 1px solid var(--fl-border); }
 .fl-st-session { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; padding: 4px 0; }
 
 .fl-scope-note td { padding-top: 0; border-top: none; }

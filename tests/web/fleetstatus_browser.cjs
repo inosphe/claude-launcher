@@ -4,14 +4,17 @@
    milestone fleet like R2 (sz-371.1 waiting on a gds6 decision):
      1. the launch record list draws and the first record's status opens:
         the scope table marks sz-371.1 결정 대기 with its worker and branch,
-        the banner names it, the per-worker assignments show;
+        the banner names it with a link that opens its decision (the design
+        run's delivery screen, claunch-qssy1.3) and a 「행으로」 button that
+        scrolls to its row, the per-worker assignments show;
      2. the planner panel shows the design run, stage and question count,
         emphasises the decision and links the delivery screen at the public
         (relay) address -- set FLEETSTATUS_NO_DECISION=1 to turn the
         fixture's decision off and watch this step go red;
      3. a second record whose planner is unreachable shows 닿지 않음 in the
         panel while the scope table, sessions and actions still draw; a
-        planner with no public address says 공개 주소 미설정 and gives no link;
+        planner with no public address says 공개 주소 미설정 and gives no link,
+        in the panel and in the banner;
      4. an action asks for a confirmation: a cancelled one posts nothing, an
         accepted one posts to the action route; an action whose task is
         closed is a disabled button with its reason;
@@ -155,6 +158,17 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(await page.evaluate(() => window.__opened), [["s7333", "th-613e9f"]]);
     assert.equal(await labelled("범위 sz-371.1 보류와 스레드").count(), 0, "nothing to note on an unheld scope with no thread");
     assert.match(await view.locator(".fl-st-alert").innerText(), /결정 대기 1건 — sz-371\.1/);
+    // claunch-qssy1.3: the banner opens the decision and reaches the row
+    const open = labelled("범위 sz-371.1 결정 열기");
+    assert.equal(await open.getAttribute("href"), LINK, "the banner reuses the design run's link");
+    assert.equal(await open.getAttribute("target"), "_blank");
+    await labelled("범위 sz-371.1 행으로").click();
+    await page.waitForFunction(() => {
+      const tr = document.querySelector('#fleet-view tr[data-scope="sz-371.1"]');
+      if (!tr) return false;
+      const r = tr.getBoundingClientRect();
+      return r.top >= 0 && r.bottom <= window.innerHeight;
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.match(await labelled("범위 현황").innerText(), /배정: s7333-a → sz-371\.1/);
     assert.match(await labelled("세션 s7333-a").innerText(), /gds6 설계 시작·대기/);
 
@@ -199,6 +213,9 @@ const server = http.createServer((req, res) => {
     const nopub = labelled("설계 sz-371.1");
     assert.equal(await nopub.locator("a").count(), 0, "no link without a public address");
     assert.match(await nopub.innerText(), /결정 대기.*공개 주소 미설정/s);
+    const nopubWait = labelled("결정 대기 sz-371.1");
+    assert.equal(await nopubWait.locator("a").count(), 0, "no banner link without a public address");
+    assert.match(await nopubWait.innerText(), /공개 주소 미설정/);
 
     // 5. nothing left the fixture; the only write was the accepted action
     assert.deepEqual(foreign, [], "no request outside the daemon");

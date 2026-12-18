@@ -1584,7 +1584,18 @@ globalThis.FleetPage = (() => {
   /* `me`: the worker session the table is drawn for (the session's Fleet
      pane on a worker, claunch-zjbjs). The scopes milestone.state assigns it
      go first, marked, under a line that names them. */
-  function scopeTable(ms, me = "") {
+  /* claunch-qssy1.3: where a waiting scope's decision opens. The scope's
+     DECISION WAIT comment names the decision card itself (decision_url, an
+     http(s) address only -- it comes from a board comment); else the
+     planner panel's design run row (the frame's delivery screen, r.link);
+     else the scope row's gds6 frame; else nothing (no public address). */
+  function decisionLink(r, pl) {
+    if (/^https?:\/\//.test(r.decision_url || "")) return r.decision_url;
+    const run = ((pl && pl.runs) || []).find(x => x.scope === r.id && x.link);
+    return (run && run.link) || r.frame_link || "";
+  }
+
+  function scopeTable(ms, me = "", pl = null) {
     const box = node("section", "fl-st-block");
     box.setAttribute("aria-label", "범위 현황");
     box.appendChild(node("h3", "fl-step", "범위 현황"));
@@ -1593,9 +1604,39 @@ globalThis.FleetPage = (() => {
     box.appendChild(node("p", "fl-muted",
       `${ms.spec} · 에픽 ${ms.epic || "?"} · 통합 브랜치 ${ms.integration_branch || "?"} (기준 ${ms.base_branch || "?"}) · next ${st.next || "?"}`));
     const waiting = (ms.rows || []).filter(r => r.state === "decision");
+    /* The rows drawn below, by scope id: the banner's 「행으로」 scrolls to one
+       (no hash link -- the app's router owns the hash). */
+    const rowOf = {};
     if (waiting.length) {
-      const b = node("p", "fl-st-alert", `결정 대기 ${waiting.length}건 — ${waiting.map(r => r.id).join(", ")}`);
+      const b = node("p", "fl-st-alert", `결정 대기 ${waiting.length}건 — `);
       b.setAttribute("role", "status");
+      waiting.forEach((r, i) => {
+        if (i) b.appendChild(node("span", null, ", "));
+        const item = b.appendChild(node("span", "fl-st-wait"));
+        item.setAttribute("aria-label", `결정 대기 ${r.id}`);
+        item.dataset.scope = r.id;
+        item.appendChild(node("span", "fl-mono", r.id));
+        const link = decisionLink(r, pl);
+        if (link) {
+          const a = item.appendChild(node("a", "fl-decision-link", " 결정 열기"));
+          a.href = link; a.target = "_blank"; a.rel = "noopener noreferrer";
+          a.setAttribute("aria-label", `범위 ${r.id} 결정 열기`);
+        } else {
+          item.appendChild(node("span", "fl-muted", " 공개 주소 미설정"));
+        }
+        const go = item.appendChild(node("button", "fl-st-goto", "행으로"));
+        go.type = "button";
+        go.setAttribute("aria-label", `범위 ${r.id} 행으로`);
+        go.onclick = () => {
+          const tr = rowOf[r.id];
+          if (!tr) return;
+          if (typeof tr.scrollIntoView === "function") tr.scrollIntoView({ block: "center" });
+          if (tr.classList) {
+            tr.classList.add("fl-flash");
+            setTimeout(() => tr.classList.remove("fl-flash"), 1500);
+          }
+        };
+      });
       box.appendChild(b);
     }
     const mine = me ? ((st.assignments || {})[me] || []) : [];
@@ -1616,6 +1657,8 @@ globalThis.FleetPage = (() => {
       const tr = node("tr", `fl-scope fl-scope-${r.state}${mine.includes(r.id) ? " fl-mine" : ""}`);
       if (mine.includes(r.id)) tr.dataset.mine = "true";
       tr.dataset.state = r.state;
+      tr.dataset.scope = r.id;
+      rowOf[r.id] = tr;
       tr.setAttribute("aria-label", `범위 ${r.id}`);
       const name = node("td");
       /* claunch-9xahu: the scope's board issue, and its gds6 frame when the
@@ -2152,7 +2195,7 @@ globalThis.FleetPage = (() => {
     if (S.progress) out.push(progressBlock(S.progress));
     for (const step of S.human_steps || [])
       out.push(humanStepCard(step, L.id, { refresh: ctx.refresh, rerender: ctx.rerender || (() => {}) }));
-    if (S.milestone) out.push(scopeTable(S.milestone, ctx.me || ""));
+    if (S.milestone) out.push(scopeTable(S.milestone, ctx.me || "", S.planner));
     if (S.planner) out.push(plannerPanel(S.planner));
     if (S.workers) out.push(workersBlock(S.workers, S.actions, ctx));
     out.push(sessionList(S.sessions));
