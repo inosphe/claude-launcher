@@ -93,6 +93,10 @@ globalThis.WorkboardPage = (() => {
   const GROUP_SOURCE_LABEL = {
     creator: "생성", thread: "쓰레드", working: "작업", union: "합집합",
   };
+  /* Mirrors workboard.FAVORITE_ROW_WEIGHT / FAVORITE_EVENT_WEIGHT for the
+     optimistic star toggle before the next board read settles the order. */
+  const FAVORITE_ROW_WEIGHT = 3;
+  const FAVORITE_EVENT_WEIGHT = 1;
 
   let data = null;
   let error = "";
@@ -298,6 +302,7 @@ globalThis.WorkboardPage = (() => {
         title,
         detail: newest.detail || "",
         at: newest.at,
+        favorite: !!(newest.favorite || ordered.some((m) => m.favorite)),
         stack: true,
         stack_count: ordered.length,
         stack_first_at: ordered[0].at != null ? ordered[0].at : null,
@@ -334,6 +339,7 @@ globalThis.WorkboardPage = (() => {
     if (isInterested(e)) cls.push("interested");
     if (isInterested(e) && e.needs_user && !e.parked && !e.for_parent) cls.push("hot");
     if (e.stack) cls.push("stacked");
+    if (e.favorite) cls.push("favorite");
     if (e.waiting) cls.push("waiting");
     if (e.sync) cls.push("sync");
     if (e.bottleneck) cls.push("bottleneck");
@@ -449,7 +455,13 @@ globalThis.WorkboardPage = (() => {
      session; a thread with no session follows its issue. Cyclic parent
      links do not loop. */
   function layoutRow(row) {
-    const events = stackMessageEvents(expandCreatedIssues((row && row.events) || []));
+    const favIds = row && row._favorite_event_ids instanceof Set
+      ? row._favorite_event_ids : null;
+    const baseEvents = stackMessageEvents(expandCreatedIssues((row && row.events) || []));
+    const events = favIds
+      ? baseEvents.map((e) => (
+        favIds.has(String(e.id)) && !e.favorite ? { ...e, favorite: true } : e))
+      : baseEvents;
     const rowId = (row && row.id) || "";
     const rootId = (row && row.issue_id) || null;
     const rootKey = rootId ? `epic:${rootId}` : null;
@@ -1346,13 +1358,136 @@ globalThis.WorkboardPage = (() => {
     return box;
   }
 
-  function eventCard(e, nowS, selectedNow) {
+  /* ---- favorites --------------------------------------------------------
+     A favorite is kept per row id and per event id. The board read returns
+     the full favorites map so event ids that exist only after the page
+     builds them (a message stack, a created-issue line) still hydrate. */
+  function hydrateFavorites(board) {
+    const rows = (board && Array.isArray(board.rows)) ? board.rows : [];
+    const favs = (board && board.favorites) || {};
+    const eventSets = new Map();
+    for (const f of (Array.isArray(favs.events) ? favs.events : [])) {
+      if (!f || !f.row_id || !f.event_id) continue;
+      const rid = String(f.row_id);
+      if (!eventSets.has(rid)) eventSets.set(rid, new Set());
+      eventSets.get(rid).add(String(f.event_id));
+    }
+    const favoriteRows = new Set();
+    for (const f of (Array.isArray(favs.rows) ? favs.rows : [])) {
+      if (f && f.id) favoriteRows.add(String(f.id));
+    }
+    for (const row of rows) {
+      const rid = String(row.id);
+      let ids = eventSets.get(rid);
+      if (!ids) { ids = new Set(); eventSets.set(rid, ids); }
+      row._favorite_event_ids = ids;
+      if (favoriteRows.has(rid)) row.favorite = true;
+      for (const e of (row.events || [])) {
+        if (!e || !e.id) continue;
+        const eid = String(e.id);
+        if (e.favorite) ids.add(eid);
+        else if (ids.has(eid)) e.favorite = true;
+      }
+      const weight = (row.favorite ? FAVORITE_ROW_WEIGHT : 0)
+        + FAVORITE_EVENT_WEIGHT * ids.size;
+      if (!Number.isFinite(row.favorite_weight) || row.favorite_weight < weight) {
+        row.favorite_weight = weight;
+      }
+    }
+  }
+
+  function rowFavoriteWeight(row) {
+    if (!row) return 0;
+    const ids = row._favorite_event_ids instanceof Set
+      ? row._favorite_event_ids : null;
+    const weight = (row.favorite ? FAVORITE_ROW_WEIGHT : 0)
+      + FAVORITE_EVENT_WEIGHT * (ids ? ids.size : 0);
+    return Number.isFinite(row.favorite_weight) && row.favorite_weight > weight
+      ? row.favorite_weight : weight;
+  }
+
+  function applyLocalFavorite(kind, rowId, eventId, on) {
+    const rows = (data && Array.isArray(data.rows)) ? data.rows : [];
+    const row = rows.find((r) => String(r.id) === String(rowId));
+    if (!row) return;
+    if (!(row._favorite_event_ids instanceof Set)) row._favorite_event_ids = new Set();
+    if (kind === "row") {
+      row.favorite = !!on;
+    } else if (eventId) {
+      const eid = String(eventId);
+      if (on) row._favorite_event_ids.add(eid);
+      else row._favorite_event_ids.delete(eid);
+      for (const e of (row.events || [])) {
+        if (e && String(e.id) === eid) e.favorite = !!on;
+      }
+    }
+    row.favorite_weight = (row.favorite ? FAVORITE_ROW_WEIGHT : 0)
+      + FAVORITE_EVENT_WEIGHT * row._favorite_event_ids.size;
+  }
+
+  async function toggleFavorite(kind, rowId, eventId, next, title) {
+    applyLocalFavorite(kind, rowId, eventId, next);
+    render();
+    const body = { kind, row_id: rowId };
+    if (kind === "event") {
+      body.event_id = eventId;
+      if (title) body.title = String(title).slice(0, 300);
+    }
+    try {
+      const resp = await api("/api/work/favorites", {
+        method: next ? "POST" : "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const doc = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+    } catch (exc) {
+      applyLocalFavorite(kind, rowId, eventId, !next);
+      error = `favorite 저장 실패: ${String(exc.message || exc)}`;
+      render();
+      return;
+    }
+    load();
+  }
+
+  function favoriteButton(kind, rowId, eventId, on, title, tag) {
+    const name = tag || "button";
+    const btn = node(name, "wb-fav-btn" + (on ? " on" : ""));
+    btn.textContent = on ? "★" : "☆";
+    btn.title = on ? "favorite 해제" : "favorite 표시";
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.setAttribute("role", "button");
+    if (name !== "button") btn.tabIndex = 0;
+    const fire = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleFavorite(kind, rowId, eventId, !on, title || "");
+    };
+    btn.addEventListener("click", fire);
+    if (name !== "button") {
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") fire(ev);
+      });
+    }
+    return btn;
+  }
+
+  function favoriteWeightBadge(weight, extraClass) {
+    if (!(weight > 0)) return null;
+    const badge = node("span", "wb-fav-weight" + (extraClass ? ` ${extraClass}` : ""),
+      `★ ${Number.isInteger(weight) ? weight : weight.toFixed(1)}`);
+    badge.title = "favorite 누적 가중치 (행 favorite 3 · 이벤트 favorite 1)";
+    return badge;
+  }
+
+  function eventCard(e, nowS, selectedNow, rowId) {
     const cls = ["wb-ev", `k-${e.kind}`];
     if (e.pinned) cls.push("pinned");
     if (e.needs_user && !e.parked) cls.push("needs");
     if (e.parked) cls.push("parked");
     if (e.urgent) cls.push("urgent");
     if (e.for_parent) cls.push("for-parent");
+    if (e.favorite) cls.push("favorite");
     if (isInterested(e)) cls.push("interested");
     if (isInterested(e) && e.needs_user && !e.parked && !e.for_parent) cls.push("hot");
     if (selectedNow) cls.push("selected");
@@ -1364,6 +1499,10 @@ globalThis.WorkboardPage = (() => {
     const title = node(e.href ? "a" : "span", "wb-ev-title", e.title || e.id);
     if (e.href) title.href = e.href;
     head.appendChild(title);
+    if (rowId) {
+      head.appendChild(favoriteButton(
+        "event", rowId, e.id, !!e.favorite, e.title || e.id));
+    }
     if (e.at != null) {
       const when = node("span", "wb-when", ago(e.at, nowS));
       when.title = new Date(e.at * 1000).toLocaleString();
@@ -1490,6 +1629,10 @@ globalThis.WorkboardPage = (() => {
       mark.title = "세션이 이 일감에 관심을 걸었습니다";
       head.appendChild(mark);
     }
+    head.appendChild(favoriteButton(
+      "row", row.id, "", !!row.favorite, row.title || row.id));
+    const favWeight = favoriteWeightBadge(rowFavoriteWeight(row));
+    if (favWeight) head.appendChild(favWeight);
     if (row.needs_user) head.appendChild(node("span", "wb-badge needs", `결정 ${row.needs_user}`));
     if (row.parked) head.appendChild(node("span", "wb-badge parked", `정리 ${row.parked}`));
     if (row.counts && row.counts.bottlenecks) {
@@ -1556,7 +1699,7 @@ globalThis.WorkboardPage = (() => {
     render();
   }
 
-  function nodeContent(n, nowS) {
+  function nodeContent(n, nowS, rowId) {
     const e = n.event;
     const cls = n.kind === "epic"
       ? `wb-node k-epic wb-root-node${selected && selected.key === n.key ? " selected" : ""}`
@@ -1593,6 +1736,12 @@ globalThis.WorkboardPage = (() => {
       head.appendChild(node("span", "wb-node-nudge", "결정"));
     } else if (e && e.pinned) {
       head.appendChild(node("span", "wb-node-pin", "pin"));
+    }
+    if (n.kind !== "epic" && e && e.id) {
+      const fav = favoriteButton(
+        "event", rowId, e.id, !!e.favorite, e.title || e.id, "span");
+      fav.classList.add("wb-node-fav-btn");
+      head.appendChild(fav);
     }
     if (n.kind === "epic") {
       if (n.bottleneck) {
@@ -1747,7 +1896,7 @@ globalThis.WorkboardPage = (() => {
 
     // nodes
     for (const n of layout.nodes) {
-      const btn = nodeContent(n, nowS);
+      const btn = nodeContent(n, nowS, row.id);
       const lane = laneIndex.get(n.band) || 0;
       btn.style.top = `${AXIS_H + lane * LANE_H + (LANE_H - NODE_H) / 2}px`;
       btn.addEventListener("click", () => selectNode(row.id, n.key));
@@ -1872,13 +2021,17 @@ globalThis.WorkboardPage = (() => {
       return panel;
     }
     if (layout.root && selKey === layout.root) {
-      const box = node("div", "wb-ev k-epic selected");
+      const box = node("div", "wb-ev k-epic selected" + (row.favorite ? " favorite" : ""));
       const head = node("div", "wb-ev-head");
       head.appendChild(node("span", "wb-ev-kind", "에픽"));
       const title = node(row.issue && row.issue.id ? "a" : "span", "wb-ev-title",
         (row.issue && row.issue.title) || row.title || row.id);
       if (row.issue && row.issue.id) title.href = `#/beads/${encodeURIComponent(row.issue.id)}`;
       head.appendChild(title);
+      head.appendChild(favoriteButton(
+        "row", row.id, "", !!row.favorite, row.title || row.id));
+      const favWeight = favoriteWeightBadge(rowFavoriteWeight(row));
+      if (favWeight) head.appendChild(favWeight);
       box.appendChild(head);
       if (row.issue) {
         const meta = node("div", "wb-ev-meta");
@@ -1929,7 +2082,7 @@ globalThis.WorkboardPage = (() => {
         "노드를 누르면 상세와 세션 입력이 여기에 표시됩니다."));
       return panel;
     }
-    panel.appendChild(eventCard(e, nowS, true));
+    panel.appendChild(eventCard(e, nowS, true, row.id));
     const related = relatedSection(row, layout, selKey, nowS);
     if (related) panel.appendChild(related);
     return panel;
@@ -1938,9 +2091,14 @@ globalThis.WorkboardPage = (() => {
   function rowView(row, nowS) {
     const closed = isClosedRow(row);
     const expanded = !closed || expandedClosed.has(row.id);
+    const hasFavEvents = row._favorite_event_ids instanceof Set
+      && row._favorite_event_ids.size > 0;
     const el = node("div", "wb-row"
       + (row.pinned ? " pinned" : "")
       + (row.needs_user ? " has-needs" : "")
+      + (row.favorite ? " favorite" : "")
+      + (hasFavEvents ? " has-favorites" : "")
+      + (rowFavoriteWeight(row) > 0 ? " favored" : "")
       + (closed ? " wb-row-closed" : "")
       + (closed && !expanded ? " collapsed" : ""));
     el.dataset.issue = row.id;
@@ -2007,11 +2165,13 @@ globalThis.WorkboardPage = (() => {
     const live = rows.reduce((n, r) => n + (r.live || 0), 0);
     const busy = rows.reduce((n, r) => n + (r.busy || 0), 0);
     const pinned = rows.filter((r) => r.pinned).length;
+    const favoriteWeight = rows.reduce((n, r) => n + rowFavoriteWeight(r), 0);
     const waiting = rows.reduce((n, r) => n + ((r.counts && r.counts.waiting) || 0), 0);
     const bottlenecks = rows.reduce(
       (n, r) => n + ((r.counts && r.counts.bottlenecks) || 0), 0);
     const parts = [`일감 ${rows.length}`];
     if (pinned) parts.push(`고정 ${pinned}`);
+    if (favoriteWeight) parts.push(`favorite ${favoriteWeight}`);
     if (needs) parts.push(`결정 ${needs}`);
     if (parked) parts.push(`정리 ${parked}`);
     if (live) parts.push(`실행 ${live}`);
@@ -2019,6 +2179,7 @@ globalThis.WorkboardPage = (() => {
     if (waiting) parts.push(`대기 ${waiting}`);
     if (bottlenecks) parts.push(`병목 ${bottlenecks}`);
     head.appendChild(node("span", "wb-group-counts", parts.join(" · ")));
+    if (favoriteWeight) head.classList.add("favored");
 
     if (group && Number.isFinite(group.purity)) {
       const pct = Math.round(group.purity * 100);
@@ -2102,6 +2263,9 @@ globalThis.WorkboardPage = (() => {
       if (c.waiting_issues) summary += ` · 대기 ${c.waiting_issues}`;
       if (c.bottlenecks) summary += ` · 병목 ${c.bottlenecks}`;
       if (c.groups) summary += ` · 그룹 ${c.groups}`;
+      if (c.favorite_rows || c.favorite_events) {
+        summary += ` · favorite 행 ${c.favorite_rows || 0} · 이벤트 ${c.favorite_events || 0}`;
+      }
       top.appendChild(node("span", "wb-summary", summary));
     }
     const pick = node("select", "wb-project-pick");
@@ -2218,7 +2382,11 @@ globalThis.WorkboardPage = (() => {
           flushSolo();
           const gid = part.group && part.group.id || "";
           const collapsed = collapsedGroups.has(gid);
-          const sec = node("section", "wb-group" + (collapsed ? " collapsed" : ""));
+          const groupFavored = part.rows.reduce(
+            (n, r) => n + rowFavoriteWeight(r), 0) > 0;
+          const sec = node("section", "wb-group"
+            + (collapsed ? " collapsed" : "")
+            + (groupFavored ? " favored" : ""));
           sec.dataset.group = gid;
           sec.appendChild(groupHead(part.group, part.rows, nowS));
           if (!collapsed) {
@@ -2286,7 +2454,9 @@ globalThis.WorkboardPage = (() => {
       const body = await response.json();
       if (seq !== sequence) return;
       if (!response.ok) throw Error(body.error || `HTTP ${response.status}`);
-      data = body; error = "";
+      data = body;
+      hydrateFavorites(data);
+      error = "";
     } catch (exc) {
       if (seq !== sequence) return;
       retry = true;

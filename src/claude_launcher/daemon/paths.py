@@ -325,6 +325,12 @@ def work_pins() -> Path:
     return daemon_dir() / "work_pins.json"
 
 
+def work_favorites() -> Path:
+    """The person's favorite work-board rows and event cards
+    (daemon/work_favorites.py, claunch-7oy1d)."""
+    return daemon_dir() / "work_favorites.json"
+
+
 def wrapup_db() -> Path:
     """Wrap-up drafts sessions file for the workspace glossary, category
     tree and knowledge records, until the user confirms them
