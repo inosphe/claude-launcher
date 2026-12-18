@@ -1474,9 +1474,16 @@ def stop_apply(board, name: str, target_id: str, *, reason: str, conn: dict, cal
     """Stop ``target_id``'s run as the calling agent session (gds6-0qw1.78):
     no judgement first and no person's card. ``{run, scope, frame, answer,
     result}`` where ``result`` is :func:`planner_scheduler.agent_stop_result`
-    of gds6's ``answer``. A refusal (409 job running or queued, stale,
-    run_ended; 403 the permission is off) raises ``planner_http.Refused``."""
+    of gds6's ``answer``. A refusal (409 job_active, run_ended,
+    request_id_reused; 404 no_run; 400 agent_needs_session, caller_mismatch,
+    bad_reason) raises ``planner_http.Refused``. A connection without a
+    session raises ``ValueError`` before anything is read from gds6
+    (claunch-5snza review). The permission ``milestone.run.stop.agent`` is
+    claunch's: the CLI checks it before calling this."""
     reason = planner_scheduler.check_reason(reason)
+    if not str((conn or {}).get("session") or "").strip():
+        raise ValueError("an agent's stop names its session (x-gds6-session); "
+                         "this call has none -- run it from a claunch session")
     found = stop_run_of(board, name, target_id, conn=conn, run=run, opener=opener)
     kw = {"opener": opener} if opener is not None else {}
     answer = client.stop_by_agent(conn, found["run"], caller=caller, reason=reason,

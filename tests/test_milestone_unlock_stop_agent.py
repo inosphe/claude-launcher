@@ -263,6 +263,29 @@ def test_apply_outside_a_session_sends_nothing(gds6, monkeypatch):
     assert gds6.calls == [] and daemon.posts == []
 
 
+def test_stop_apply_without_a_session_reads_nothing_from_gds6(gds6, monkeypatch):
+    # claunch-5snza review: the session is checked before the run is
+    # resolved against gds6, not only inside stop_by_agent.
+    looked = []
+    monkeypatch.setattr(mu, "stop_run_of", lambda *a, **k: looked.append(a) or {
+        "run": "run.5a1", "scope": "", "frame": ""})
+    with pytest.raises(ValueError, match="session"):
+        mu.stop_apply(Board(), "m1", "claunch-s3", reason="r", conn=conn(gds6, ""),
+                      caller="claunch:s9")
+    assert looked == [] and gds6.calls == []
+
+
+def test_an_answer_that_did_not_write_is_a_refusal(gds6, monkeypatch, capsys):
+    # claunch-5snza review: a 2xx answer without written: true (and not
+    # replayed) is no stop -- nothing is reported, commented or notified.
+    gds6.answer = (201, {"ok": True, "written": False, "action_id": ""})
+    board, daemon = Board(), Daemon()
+    assert _cli(monkeypatch, gds6, board, daemon, *STOP, "--json") == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["result"] == "refused"
+    assert daemon.posts == [] and board.comments == []
+
+
 def test_notify_without_apply_is_a_usage_error(gds6, monkeypatch):
     argv = [a for a in STOP if a != "--apply"]
     assert _cli(monkeypatch, gds6, Board(), Daemon(), *argv, "--notify", "w3") == 64

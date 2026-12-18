@@ -243,9 +243,11 @@ def stop_by_agent(conn: dict, run_id: str, **kw) -> dict:
     """Stop a delivery run as the calling agent session (gds6-0qw1.78,
     claunch-5snza): ``caller_kind: "agent"``, the session in
     :data:`planner_http.SESSION_HEADER` (the connection's ``session``), no
-    person's card. gds6 checks ``permissions.milestone.run.stop.agent``
-    (403 when off) and answers 409 when the run's last job is running or
-    queued, or the run ended or moved on. The answer is read by
+    person's card. gds6 answers 409 job_active (the run's last job is
+    running, queued, or rejected with attempts left), run_ended or
+    request_id_reused, 404 no_run, 400 agent_needs_session, caller_mismatch
+    or bad_reason. The permission ``milestone.run.stop.agent`` is claunch's
+    and is checked by the CLI before this call. The answer is read by
     :func:`agent_stop_result` -- the one place that knows its shape."""
     if not str(conn.get("session") or "").strip():
         raise ValueError("an agent's stop names its session (x-gds6-session); "
