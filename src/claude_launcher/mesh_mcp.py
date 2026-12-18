@@ -809,6 +809,17 @@ TOOLS = [
                     "type": "string",
                     "description": "the child's reasoning effort. Gated by spawn.allow_args",
                 },
+                "mcp_servers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "the MCP servers the child attaches (claude harness), "
+                        "by name from the profile's mcpServers. Omitted "
+                        "inherits the parent's selection or the profile's "
+                        "default; [] means no MCP servers at all. Gated by "
+                        "spawn.allow_args"
+                    ),
+                },
                 "meshes": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -2200,7 +2211,7 @@ _SPAWN_KEYS = (
     # model/effort ride the allow_args gate (spawn._GATED_FIELDS); a workflow
     # delegating to a cheaper model preset names one (claunch-yl0to)
     "model", "effort",
-    "fork", "tools", "project", "prompt_packs", "workflow_version", "workflow_params",
+    "fork", "tools", "mcp_servers", "project", "prompt_packs", "workflow_version", "workflow_params",
     "cflow_inputs", "root", "reason", "meshes", "notify_parent",
     # keep-warm and key switching (claunch-uz50d.3): spawn.py reads both;
     # False must reach it too, which the None/"" filter below lets through

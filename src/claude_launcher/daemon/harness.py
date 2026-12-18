@@ -177,6 +177,11 @@ class SessionDef:
     #: tuple is an explicit "none". Only harnesses that declare ``tools``
     #: accept it.
     tools: Optional[Tuple[str, ...]] = None
+    #: MCP servers attached to a claude session: ``None`` applies the
+    #: profile default (every declared server except the profile's
+    #: ``mcp_servers_exclude``), ``()`` is an explicit "none", and a tuple
+    #: names exactly those servers. See ``daemon.mcp_ready.effective_servers``.
+    mcp_servers: Optional[Tuple[str, ...]] = None
     env: Dict[str, str] = field(default_factory=dict)
     #: The settings env frozen at the first successful launch
     #: (``{version, captured_at, env, sources}``; see runner.make_settings_snapshot).
@@ -575,6 +580,8 @@ class SessionDef:
             out["user_penalty"] = self.user_penalty
         if self.tools is not None:
             out["tools"] = list(self.tools)
+        if self.mcp_servers is not None:
+            out["mcp_servers"] = list(self.mcp_servers)
         if self.quick_fork_of:
             out["quick_fork_of"] = self.quick_fork_of
         if self.fork_affinity:
@@ -639,6 +646,10 @@ class SessionDef:
             model=str(data.get("model") or "").strip() or None,
             effort=str(data.get("effort") or "").strip() or None,
             tools=_tools_field(data.get("tools")) if "tools" in data else None,
+            mcp_servers=(
+                _mcp_servers_field(data.get("mcp_servers"))
+                if "mcp_servers" in data else None
+            ),
             env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
             settings_snapshot=_settings_snapshot_field(data.get("settings_snapshot")),
             restore=bool(data.get("restore", True)),
@@ -834,6 +845,30 @@ def _tools_field(value) -> Tuple[str, ...]:
         items = [str(item).strip() for item in value]
     else:
         raise ValueError("tools must be a list of tool names")
+    out = []
+    for item in items:
+        if item and item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def _mcp_servers_field(value) -> Tuple[str, ...]:
+    """``mcp_servers`` as sent by a form or the CLI: a list, or a comma string.
+
+    ``None``/``""``/``[]``/``"none"`` all mean "no MCP servers"; the *absence*
+    of the key is what means "take the profile default" (see
+    :meth:`SessionDef.from_dict`).
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        if value.strip().lower() in ("", "none", "off"):
+            return ()
+        items = [part.strip() for part in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        items = [str(item).strip() for item in value]
+    else:
+        raise ValueError("mcp_servers must be a list of server names")
     out = []
     for item in items:
         if item and item not in out:
@@ -1073,6 +1108,10 @@ def normalize(sdef: SessionDef, *, restoring: bool = False) -> SessionDef:
                 f"unknown tool {', '.join(repr(t) for t in unknown)} for harness "
                 f"{sdef.harness!r} (known: {', '.join(entry.tools)})"
             )
+    if sdef.mcp_servers is not None and sdef.harness != CLAUDE_HARNESS:
+        raise HarnessError(
+            "the MCP server selection only applies to the claude harness"
+        )
     if sdef.null_token and sdef.borrow:
         # Both answer the same question (whose credential) and the pair is
         # invalid before lender lookup: a typo or deleted lender must not hide
@@ -1596,6 +1635,9 @@ def build_command(
             entry = harness_registry.get(sdef.harness)
             argv.extend(str(arg).replace("{effort}", sdef.effort)
                         for arg in entry.effort_args)
+        # The session's MCP server selection (or its profile's default
+        # exclusion list) pins Claude to exactly the chosen servers.
+        argv.extend(mcp_ready.selection_args(sdef))
         argv.extend(sdef.args)
         if opening and not restoring and not mcp_ready.plan_for(sdef).waits:
             # The positional prompt — claude's first turn; see _append_opening

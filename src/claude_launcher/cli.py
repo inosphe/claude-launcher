@@ -943,6 +943,54 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp_servers(args: argparse.Namespace) -> int:
+    """Show or set a profile's default MCP server exclusion list.
+
+    ``profiles.<name>.mcp_servers_exclude`` names the servers a session on
+    this profile leaves out unless the session explicitly picks a list.
+    """
+    from .daemon import mcp_ready
+
+    p = profile.require(args.name)
+    servers = mcp_ready.profile_servers(p.name)
+    excluded = list(mcp_ready.profile_default_excluded(p.name))
+    changed = False
+    for name in args.exclude or []:
+        text = str(name).strip()
+        if not text:
+            continue
+        if text not in excluded:
+            excluded.append(text)
+        changed = True
+    for name in args.include or []:
+        text = str(name).strip()
+        if text in excluded:
+            excluded.remove(text)
+            changed = True
+    if getattr(args, "clear", False):
+        if excluded:
+            changed = True
+        excluded = []
+    if changed:
+        store.set_profile_field(
+            p.name, mcp_ready.PROFILE_EXCLUDE_KEY, excluded or None
+        )
+    print(f"profile {p.name!r}: default MCP servers")
+    for name in servers:
+        print(f"  {name:<20} {'off' if name in excluded else 'on'}")
+    for name in excluded:
+        if name not in servers:
+            print(
+                f"  {name:<20} off (not declared in this profile's "
+                f".claude.json mcpServers)"
+            )
+    print(
+        "(a session may still choose otherwise: --mcp-servers on "
+        "new-session/spawn, or the MCP servers row in the web form)"
+    )
+    return 0
+
+
 def _announce_translation(p, harness_name: str) -> None:
     """Say before launch what the harness could not carry from the spec."""
     entry = harnesses.get(harness_name)
@@ -1870,6 +1918,27 @@ def build_parser(argv: Optional[List[str]] = None) -> argparse.ArgumentParser:
         "--off", action="append", metavar="TOOL", help="disable a tool by default"
     )
     p_tools.set_defaults(func=_cmd_tools)
+
+    p_mcp_servers = sub.add_parser(
+        "mcp-servers",
+        help="show or set a profile's default MCP server exclusion list "
+        "(profiles.<name>.mcp_servers_exclude): sessions on the profile leave "
+        "those servers out unless they pick a list themselves",
+    )
+    p_mcp_servers.add_argument("name", help="profile name")
+    p_mcp_servers.add_argument(
+        "--exclude", action="append", metavar="SERVER",
+        help="leave this MCP server out by default (repeatable)",
+    )
+    p_mcp_servers.add_argument(
+        "--include", action="append", metavar="SERVER",
+        help="stop leaving this MCP server out by default (repeatable)",
+    )
+    p_mcp_servers.add_argument(
+        "--clear", action="store_true",
+        help="drop the exclusion list (every declared server is on by default)",
+    )
+    p_mcp_servers.set_defaults(func=_cmd_mcp_servers)
 
     p_hselect = sub.add_parser(
         "set-harness", help="show, pin or clear a profile's harness"

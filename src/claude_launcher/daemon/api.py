@@ -73,6 +73,7 @@ from .. import plugins, prompt_packs, settings
 from .. import worktree as worktree_mod
 from .. import wsl_reg_stub
 from . import actors, beads as beads_mod, channel, clipboard, connections, delivery_strategy
+from . import mcp_ready
 from . import beads_views
 from . import board_dump
 from . import bd_serve
@@ -5503,6 +5504,18 @@ async def h_profiles(request: web.Request) -> web.Response:
         profile_surface, mcp_surface_source = mcp_surface.effective_surface_setting(
             None, profile_env, template_env
         )
+        # The MCP servers a session on this profile may attach, and which of
+        # them the profile leaves out by default (profiles.<name>.
+        # mcp_servers_exclude): the session form draws one checkbox per
+        # server from these two lists.
+        try:
+            profile_mcp_servers = mcp_ready.profile_servers(p.name)
+            mcp_excluded = set(mcp_ready.profile_default_excluded(p.name, doc))
+            profile_mcp_excluded = [
+                n for n in profile_mcp_servers if n in mcp_excluded
+            ]
+        except Exception:  # noqa: BLE001 - a form hint must not break the listing
+            profile_mcp_servers, profile_mcp_excluded = [], []
         try:
             name = lineage.effective_harness(p, doc)
             default_name = name
@@ -5541,6 +5554,8 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "enable_tool_search_source": enable_tool_search_source,
                     "mcp_surface": profile_surface,
                     "mcp_surface_source": mcp_surface_source,
+                    "mcp_servers": profile_mcp_servers,
+                    "mcp_servers_excluded": profile_mcp_excluded,
                     **effort.row(name),
                     # The profile's own declaration under the resolved value
                     # above: the page's editor writes this one, and needs it
@@ -5654,6 +5669,8 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "enable_tool_search_source": enable_tool_search_source,
                     "mcp_surface": profile_surface,
                     "mcp_surface_source": mcp_surface_source,
+                    "mcp_servers": profile_mcp_servers,
+                    "mcp_servers_excluded": profile_mcp_excluded,
                     **effort.row(harness_name),
                 }
             )

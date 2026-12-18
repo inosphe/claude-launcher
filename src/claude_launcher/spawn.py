@@ -127,6 +127,9 @@ _GATED_FIELDS = (
     # A session's builtin-tool choice reaches the harness as launch
     # arguments/env, like the two above.
     ("tools", "allow_args"),
+    # A session's MCP server selection reaches the harness as launch
+    # arguments (--mcp-config/--strict-mcp-config), like the three above.
+    ("mcp_servers", "allow_args"),
     ("env", "allow_env"),
     # Last on purpose: it is cut from whatever directory the fields above
     # settled on, so a worktree of a workspace is a worktree of that
@@ -358,6 +361,8 @@ def check(
     }
     if parent.get("tools") is not None:
         child["tools"] = list(parent.get("tools") or [])
+    if parent.get("mcp_servers") is not None:
+        child["mcp_servers"] = list(parent.get("mcp_servers") or [])
 
     if request.get("harness"):
         raise SpawnDenied(
@@ -385,9 +390,9 @@ def check(
         if key in ("model", "effort"):
             if key not in request or value is None:
                 continue
-        elif key == "tools":
-            # An explicit empty list is "no tools"; only an absent key
-            # inherits the parent's choice.
+        elif key in ("tools", "mcp_servers"):
+            # An explicit empty list is "no tools" / "no MCP servers"; only
+            # an absent key inherits the parent's choice.
             if key not in request or value is None:
                 continue
         elif key == "worktree":
@@ -418,16 +423,17 @@ def check(
             child["args"] = [str(a) for a in value]
         elif key in ("model", "effort"):
             child[key] = str(value).strip() or None
-        elif key == "tools":
+        elif key in ("tools", "mcp_servers"):
             # The same spelling the CLI takes: a list, or "a,b" / "none".
             if isinstance(value, str):
                 text = value.strip()
-                child["tools"] = (
+                chosen = (
                     [] if text.lower() in ("", "none", "off")
                     else [p.strip() for p in text.split(",") if p.strip()]
                 )
             else:
-                child["tools"] = [str(v) for v in value]
+                chosen = [str(v) for v in value]
+            child[key] = chosen
         elif key == "borrow":
             child["borrow"] = str(value)
             # An explicit borrow replaces inherited tokenlessness — unless
@@ -489,6 +495,8 @@ def check(
                 child["effort"] = None
             if "tools" not in request:
                 child.pop("tools", None)
+            if "mcp_servers" not in request:
+                child.pop("mcp_servers", None)
             if not request.get("borrow"):
                 child["borrow"] = None
             if not request.get("null_token"):

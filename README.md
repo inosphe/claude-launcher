@@ -5163,6 +5163,28 @@ Which builtin tools a session gets is decided in two layers:
   and may change it only under `spawn.allow_args`, like `model`/`effort`.
   The choice is stored on the session record (`tools`) and survives a
   daemon restart.
+
+For the claude harness, which MCP servers a session attaches is decided the
+same two ways:
+
+- **Per profile (the default):** `profiles.<name>.mcp_servers_exclude:
+  [varco-sound]` in `~/.claude-launcher/.claunch.yaml`, or
+  `claunch mcp-servers PROFILE --exclude NAME` / `--include NAME` / `--clear`,
+  which writes that list for you and prints the current defaults. Servers
+  come from the profile's `.claude.json` `mcpServers` (and the project's
+  `.mcp.json`); every server not excluded is attached. Leaving the key out
+  keeps the previous behaviour (all declared servers attached).
+- **Per session (an override):** `--mcp-servers NAME,…` or `--mcp-servers
+  none` on `claunch new-session` and `claunch spawn`; the web form's / spawn
+  modal's *MCP servers* checkboxes; and the `spawn` MCP tool's `mcp_servers`
+  field. The web checkboxes are pre-checked from the profile default and send
+  `mcp_servers` only when changed; a child inherits its parent's choice and
+  may change it only under `spawn.allow_args`. When a selection or profile
+  exclusion is active the launch writes the chosen server definitions to
+  `<session dir>/mcp-config.json` and passes `--mcp-config <that file>
+  --strict-mcp-config` to Claude; the choice is stored on the session record
+  (`mcp_servers`) and survives a daemon restart.
+
 The key an API-key harness receives is the profile's `set-token` secret;
 without one, the profile's `api_key`, then the provider's `api_key`, is used, so a provider configured once
 authenticates every harness. This prevents changing a profile's harness from
