@@ -316,7 +316,7 @@ const header = headerMarkup(html);
       "term-reviewreq",
       "term-panesbtn", "term-brief", "term-details",
       "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
-      "term-tps", "term-note", "term-handle", "term-status",
+      "term-note", "term-handle", "term-status",
       "term-fatal",
     ];
     // Controls that stay on the row at every width. `#term-landing` is pinned
@@ -348,11 +348,11 @@ const header = headerMarkup(html);
     // never showed it (claunch-mlarx.1.3).
     // The controls this harness leaves hidden are named, so the list is a
     // measured fact: a name added to ORDER without being shown fails here,
-    // and so does a listed control that starts showing. These twelve were in
-    // ORDER on master without ever being measured; showing them widens the
-    // full row and moves the width the landing progress leaves at (ROW_LAST).
+    // and so does a listed control that starts showing. These were in ORDER
+    // on master without ever being measured; showing them widens the full
+    // row and moves the width the landing progress leaves at (ROW_LAST).
     const NOT_SHOWN = ["term-fork", "term-merge", "term-blockbar", "term-procsbtn",
-      "term-link", "term-scroll", "term-size", "term-tps", "term-note", "term-handle"];
+      "term-link", "term-scroll", "term-size", "term-note", "term-handle"];
     assert.deepEqual(ORDER.filter(k => !seen.includes(k)), NOT_SHOWN, "every name in the order is on the measured row, except NOT_SHOWN");
     // And ORDER against the product's MINIMIZE_ORDER, both ways and in
     // sequence. ORDER stays a pinned copy (a reordered product list fails

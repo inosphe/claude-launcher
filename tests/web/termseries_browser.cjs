@@ -54,7 +54,7 @@ if (constStart < 0 || constEnd < 0) throw new Error("cannot locate the series ta
 const render = slice("renderTermTps");
 assert.equal(render.split("termSeriesPanel(").length - 1, 1,
   "renderTermTps builds one chart block, not one per block");
-assert.ok(/replaceChildren\(\.\.\.\[lastBox, usageBox, chart\]/.test(render),
+assert.ok(/replaceChildren\(\.\.\.\[rateBox, stateBox, glanceBox, usageBox, chart\]/.test(render),
   "renderTermTps puts the chart under the last block");
 assert.ok(!render.includes("termSeriesMaker("), "renderTermTps no longer grows a chart on a hover");
 

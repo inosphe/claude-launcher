@@ -49,7 +49,8 @@
   누르면 사라진다. 폰처럼 막대와 행 대역이 숨은 자리에서는 이 버튼이 예전
   동작(패널 열기)을 유지한다.
 - 조작·상태: `#term-goto`(레일에서 이 세션 카드로 이동), `#term-pin`(탭 고정),
-  `#term-status`, `#term-tps`(처리량), 그 밖의 pane·뷰·도구 버튼.
+  `#term-status`, 그 밖의 pane·뷰·도구 버튼. 처리량과 상태 표시는 헤더가 아니라
+  터미널 위 TPS 오버레이(`#term-tps-overlay`)가 맡는다.
 
 폭이 좁아지면 `web/static/toolbar.js`가 덜 중요한 컨트롤부터 `⋯` 메뉴로
 접는다. `#term-goto`·`#term-landing-strip`·`#term-fatal`은 `ROW_PINNED`라
