@@ -151,12 +151,13 @@ const PANE_BUTTONS = {
   "term-chartbtn": "chart", "term-rebrief": "packs", "term-subprocbtn": "subprocs",
   "term-clibtn": "cli", "term-vmbtn": "vm", "term-wrapupbtn": "wrapup",
   "term-planbtn": "plan", "term-chatbtn": "chat", "term-qabtn": "qa",
-  "term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",
+  "term-threadsbtn": "threads", "term-workbtn": "work",
+  "term-beadstreebtn": "beadstree",
   // The two a tile used to carry to the session screen (claunch-1ltfz.2).
   "term-fleetbtn": "fleet", "term-brief": "briefing",
 };
 const KINDS = ["run", "chart", "threads", "qa", "both", "sims", "category", "packs",
-  "subprocs", "cli", "vm", "wrapup", "plan", "beadstree", "chat", "briefing", "fleet"];
+  "subprocs", "cli", "vm", "wrapup", "plan", "work", "beadstree", "chat", "briefing", "fleet"];
 /* The page's own pane table (app.js HEADER_PANES, claunch-1ltfz.2): a tile
    reads which of its controls open a pane from it, through hooks.panes. */
 const HEADER_PANES = (() => {

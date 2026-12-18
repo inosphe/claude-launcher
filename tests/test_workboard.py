@@ -303,6 +303,42 @@ def test_rows_carry_virtual_groups_from_creators_and_threads():
         (["s3"], ["e-1", "e-2"])]
 
 
+def test_session_filter_keeps_related_groups_and_their_rows():
+    sessions = [S("s1", issue="e-1", status="busy"), S("s2", issue="e-2", status="busy"),
+                S("s3", issue="e-3", status="busy"), S("s4", issue="e-4", status="busy"),
+                S("s9", issue="e-9", status="busy")]
+    issues = [
+        ISSUE("e-1", created_by="s7", status="in_progress", assignee="s1"),
+        ISSUE("e-2", created_by="s7", status="in_progress", assignee="s2"),
+        ISSUE("e-3", created_by="s8", status="in_progress", assignee="s3"),
+        ISSUE("e-4", created_by="s8", status="in_progress", assignee="s4"),
+        ISSUE("e-9", created_by="s9", status="in_progress", assignee="s9"),
+    ]
+    full = workboard.build(sessions, [], issues=issues, now=NOW,
+                           group_mode="creator")
+    assert {tuple(g["key"]) for g in full["groups"]} == {("s7",), ("s8",)}
+    # the creator in the group key sees that group only
+    by_creator = workboard.build(sessions, [], issues=issues, now=NOW,
+                                 group_mode="creator", session="s7")
+    assert by_creator["session"] == "s7"
+    assert [(g["key"], g["row_ids"]) for g in by_creator["groups"]] == [
+        (["s7"], ["e-1", "e-2"])]
+    assert [r["id"] for r in by_creator["rows"]] == ["e-1", "e-2"]
+    assert by_creator["counts"]["groups"] == 1
+    assert by_creator["counts"]["rows"] == 2
+    # a session on a member row is related even when it is not in the group key
+    by_worker = workboard.build(sessions, [], issues=issues, now=NOW,
+                                group_mode="creator", session="s1")
+    assert [(g["key"], g["row_ids"]) for g in by_worker["groups"]] == [
+        (["s7"], ["e-1", "e-2"])]
+    assert [r["id"] for r in by_worker["rows"]] == ["e-1", "e-2"]
+    # a session with no group gets an empty board
+    none = workboard.build(sessions, [], issues=issues, now=NOW,
+                           group_mode="creator", session="nobody")
+    assert none["groups"] == [] and none["rows"] == []
+    assert none["counts"]["groups"] == 0 and none["counts"]["rows"] == 0
+
+
 def test_agent_created_issues_belong_to_no_row_ride_creator_session_event():
     board = workboard.build(
         [S("s9", issue="row-1", status="busy"), S("s1", status="busy")], [],
@@ -878,6 +914,9 @@ def test_the_route_answers_from_the_daemons_records(home):
                 assert key in body["sources"], key
             resp = await client.get("/api/workboard?project=nothing", headers=BEARER)
             assert (await resp.json())["rows"] == []
+            resp = await client.get("/api/workboard?session=root", headers=BEARER)
+            body = await resp.json()
+            assert body["session"] == "root" and body["rows"] == []
             # the routes of the two pages it replaced are gone
             for gone in ("/api/timeline/view", "/api/ctxsum/sessions", "/api/attention/events"):
                 assert (await client.get(gone, headers=BEARER)).status == 404, gone
@@ -960,3 +999,26 @@ def test_favorite_routes_add_list_and_remove(tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_work_pane_wiring_reuses_the_workboard_renderer():
+    from pathlib import Path
+
+    static = Path(workboard.__file__).resolve().parents[1] / "web" / "static"
+    html = (static / "index.html").read_text(encoding="utf-8")
+    app_js = (static / "app.js").read_text(encoding="utf-8")
+    page = (static / "workboard-page.js").read_text(encoding="utf-8")
+    pane = (static / "work-pane.js").read_text(encoding="utf-8")
+    assert 'id="term-workbtn"' in html
+    assert '<script src="static/work-pane.js"></script>' in html
+    assert 'btn: "term-workbtn", title: "◈ work"' in app_js
+    assert '"term-workbtn": "work"' in app_js
+    assert 'if (kind === "work") { globalThis.WorkPane?.mount(body, name); return rec; }' in app_js
+    assert 'if (kind === "work") globalThis.WorkPane?.unmount();' in app_js
+    assert 'work: "WorkPane"' in app_js
+    assert '$("term-workbtn").addEventListener("click", () => openHeaderPane("term-workbtn", currentName));' in app_js
+    assert "function createBoard(opts = {})" in page
+    assert "page.create = createBoard" in page
+    assert "function groupSection(" in page
+    assert "globalThis.WorkPane = WorkPaneModule();" in pane
+    assert "WorkboardPage.create({ host: el, session, pane: true })" in pane

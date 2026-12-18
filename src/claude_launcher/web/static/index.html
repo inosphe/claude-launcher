@@ -1028,6 +1028,12 @@
              with the thread_* tools. Lit while a thread is open. -->
         <button id="term-threadsbtn" class="term-btn split-btn" type="button" aria-pressed="false"
                 title="talk to this session in sub-topic threads">🗪 threads</button>
+        <!-- The same pane, holding the /#/work virtual groups this session is
+             related to (work-pane.js over workboard-page.js, claunch-7oy1d):
+             the same group headers, rows, flow canvases, detail panels and
+             favorites as the work board. -->
+        <button id="term-workbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+                title="the work-board groups this session belongs to">◈ work</button>
         <!-- The same pane, holding the issues this session and its child
              sessions hold as one forest (beads-tree-pane.js,
              daemon/beads.py session_tree, claunch-e8nos): a lead reads what its
@@ -2535,6 +2541,7 @@
 <script src="static/p2p.js"></script>
 <script src="static/float-pool.js"></script>
 <script src="static/workboard-page.js"></script>
+<script src="static/work-pane.js"></script>
 <script src="static/session-header.js"></script>
 <script src="static/term-view.js"></script>
 <script src="static/term-fit.js"></script>

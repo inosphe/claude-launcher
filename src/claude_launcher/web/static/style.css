@@ -15874,6 +15874,15 @@ a.wb-created-name:hover { text-decoration: underline; }
 .wb-ev.favorite .wb-ev-title { color: #f2cc60; }
 .wb-group.favored { border-left-color: #e3b341; }
 .wb-group-head.favored .wb-group-counts { color: #f2cc60; }
+/* The session work pane (work-pane.js over workboard-page.js): the same group
+   cards as the board page, fitted to the split column or a floating window. */
+.work-pane-host { min-height: 100%; }
+.wb-pane { padding: 8px 10px 14px; display: flex; flex-direction: column; gap: 8px; }
+.wb-pane-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12px; }
+.wb-pane-title { font-weight: 600; color: #e6edf3; }
+.wb-pane-counts { color: #8b949e; }
+.wb-pane-head .wb-refresh { margin-left: auto; }
+.wb-pane-groups { gap: 10px; }
 @media (max-width: 820px) {
   .wb-attention-item { max-width: 100%; }
   .wb-detail .wb-ev { max-width: 100%; }
