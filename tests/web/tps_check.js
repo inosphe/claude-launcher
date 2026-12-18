@@ -4,9 +4,10 @@
    The daemon hangs a `tps` block on a session that goes through the metering
    shim — the cumulative window's tokens/s, the last call's time to first
    token, the model, a short rolling median — or nothing at all for a session
-   that never does (the OAuth routes). Four places draw it: the rail row's own
-   line, the open briefing card's chip, the attached session's header badge,
-   and the overlay on the PTY. The rules these checks hold (claunch-7tehu):
+   that never does (the OAuth routes). Three places draw it: the rail row's own
+   line, the open briefing card's chip, and the overlay on the PTY (whose
+   stacked glance block carries the pills that used to sit in the header,
+   claunch-nj8xk). The rules these checks hold (claunch-7tehu):
 
    - The aggregated rate is drawn always and in its own area: the cumulative
      30-second window's tokens/s (`tps_window` from the daemon, or the live
@@ -73,8 +74,6 @@ function node(tag, cls, text) {
   return n;
 }
 const dom = {
-  "term-tps": node("span", "badge tps hidden"),
-  "term-tps-state": node("span", "badge tps-state hidden"),
   "term-tps-overlay": node("div", "hidden"),
   "terminal": node("div", ""),
 };
@@ -372,13 +371,9 @@ check("the chip carries a failed call's status, in the alarm colour",
       [chipParts(ctx.chip("rate")), ctx.chip("rate").className],
       [[["sess-brief-tps-rate", "HTTP 429"]], "sess-brief-tps err"]);
 
-/* ---- the header badge and the PTY overlay ---- */
+/* ---- the PTY overlay (its stacked glance block carries the old header pills) ---- */
 ctx.setCurrent("ds4");
 ctx.render();
-check("the attached session's badge shows its last rate",
-      [dom["term-tps"].className, dom["term-tps"].textContent,
-       dom["term-tps-state"].classList.contains("hidden")],
-      ["badge tps", "249 tok/s · ttft 1.1s", true]);
 const overlayAreas = () => dom["term-tps-overlay"].kids
   .map((k) => [k.className, k.kids.map((c) => [c.className, c.textContent])]);
 check("the overlay draws the aggregate in the rate area, with the call's reading",
@@ -387,86 +382,98 @@ check("the overlay draws the aggregate in the rate area, with the call's reading
        [["term-tps-rate",
          [["term-tps-big", "249 tok/s"],
           ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
-          ["term-tps-small term-tps-metrics", "ttft 1.1s"]]]]]);
+          ["term-tps-small term-tps-metrics", "ttft 1.1s"]]],
+        ["term-tps-glance",
+         [["term-tps-glance-rate", "249 tok/s · ttft 1.1s"]]]]]);
 
 ctx.setCurrent("windowed");
 ctx.render();
-check("a busy session shows the rate badge and the state badge side by side",
-      [dom["term-tps"].className, dom["term-tps"].textContent,
-       dom["term-tps-state"].className, dom["term-tps-state"].textContent,
-       dom["term-tps-state"].classList.contains("hidden")],
-      ["badge tps", "29.4 tok/s · ttft 715ms", "badge tps-state", "working", false]);
-check("...and the overlay's state block is separate from the rate block",
+check("a busy session stacks the rate and state pills separately in the glance block",
       overlayAreas(),
       [["term-tps-rate",
         [["term-tps-big", "29.4 tok/s"],
          ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
          ["term-tps-small term-tps-metrics", "ttft 715ms"]]],
-       ["term-tps-state", [["term-tps-state-text", "working"]]]]);
+       ["term-tps-state", [["term-tps-state-text", "working"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-rate", "29.4 tok/s · ttft 715ms"],
+         ["term-tps-glance-state", "working"]]]]);
 
 ctx.setRailOpen(true);                       // the rail covers the terminal (phone)
 ctx.render();
-check("the overlay leaves with the terminal while the badge stays",
-      [dom["term-tps-overlay"].classList.contains("hidden"),
-       dom["term-tps"].classList.contains("hidden")],
-      [true, false]);
+check("the overlay leaves with the terminal (there is no header badge left)",
+      dom["term-tps-overlay"].classList.contains("hidden"), true);
 ctx.setRailOpen(false);
 
 ctx.setCurrent("broken");
 ctx.render();
-check("an error answer's badge and overlay say so instead of a rate",
-      [dom["term-tps"].textContent, dom["term-tps-overlay"].kids[0].kids[0].textContent],
+const glanceOf = () => dom["term-tps-overlay"].kids.find((k) => k.className === "term-tps-glance");
+const glanceRateOf = () => {
+  const g = glanceOf();
+  const r = g && g.kids.find((k) => k.className === "term-tps-glance-rate");
+  return r ? r.textContent : null;
+};
+check("an error answer's rate pill and overlay say so instead of a rate",
+      [dom["term-tps-overlay"].kids[0].kids[0].textContent, glanceRateOf()],
       ["HTTP 502", "HTTP 502"]);
 
 ctx.setCurrent("quiet");
 ctx.render();
-check("a stale reading dims both", [dom["term-tps"].className, dom["term-tps-overlay"].className],
-      ["badge tps stale", "term-tps-overlay stale"]);
+check("a stale reading dims the overlay", dom["term-tps-overlay"].className,
+      "term-tps-overlay stale");
 
 ctx.setCurrent("gone-quiet");
 ctx.render();
-check("a quiet session's badge hides the rate and shows the state badge",
-      [dom["term-tps"].classList.contains("hidden"),
-       dom["term-tps-state"].className, dom["term-tps-state"].textContent,
-       dom["term-tps-overlay"].className, overlayAreas()],
-      [true, "badge tps-state stale idle", "idle", "term-tps-overlay stale idle",
+check("a quiet session's glance keeps only the state pill",
+      [dom["term-tps-overlay"].className, overlayAreas()],
+      ["term-tps-overlay stale idle",
        [["term-tps-rate",
          [["term-tps-small term-tps-when", "deepseek flash · 1h00m ago"]]],
-        ["term-tps-state", [["term-tps-state-text", "idle"]]]]]);
+        ["term-tps-state", [["term-tps-state-text", "idle"]]],
+        ["term-tps-glance",
+         [["term-tps-glance-state", "idle"]]]]]);
 
 ctx.setCurrent("cached");
 ctx.render();
-check("the badge and the overlay both name the share beside the call's latency",
-      [dom["term-tps"].textContent, overlayAreas()],
+check("the glance names the share beside the call's latency",
+      [glanceRateOf(), overlayAreas()],
       ["38.1 tok/s · ttft 715ms · cache 97%",
        [["term-tps-rate",
          [["term-tps-big", "38.1 tok/s"],
           ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
-          ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]]]]);
+          ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
+        ["term-tps-glance",
+         [["term-tps-glance-rate", "38.1 tok/s · ttft 715ms · cache 97%"]]]]]);
 
 ctx.setCurrent("livec");
 ctx.render();
 check("a streaming call puts its estimate in the rate area and streaming in the state area",
-      [dom["term-tps"].textContent, overlayAreas()],
-      ["≈41.3 tok/s",
-       [["term-tps-rate",
-         [["term-tps-big", "≈41.3 tok/s"],
-          ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
-          ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
-        ["term-tps-state", [["term-tps-state-text", "streaming"]]]]]);
+      overlayAreas(),
+      [["term-tps-rate",
+        [["term-tps-big", "≈41.3 tok/s"],
+         ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
+         ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
+       ["term-tps-state", [["term-tps-state-text", "streaming"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-rate", "≈41.3 tok/s"],
+         ["term-tps-glance-state", "streaming"]]]]);
 
 ctx.setCurrent("liveonly");
 ctx.render();
-check("a live call with no finished call behind it keeps the state area alone",
-      [dom["term-tps"].classList.contains("hidden"), overlayAreas()],
-      [true, [["term-tps-state", [["term-tps-state-text", "waiting 0.5s"]]]]]);
+check("a live call with no finished call behind it keeps the state area and its pill alone",
+      overlayAreas(),
+      [["term-tps-state", [["term-tps-state-text", "waiting 0.5s"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-state", "waiting 0.5s"]]]]);
 
 /* ---- endpoint wait vs. local work vs. idle (claunch-i6xl2.1) ---- */
 ctx.setCurrent("busywait");
 ctx.render();
 check("a call out with nothing back yet is the endpoint's wait, even while busy",
       overlayAreas(),
-      [["term-tps-state", [["term-tps-state-text", "waiting 0.5s"]]]]);
+      [["term-tps-state", [["term-tps-state-text", "waiting 0.5s"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-state", "waiting 0.5s"]]]]);
 
 ctx.setCurrent("busyidle");
 ctx.render();
@@ -476,7 +483,10 @@ check("no call out and a busy harness reads working, beside the last rate",
         [["term-tps-big", "38.1 tok/s"],
          ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
          ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
-       ["term-tps-state", [["term-tps-state-text", "working"]]]]);
+       ["term-tps-state", [["term-tps-state-text", "working"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-rate", "38.1 tok/s · ttft 715ms · cache 97%"],
+         ["term-tps-glance-state", "working"]]]]);
 
 ctx.setCurrent("busyflat");
 ctx.render();
@@ -486,7 +496,10 @@ check("a busy session with no live board keeps its last rate beside working",
         [["term-tps-big", "38.1 tok/s"],
          ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
          ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
-       ["term-tps-state", [["term-tps-state-text", "working"]]]]);
+       ["term-tps-state", [["term-tps-state-text", "working"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-rate", "38.1 tok/s · ttft 715ms · cache 97%"],
+         ["term-tps-glance-state", "working"]]]]);
 
 ctx.setCurrent("busygone");
 ctx.render();
@@ -494,7 +507,9 @@ check("...and a busy session whose last call fell out of the window has no rate 
       overlayAreas(),
       [["term-tps-rate",
         [["term-tps-small term-tps-when", "deepseek flash · 1h00m ago"]]],
-       ["term-tps-state", [["term-tps-state-text", "working"]]]]);
+       ["term-tps-state", [["term-tps-state-text", "working"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-state", "working"]]]]);
 
 ctx.setCurrent("idleflat");
 ctx.render();
@@ -504,17 +519,22 @@ check("a session that is not busy keeps the rate and names idle in its own block
         [["term-tps-big", "38.1 tok/s"],
          ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
          ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
-       ["term-tps-state", [["term-tps-state-text", "idle"]]]]);
+       ["term-tps-state", [["term-tps-state-text", "idle"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-rate", "38.1 tok/s · ttft 715ms · cache 97%"],
+         ["term-tps-glance-state", "idle"]]]]);
 
 ctx.setCurrent("whole");
 ctx.render();
-check("a whole-body answer reaches the badge and the overlay, with its first byte",
-      [dom["term-tps"].textContent, overlayAreas()],
+check("a whole-body answer reaches the rate area and the glance, with its first byte",
+      [glanceRateOf(), overlayAreas()],
       ["2.4 tok/s · first byte 3.2s",
        [["term-tps-rate",
          [["term-tps-big", "2.4 tok/s"],
           ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
-          ["term-tps-small term-tps-metrics", "first byte 3.2s"]]]]]);
+          ["term-tps-small term-tps-metrics", "first byte 3.2s"]]],
+        ["term-tps-glance",
+         [["term-tps-glance-rate", "2.4 tok/s · first byte 3.2s"]]]]]);
 
 /* The live poll repaints twice a second, and most of those answers read the
    same (claunch-i3es6): an unchanged overlay keeps its nodes, and one that
@@ -540,16 +560,13 @@ check("a whole-body answer reaches the badge and the overlay, with its first byt
 
 ctx.setCurrent("nc");
 ctx.render();
-check("a session with no record hides both — nothing is drawn as zero",
-      [dom["term-tps"].classList.contains("hidden"),
-       dom["term-tps-state"].classList.contains("hidden"),
-       dom["term-tps-overlay"].classList.contains("hidden")],
-      [true, true, true]);
+check("a session with no record hides the overlay — nothing is drawn as zero",
+      dom["term-tps-overlay"].classList.contains("hidden"), true);
 
 ctx.setCurrent(null);
 ctx.render();
 check("and so does no session at all",
-      dom["term-tps"].classList.contains("hidden"), true);
+      dom["term-tps-overlay"].classList.contains("hidden"), true);
 
 // Live (claunch-2fut4): the aggregate keeps its place and the state is drawn
 // separately.
@@ -616,18 +633,22 @@ check("the overlay draws only this session's own areas, with no peer panel",
          [["term-tps-big", "≈41.3 tok/s"],
           ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
           ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
-        ["term-tps-state", [["term-tps-state-text", "streaming"]]]]]);
+        ["term-tps-state", [["term-tps-state-text", "streaming"]]],
+        ["term-tps-glance",
+         [["term-tps-glance-rate", "≈41.3 tok/s"],
+          ["term-tps-glance-state", "streaming"]]]]]);
 
 ctx.setSessions([{ name: "rate", harness: "claude", tps: RATE }]);
 ctx.setCurrent("rate");
 ctx.render();
-check("the badge and the overlay name the failed status",
-      [dom["term-tps"].className, dom["term-tps"].textContent,
-       dom["term-tps-overlay"].className, overlayAreas()],
-      ["badge tps err", "HTTP 429", "term-tps-overlay err",
+check("the overlay and its glance name the failed status",
+      [glanceRateOf(), dom["term-tps-overlay"].className, overlayAreas()],
+      ["HTTP 429", "term-tps-overlay err",
        [["term-tps-rate",
          [["term-tps-big", "HTTP 429"],
-          ["term-tps-small term-tps-when", "45s ago"]]]]]);
+          ["term-tps-small term-tps-when", "45s ago"]]],
+        ["term-tps-glance",
+         [["term-tps-glance-rate", "HTTP 429"]]]]]);
 
 const RATE_LIVE = { ...RATE, live: { window_s: 30, bin_s: 0.5, inflight: 1,
                                      state: "waiting", rate: 0, since_s: 1.2 } };
@@ -640,7 +661,10 @@ check("a retry in flight keeps the failure and the wait in their own areas",
        [["term-tps-rate",
          [["term-tps-big", "HTTP 429"],
           ["term-tps-small term-tps-when", "45s ago"]]],
-        ["term-tps-state", [["term-tps-state-text", "waiting 1.2s"]]]]]);
+        ["term-tps-state", [["term-tps-state-text", "waiting 1.2s"]]],
+        ["term-tps-glance",
+         [["term-tps-glance-rate", "HTTP 429"],
+          ["term-tps-glance-state", "waiting 1.2s"]]]]]);
 
 /* ---- a wait measured against this session's own first token (claunch-xzaza) ---- */
 const BASE = { ...FAST, ttft_ms: 800, ttft_ms_median: 800, ttft_ms_n: 5 };
@@ -730,7 +754,10 @@ check("the overlay's state block says how long the local work has run",
         [["term-tps-big", "38.1 tok/s"],
          ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
          ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
-       ["term-tps-state", [["term-tps-state-text", "working 2m14s"]]]]);
+       ["term-tps-state", [["term-tps-state-text", "working 2m14s"]]],
+       ["term-tps-glance",
+        [["term-tps-glance-rate", "38.1 tok/s · ttft 715ms · cache 97%"],
+         ["term-tps-glance-state", "working 2m14s"]]]]);
 
 ctx.setSessions([{ name: "busywaitbase", harness: "claude", ...busyAgo(134),
                    tps: { ...BASE, live: waitLive(3.2) } }]);

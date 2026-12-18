@@ -62,7 +62,7 @@ globalThis.Toolbar = (() => {
     // never on the row, so they are not named here.
     "term-panesbtn", "term-brief", "term-details",
     "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
-    "term-tps", "term-note", "term-handle", "term-status", "term-defupdate",
+    "term-note", "term-handle", "term-status", "term-defupdate",
     "term-fatal",
   ];
   // Controls that iconify but never leave the row: the goto button is how a
@@ -109,7 +109,7 @@ globalThis.Toolbar = (() => {
   const LIT = ["has-news", "has-resource", "has-pending"];
   const icons = {
     "term-goto": "⇱", "term-pin": "📌", "term-status": "●",
-    "term-handle": "@", "term-tps": "↯", "term-timer": "◷",
+    "term-handle": "@", "term-timer": "◷",
     "term-note": "note",
     "term-timer-skip": "⏭", "term-hold": "⇥", "term-link": "↻", "term-conn": "⇄",
     "term-scroll": "↥", "term-resume": "▶", "term-brief": "▤",

@@ -13564,8 +13564,6 @@ function termUsageParts(data, now = Date.now()) {
 }
 
 function renderTermTps() {
-  const badge = $("term-tps");
-  const stateBadge = $("term-tps-state");
   const overlay = $("term-tps-overlay");
   const s = currentName ? sessionsCache.find((x) => x.name === currentName) : null;
   // Guarded like the callers of this function: the node harnesses slice it
@@ -13575,25 +13573,6 @@ function renderTermTps() {
   const rateText = t && typeof tpsText === "function" ? tpsText(t) : "";
   const stateText = t && typeof tpsStateText === "function" ? tpsStateText(s, t) : "";
   const errCls = t && typeof tpsErrorClass === "function" ? tpsErrorClass(t) : "";
-  if (badge) {
-    badge.classList.toggle("hidden", !t || !rateText);
-    if (t && rateText) {
-      if (badge.textContent !== rateText) badge.textContent = rateText;
-      badge.className = "badge tps" + tpsStaleClass(t) + errCls;
-      badge.title = tpsTooltip(t);
-    }
-  }
-  /* The state word sits in its own badge beside the rate (claunch-7tehu), so
-     the rate stays visible while waiting, working, awaiting input or idle. */
-  if (stateBadge) {
-    stateBadge.classList.toggle("hidden", !t || !stateText);
-    if (t && stateText) {
-      if (stateBadge.textContent !== stateText) stateBadge.textContent = stateText;
-      stateBadge.className = "badge tps-state" + tpsStaleClass(t);
-      const awaiting = typeof tpsAwaiting === "function" ? tpsAwaiting(s) : null;
-      stateBadge.title = awaiting ? awaiting.title : tpsTooltip(t);
-    }
-  }
   if (overlay) {
     // The account usage rides under the throughput, and alone when the
     // session has no throughput reading yet (claunch-f5w4x.2).
@@ -13640,6 +13619,7 @@ function renderTermTps() {
           .filter(Boolean).join(" · "),
         metrics: [lastLat, avgLat, cache].filter(Boolean).join(" · "),
         state: stateText,
+        glanceRate: rateText,
         series,
         title: (l ? (awaitingText ? awaitingText.title : "")
           : (awaitingText ? awaitingText.title : tpsTooltip(t))),
@@ -13705,7 +13685,15 @@ function renderTermTps() {
       }
       const stateBox = parts.state ? el("div", "term-tps-state") : null;
       if (stateBox) stateBox.appendChild(el("span", "term-tps-state-text", parts.state));
-      overlay.replaceChildren(...[rateBox, stateBox, usageBox, chart].filter(Boolean));
+      /* The badge pair that used to sit in the header, moved onto the overlay
+         as its own stacked block (claunch-nj8xk). It repeats the rate and
+         state in the header's pill form without changing the blocks above. */
+      const glanceBox = parts.glanceRate || parts.state ? el("div", "term-tps-glance") : null;
+      if (glanceBox) {
+        if (parts.glanceRate) glanceBox.appendChild(el("span", "term-tps-glance-rate", parts.glanceRate));
+        if (parts.state) glanceBox.appendChild(el("span", "term-tps-glance-state", parts.state));
+      }
+      overlay.replaceChildren(...[rateBox, stateBox, glanceBox, usageBox, chart].filter(Boolean));
       overlay.title = parts.title
         ? (parts.usage && !(t && t.live) ? `${parts.title}\n\n${parts.usage.title}` : parts.title)
         : "";

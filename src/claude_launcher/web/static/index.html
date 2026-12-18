@@ -726,14 +726,9 @@
               aria-pressed="false"
               title="pin this session as a tab">📌</button>
       <span id="term-status" class="badge"></span>
-      <!-- This session's aggregated throughput through the metering shim
-           (tokens/s over the cumulative window), from the same summary the
-           rail row and the card show. Hidden for a session that has none
-           (the OAuth routes never go through the shim). The state word
-           (waiting/working/waiting for input/idle) is its own badge beside
-           it, so the rate stays visible while the state changes. -->
-      <span id="term-tps" class="badge tps hidden"></span>
-      <span id="term-tps-state" class="badge tps-state hidden"></span>
+      <!-- This session's aggregated throughput and state moved from the
+           header into the PTY overlay (#term-tps-overlay), where the badge
+           pair is stacked as a separate block so the header keeps its room. -->
       <!-- The reminder controls, framed as one group: the countdown/switch
            and the skip beside it act on the same clock, and loose in a row
            of a dozen chips they read as two unrelated widgets. The frame
@@ -1151,10 +1146,11 @@
          current session's briefing is open. -->
     <div id="term-brief-pane" class="hidden"></div>
     <div id="terminal">
-      <!-- The same throughput as the header badge, drawn over the top-right
-           corner of the PTY so it can be read without looking away from the
-           screen. Pointer-transparent: it never takes a click or a selection
-           from the terminal under it. -->
+      <!-- The session's throughput, state, usage and timeline, drawn over the
+           top-right corner of the PTY so they can be read without looking away
+           from the screen (the header no longer carries the tps badges).
+           Pointer-transparent: it never takes a click or a selection from the
+           terminal under it. -->
       <div id="term-tps-overlay" class="hidden" aria-hidden="true"></div>
       <!-- The session screen's offline cover (claunch-9ywu0, syncLinkChip):
            up while this terminal's link is down -- reconnecting or given up.
