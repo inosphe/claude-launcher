@@ -155,6 +155,34 @@
     return true;
   }
 
+  /* Close `pane` on `name` if the session screen shows it; false when it is
+     not showing (or the layout helpers are absent, as on the canvas), so the
+     caller opens it instead. threads and qa share one "both" pane: closing
+     one of them leaves the other. */
+  function hidePane(name, pane) {
+    if (typeof sessLayoutFor !== "function" || typeof setSessLayout !== "function") return false;
+    if (globalThis.CanvasPage) return false;
+    const talk = pane === "threads" || pane === "qa";
+    const other = pane === "qa" ? "threads" : "qa";
+    const lay = sessLayoutFor(name) || {};
+    if (lay.float) {
+      const shown = Array.isArray(lay.floatPanes) ? lay.floatPanes : [];
+      if (shown.includes(pane)) {
+        setSessLayout(name, { floatPanes: shown.filter((k) => k !== pane) });
+        return true;
+      }
+      if (talk && shown.includes("both")) {
+        setSessLayout(name, { floatPanes: shown.map((k) => (k === "both" ? other : k)) });
+        return true;
+      }
+      return false;
+    }
+    if (!lay.split) return false;
+    if (lay.pane === pane) { setSessLayout(name, { split: false }); return true; }
+    if (talk && lay.pane === "both") { setSessLayout(name, { pane: other }); return true; }
+    return false;
+  }
+
   const ACTIONS = {
     open_session(args) { return go(String(args.session || "")); },
     session_prev() { return step(-1); },
@@ -166,6 +194,9 @@
       // `item` names the question or thread to land on (a QA key's oldest
       // waiting question); openSessionPane opens the pane alone without one.
       const item = String(args.item || "");
+      // A pane key toggles: the pane already showing on the session on
+      // screen is closed. A press that names an item always opens.
+      if (!item && args.toggle !== false && session === sessionOf(location.hash) && hidePane(session, pane)) return true;
       if (typeof openSessionPane === "function") openSessionPane(session, pane, item, String(args.mid || ""));
       else location.hash = `#/s/${encodeURIComponent(session)}?pane=${encodeURIComponent(pane)}`;
       return true;

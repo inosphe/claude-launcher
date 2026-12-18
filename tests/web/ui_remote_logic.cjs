@@ -45,6 +45,9 @@ vm.runInContext(`
   }
   function openSession(name) { __opened.push(name); location.hash = "#/s/" + encodeURIComponent(name); __nav(); }
   function openSessionPane(s, pane, item) { __panes.push(item ? [s, pane, item] : [s, pane]); }
+  const __layouts = {};
+  function sessLayoutFor(n) { return __layouts[n] || {}; }
+  function setSessLayout(n, patch) { __layouts[n] = { ...sessLayoutFor(n), ...patch }; }
 `, Object.assign(ctx, {
   __sent: sent, __opened: opened, __panes: panesOpened,
   __nav: () => (listeners.hashchange || []).forEach((fn) => fn()),
@@ -96,6 +99,23 @@ assert.deepStrictEqual(Array.from(panesOpened[panesOpened.length - 1]), ["d", "t
 assert.strictEqual(U.command({ action: "open_pane", args: { pane: "nope" } }), false);
 assert.strictEqual(U.command({ action: "open_pane", args: { pane: "qa", session: "q1", item: "qa-1" } }), true);
 assert.deepStrictEqual(Array.from(panesOpened[panesOpened.length - 1]), ["q1", "qa", "qa-1"]);
+// a pane key toggles: the pane showing on the session on screen closes
+const lay = (n) => JSON.parse(JSON.stringify(vm.runInContext(`sessLayoutFor(${JSON.stringify(n)})`, ctx)));
+const opens = panesOpened.length;
+vm.runInContext(`setSessLayout("d", { split: true, pane: "threads" })`, ctx);
+assert.strictEqual(U.command({ action: "open_pane", args: { pane: "threads" } }), true);
+assert.strictEqual(lay("d").split, false, "the split pane closes");
+assert.strictEqual(panesOpened.length, opens, "nothing opened");
+vm.runInContext(`setSessLayout("d", { split: true, pane: "both" })`, ctx);
+assert.strictEqual(U.command({ action: "open_pane", args: { pane: "qa" } }), true);
+assert.strictEqual(lay("d").pane, "threads", "qa leaves the shared pane to threads");
+vm.runInContext(`setSessLayout("d", { split: false, float: true, floatPanes: ["run", "plan"] })`, ctx);
+assert.strictEqual(U.command({ action: "open_pane", args: { pane: "run" } }), true);
+assert.deepStrictEqual(lay("d").floatPanes, ["plan"]);
+assert.strictEqual(U.command({ action: "open_pane", args: { pane: "run" } }), true);
+assert.strictEqual(panesOpened.length, opens + 1, "a pane not showing opens");
+assert.strictEqual(U.command({ action: "open_pane", args: { pane: "plan", toggle: false } }), true);
+assert.strictEqual(panesOpened.length, opens + 2, "toggle: false always opens");
 ctx.location.hash = "#/";
 assert.strictEqual(U.command({ action: "open_pane", args: { pane: "run" } }), false);
 assert.strictEqual(U.command({ action: "open_pane", args: { pane: "run", session: "x" } }), true);
