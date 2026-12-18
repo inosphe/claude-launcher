@@ -202,12 +202,12 @@ html[data-theme="light"] #term-tps-overlay {
   color: var(--term-tps); border-color: var(--term-border);
 }
 html[data-theme="light"] #term-tps-overlay.idle { color: var(--term-tps-idle); }
-html[data-theme="light"] #term-tps-overlay.idle .term-tps-state-text {
+html[data-theme="light"] #term-tps-overlay .term-tps-state-text.term-tps-state-idle {
   color: var(--term-muted);
   background: color-mix(in srgb, var(--term-muted) 14%, transparent);
   border-color: var(--term-divider);
 }
-html[data-theme="light"] #term-tps-overlay.idle .term-tps-state-text::before {
+html[data-theme="light"] #term-tps-overlay .term-tps-state-text.term-tps-state-idle::before {
   background: var(--term-tps-idle);
 }
 html[data-theme="light"] #term-tps-overlay.stale {
@@ -4194,15 +4194,17 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
 #term-tps-overlay .term-tps-state-text { font-size: 11px; line-height: 14px; color: #c9d1d9; }
 /* An idle session has no live rate to sit above the state word, so give the
    lone state word the overlay's own muted pill and indicator instead of
-   leaving it as a bare token under the divider (claunch-nj8xk.1). */
-#term-tps-overlay.idle .term-tps-state-text {
+   leaving it as a bare token under the divider (claunch-nj8xk.1). The class
+   follows the state word itself: the overlay's idle class also covers a busy
+   harness between calls, whose state word is "working". */
+#term-tps-overlay .term-tps-state-text.term-tps-state-idle {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 1px 7px 1px 6px; border-radius: 9px;
   background: rgba(110, 118, 129, 0.16);
   border: 1px solid rgba(139, 148, 158, 0.28);
   color: #8b949e;
 }
-#term-tps-overlay.idle .term-tps-state-text::before {
+#term-tps-overlay .term-tps-state-text.term-tps-state-idle::before {
   content: ""; width: 5px; height: 5px; border-radius: 50%;
   background: #6e7681;
 }

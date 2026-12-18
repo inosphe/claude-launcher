@@ -13697,7 +13697,11 @@ function renderTermTps() {
         if (parts.metrics) rateBox.appendChild(el("span", "term-tps-small term-tps-metrics", parts.metrics));
       }
       const stateBox = parts.state ? el("div", "term-tps-state") : null;
-      if (stateBox) stateBox.appendChild(el("span", "term-tps-state-text", parts.state));
+      if (stateBox) {
+        const stateWord = parts.state === "idle"
+          ? "term-tps-state-text term-tps-state-idle" : "term-tps-state-text";
+        stateBox.appendChild(el("span", stateWord, parts.state));
+      }
       overlay.replaceChildren(...[rateBox, stateBox, usageBox, chart].filter(Boolean));
       overlay.title = parts.title
         ? (parts.usage && !(t && t.live) ? `${parts.title}\n\n${parts.usage.title}` : parts.title)

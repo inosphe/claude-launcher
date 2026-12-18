@@ -416,7 +416,7 @@ check("a quiet session's overlay keeps only its state word",
       ["term-tps-overlay stale idle",
        [["term-tps-rate",
          [["term-tps-small term-tps-when", "deepseek flash · 1h00m ago"]]],
-        ["term-tps-state", [["term-tps-state-text", "idle"]]]]]);
+        ["term-tps-state", [["term-tps-state-text term-tps-state-idle", "idle"]]]]]);
 
 ctx.setCurrent("cached");
 ctx.render();
@@ -486,7 +486,10 @@ check("a session that is not busy keeps the rate and names idle in its own block
         [["term-tps-big", "38.1 tok/s"],
          ["term-tps-small term-tps-when", "deepseek flash · 45s ago"],
          ["term-tps-small term-tps-metrics", "ttft 715ms · cache 97%"]]],
-       ["term-tps-state", [["term-tps-state-text", "idle"]]]]);
+       ["term-tps-state", [["term-tps-state-text term-tps-state-idle", "idle"]]]]);
+check("an idle state word carries the idle class even when the overlay is not idle",
+      [dom["term-tps-overlay"].className, dom["term-tps-overlay"].kids[1].kids[0].className],
+      ["term-tps-overlay", "term-tps-state-text term-tps-state-idle"]);
 
 ctx.setCurrent("whole");
 ctx.render();

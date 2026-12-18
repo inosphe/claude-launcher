@@ -1555,8 +1555,12 @@ def test_the_rail_line_folds_and_the_overlay_is_two_stacked_areas():
     assert "term-tps-glance" not in css and "term-tps-glance" not in js
     assert ('el("div", "term-tps-rate")' in js and 'el("div", "term-tps-state")' in js
             and "[rateBox, stateBox, usageBox, chart]" in js)
-    # An idle session's lone state word carries the overlay's muted pill.
-    assert "#term-tps-overlay.idle .term-tps-state-text" in css
+    # An idle state word carries the overlay's muted pill; the overlay's own
+    # `idle` class also covers busy harnesses between calls (claunch-nj8xk.1).
+    assert "#term-tps-overlay .term-tps-state-text.term-tps-state-idle" in css
+    assert "#term-tps-overlay.idle .term-tps-state-text" not in css
+    assert 'parts.state === "idle"' in js
+    assert '"term-tps-state-text term-tps-state-idle"' in js
 
 
 def test_web_page_draws_an_idle_session_as_none_rather_than_its_last_number():
@@ -1580,8 +1584,8 @@ def test_web_page_draws_an_idle_session_as_none_rather_than_its_last_number():
     assert "`median over ${t.tps_median_n} calls`" in js  # no longer "the last 10 calls"
     assert "in the last ${fmtAge(t.max_age_s)}" in js  # the median names its time bound too
     assert ".sess-brief-tps.idle" in css
-    assert "#term-tps-overlay.idle .term-tps-state-text" in css
-    assert "#term-tps-overlay.idle .term-tps-state-text::before" in css
+    assert "#term-tps-overlay .term-tps-state-text.term-tps-state-idle" in css
+    assert "#term-tps-overlay .term-tps-state-text.term-tps-state-idle::before" in css
     assert "#session-list .rail-tps-line.idle .rail-tps" in css
     assert "#term-tps-overlay.idle" in css
 
