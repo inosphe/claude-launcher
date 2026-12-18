@@ -50,6 +50,8 @@ def test_an_invalid_value_in_the_file_is_rejected():
     ("mode", "turbo"), ("mode", None),
     ("min_idle_seconds", -1), ("min_idle_seconds", "5"), ("min_idle_seconds", True),
     ("min_free_memory_mb", -0.1),
+    ("min_free_disk_mb", -1), ("min_free_disk_mb", "15360"), ("slot_idle_days", -0.5),
+    ("slot_idle_days", True),
     ("min_free_cpu_pct", 100.1), ("min_free_cpu_pct", -1), ("min_free_cpu_pct", float("nan")),
     ("cpu_count", 0), ("cpu_count", 2.5),
     ("cpu_multiplier", 0), ("cpu_multiplier", 17),
@@ -62,6 +64,8 @@ def test_out_of_range_values_are_refused(name, value):
 
 @pytest.mark.parametrize("name,value", [
     ("mode", "disabled"), ("min_idle_seconds", 0), ("min_free_cpu_pct", 100),
+    ("min_free_disk_mb", 0), ("min_free_disk_mb", 15360), ("slot_idle_days", 0),
+    ("slot_idle_days", 7),
     ("min_free_cpu_pct", 0), ("cpu_count", None), ("cpu_multiplier", 16),
     ("budget", {"total": None, "sweep_width": 2}),
 ])
@@ -360,3 +364,17 @@ def test_allow_commands_remote_round_trip_and_the_daemon_switch():
     # The old name is not a setting any more.
     _, errors = wc.apply_remote_change(cfg, {"daemon": "d1", "set": {"command_workspaces": ["gds6"]}})
     assert errors[0]["code"] == "unknown_field"
+
+
+def test_the_disk_settings_default_and_reach_the_policy_and_a_daemon():
+    """claunch-f4ucp: min_free_disk_mb 15 GB and slot_idle_days 7 by default,
+    both in the policy, the remote view and a daemon's change request."""
+    cfg = wc.defaults()
+    assert (cfg["min_free_disk_mb"], cfg["slot_idle_days"]) == (15360, 7)
+    assert wc.to_policy(cfg).min_free_disk_mb == 15360
+    view = wc.remote_view(cfg)
+    assert (view["min_free_disk_mb"], view["slot_idle_days"]) == (15360, 7)
+    new, errors = wc.apply_remote_change(
+        with_daemon(cfg), {"daemon": "d1", "set": {"min_free_disk_mb": 20480, "slot_idle_days": 3}})
+    assert errors == []
+    assert (new["min_free_disk_mb"], new["slot_idle_days"]) == (20480, 3)

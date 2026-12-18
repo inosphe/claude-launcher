@@ -355,3 +355,86 @@ def test_a_lease_whose_checkout_fails_the_same_way_is_released_with_the_error(tm
 @pytest.mark.parametrize("value, want", [(3, 3), (None, 2), (0, 2), (True, 2), ("4", 2)])
 def test_the_lease_carries_the_repeat_count(value, want):
     assert wl.checkout_repeat_of({} if value is None else {"checkout_repeat": value}) == want
+
+
+# ---- last use, idle slots and free disk (claunch-f4ucp) ---------------------- #
+
+def test_taking_and_giving_back_a_slot_records_its_last_use(tmp_path):
+    repo, sha, _ = make_repo(tmp_path, SUITE)
+    slot = _acquire(repo, sha)
+    taken = slots.last_used(slot.dir)
+    assert (slot.dir / slots.USED).exists() and taken > 0
+    slots.mark_used(slot.dir, now=1000)
+    slots.release(slot, print)
+    assert slots.last_used(slot.dir) >= taken
+
+
+def test_a_slot_without_the_stamp_is_dated_by_its_files(tmp_path):
+    slot_dir = tmp_path / "slot"
+    (slot_dir / slots.CHECKOUT).mkdir(parents=True)
+    assert slots.last_used(slot_dir) > 0
+    (slot_dir / slots.USED).write_text("not a number")
+    assert slots.last_used(slot_dir) > 0
+
+
+def test_idle_slots_go_and_recent_or_held_ones_stay(tmp_path):
+    repo, sha, _ = make_repo(tmp_path, SUITE)
+    one, two, three = _acquire(repo, sha), _acquire(repo, sha), _acquire(repo, sha)
+    slots.release(one, print)
+    slots.release(two, print)
+    now = 10 * 86400 + 5000.0
+    slots.mark_used(one.dir, now=now - 8 * 86400)   # idle for 8 days
+    slots.mark_used(two.dir, now=now - 2 * 86400)   # used 2 days ago
+    slots.mark_used(three.dir, now=now - 30 * 86400)  # old stamp, but held
+    said = []
+    removed = slots.prune_idle(7, said.append, now=now)
+    assert [p.name for p in removed] == ["1"]
+    assert _slot_dirs() == ["2", "3"]
+    assert any("removed idle slot" in line and "1970-" in line for line in said)
+    slots.release(three, print)
+    assert slots.prune_idle(0, print, now=now) == []
+    assert _slot_dirs() == ["2", "3"]
+
+
+def test_low_disk_removes_free_slots_oldest_use_first_until_enough(tmp_path, monkeypatch):
+    repo, sha, _ = make_repo(tmp_path, SUITE)
+    a, b, c, held = (_acquire(repo, sha) for _ in range(4))
+    for slot in (a, b, c):
+        slots.release(slot, print)
+    slots.mark_used(a.dir, now=3000)
+    slots.mark_used(b.dir, now=1000)   # oldest
+    slots.mark_used(c.dir, now=2000)
+    slots.mark_used(held.dir, now=1)   # older still, but a lease holds it
+    free = {"mb": 100.0}
+    real = slots._try_remove
+
+    def removing(slot_dir, say):
+        free["mb"] += 50
+        return real(slot_dir, say)
+
+    monkeypatch.setattr(slots, "_try_remove", removing)
+    said = []
+    removed = slots.prune_for_disk(180, said.append, free=lambda: free["mb"])
+    monkeypatch.setattr(slots, "_try_remove", real)
+    assert [p.name for p in removed] == ["2", "3"]
+    assert _slot_dirs() == ["1", "4"]
+    assert any("for free disk" in line and "50 MB freed" in line for line in said)
+    slots.release(held, print)
+
+
+def test_low_disk_with_nothing_free_removes_nothing(tmp_path):
+    repo, sha, _ = make_repo(tmp_path, SUITE)
+    held = _acquire(repo, sha)
+    assert slots.prune_for_disk(10 ** 9, print, free=lambda: 1.0) == []
+    assert _slot_dirs() == ["1"]
+    slots.release(held, print)
+    # Enough free disk, or no measurement: nothing to do.
+    assert slots.prune_for_disk(100, print, free=lambda: 200.0) == []
+    assert slots.prune_for_disk(100, print, free=lambda: None) == []
+    assert _slot_dirs() == ["1"]
+
+
+def test_disk_free_measures_the_nearest_existing_parent(tmp_path):
+    free, where = slots.disk_free(tmp_path / "not" / "yet")
+    assert free is not None and free > 0
+    assert where

@@ -148,6 +148,8 @@ class WorkerProcess:
                  status_file: Optional[Path] = None,
                  measure: Callable[[], wp.Reading] = lambda: wm.measure(interval=0.5),
                  meter: Optional[wu.UsageMeter] = None,
+                 disk: Optional[Callable[[], tuple]] = None,
+                 slots_root: Optional[Path] = None,
                  transport_for: Optional[Callable[[str, dict], Any]] = None,
                  lease_factory: Callable[..., wl.LeaseRun] = wl.LeaseRun,
                  platform: Optional[dict] = None,
@@ -161,6 +163,8 @@ class WorkerProcess:
         self.status_file = status_file
         self._measure = measure
         self._meter = meter or wu.UsageMeter()
+        self.slots_root = slots_root
+        self._disk = disk or (lambda: worker_slots.disk_free(self.slots_root))
         self._hub: Optional[wt.RelayHub] = None
         self._transport_for = transport_for or self._default_transport
         self._lease_factory = lease_factory
@@ -313,15 +317,64 @@ class WorkerProcess:
             self._reading_at = now
         return self._reading
 
+    async def reading_with_disk(self) -> wp.Reading:
+        """:meth:`reading` with free disk measured now, not cached: the disk
+        check holds before every lease (claunch-f4ucp), and a lease that
+        just started may already have written gigabytes."""
+        reading = await self.reading()
+        free, where = await asyncio.to_thread(self._disk)
+        self._reading = dataclasses.replace(reading, disk_free_mb=free, disk_path=where or "")
+        return self._reading
+
     async def decide(self) -> wp.Decision:
         self.reload()
-        reading = await self.reading()
+        reading = await self.reading_with_disk()
         before = self.decision
         self.decision = wp.evaluate(self.policy(), reading, active_workers=self.used())
+        if self.decision.code == "low_disk" and await self._free_disk():
+            reading = await self.reading_with_disk()
+            self.decision = wp.evaluate(self.policy(), reading, active_workers=self.used())
         d = self.decision
         if before is None or (before.accept, before.code) != (d.accept, d.code):
             log.info("policy: %s", "takes work" if d.accept else f"takes no work ({d.code}): {d.reason}")
         return self.decision
+
+    async def _free_disk(self) -> bool:
+        """Below ``min_free_disk_mb``: remove free checkout slots, oldest use
+        first, until the volume has enough (claunch-f4ucp). True when any
+        slot went. A slot a lease holds is never touched."""
+        need = float(self.cfg.get("min_free_disk_mb") or 0)
+
+        def free() -> Optional[float]:
+            return self._disk()[0]
+
+        removed = await asyncio.to_thread(
+            worker_slots.prune_for_disk, need, lambda line: log.info("checkout slots: %s", line),
+            root=self.slots_root, free=free)
+        return bool(removed)
+
+    async def prune_idle(self) -> None:
+        """Remove free slots unused for ``slot_idle_days`` (claunch-f4ucp)."""
+        days = float(self.cfg.get("slot_idle_days") or 0)
+        if days <= 0:
+            return
+        try:
+            await asyncio.to_thread(worker_slots.prune_idle, days,
+                                    lambda line: log.info("checkout slots: %s", line),
+                                    root=self.slots_root)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("checkout slots: idle prune: %s", exc)
+
+    def disk_doc(self) -> Optional[dict]:
+        """Free disk on the slots volume and the threshold, for the heartbeat
+        and the status file (claunch-f4ucp); None before the first reading."""
+        r = self._reading
+        if r is None:
+            return None
+        return {"free_mb": None if r.disk_free_mb is None else round(r.disk_free_mb),
+                "min_free_mb": self.cfg.get("min_free_disk_mb"),
+                "path": r.disk_path or None,
+                "low": wp.low_disk(self.policy(), r)}
 
     def policy_state(self) -> dict:
         d = self.decision
@@ -424,6 +477,7 @@ class WorkerProcess:
             "transport": self._transport_kind(conn),
             "process_started_at": self._started_iso(),
             "policy_state": self.policy_state(),
+            "disk": self.disk_doc(),
             "config": wc.remote_view(self.cfg),
             "last_change": copy.deepcopy(self.cfg.get("last_change")),
             "remote_edit": bool(conn.entry.get("remote_edit", True)),
@@ -639,6 +693,10 @@ class WorkerProcess:
             self.running.pop(lid, None)
             self._wake.set()
             self.write_status()
+            if not self._stop.is_set():
+                # The lease gave its slot back: slots nobody used for
+                # slot_idle_days go now (claunch-f4ucp).
+                asyncio.ensure_future(self.prune_idle())
 
     def _halt(self, entry: Running, why: str) -> None:
         entry.why_stopped = why
@@ -677,6 +735,7 @@ class WorkerProcess:
             "started_at": self.started_at,
             "interval": min(intervals),
             "decision": self.decision.to_dict() if self.decision else None,
+            "disk": self.disk_doc(),
             "active_workers": self.used(),
             "budget": self._budget_doc(),
             "platform": self._platform_doc(),
@@ -709,7 +768,9 @@ class WorkerProcess:
         # Slots of workspaces the worker no longer has, and slots an earlier
         # run could not remove (claunch-i5bqz.41).
         await asyncio.to_thread(worker_slots.prune, list(self.cfg["workspaces"]),
-                                lambda line: log.info("checkout slots: %s", line))
+                                lambda line: log.info("checkout slots: %s", line),
+                                root=self.slots_root)
+        await self.prune_idle()
         for conn in self.conns.values():
             if conn.task is None:
                 conn.task = asyncio.ensure_future(self._connection(conn))

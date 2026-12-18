@@ -46142,7 +46142,8 @@ const POOL_MODES = ["dedicated", "workstation", "disabled"];
    for commands that are not pytest. */
 const POOL_POLICY_FIELDS = [
   ["min_idle_seconds", "int"], ["min_free_memory_mb", "int"],
-  ["min_free_cpu_pct", "num"], ["cpu_count", "int?"], ["cpu_multiplier", "num"],
+  ["min_free_cpu_pct", "num"], ["min_free_disk_mb", "int"], ["slot_idle_days", "num"],
+  ["cpu_count", "int?"], ["cpu_multiplier", "num"],
   ["budget.total", "int?"], ["budget.sweep_width", "int?"], ["budget.targeted_width", "int?"],
   ["uv_system_certs", "bool"], ["allow_commands", "bool"],
 ];
@@ -46153,12 +46154,42 @@ function poolFieldValue(cfg, field) {
   return raw === undefined || raw === null ? "" : String(raw);
 }
 
+/* Free disk on a worker's checkout-slots volume against its min_free_disk_mb
+   (claunch-f4ucp), from the heartbeat's `disk`. Shown whether or not the
+   worker is busy; a worker refusing leases for low disk is marked; a worker
+   from before the field says "unknown". */
+function poolDiskGb(mb) {
+  return typeof mb === "number" ? (mb / 1024).toFixed(1) : "?";
+}
+
+function poolDiskFact(rec) {
+  const disk = rec.disk;
+  const policy = rec.policy_state;
+  if (!disk || typeof disk !== "object") {
+    const span = el("span", "pool-disk", tx("pool.fact.disk-unknown"));
+    span.dataset.poolDisk = "unknown";
+    return span;
+  }
+  const refusing = !!(policy && policy.code === "low_disk");
+  const low = refusing || disk.low === true;
+  const text = disk.min_free_mb
+    ? tx("pool.fact.disk", { path: disk.path || "", free: poolDiskGb(disk.free_mb), min: poolDiskGb(disk.min_free_mb) })
+    : tx("pool.fact.disk-nomin", { path: disk.path || "", free: poolDiskGb(disk.free_mb) });
+  const span = el("span", `pool-disk${low ? " pool-refusing" : ""}`,
+    refusing ? `${text} ${tx("pool.fact.disk-refusing")}` : text);
+  span.dataset.poolDisk = refusing ? "refusing" : (low ? "low" : "ok");
+  span.title = `${disk.free_mb === null || disk.free_mb === undefined ? "?" : disk.free_mb} MB / ${disk.min_free_mb || 0} MB`;
+  return span;
+}
+
 /* Literal tx() calls only: tests/web/i18n_check.js finds the catalog's readers
    by their literal keys. */
 const POOL_FIELD_TEXT = {
   "min_idle_seconds": () => tx("pool.field.min-idle"),
   "min_free_memory_mb": () => tx("pool.field.min-memory"),
   "min_free_cpu_pct": () => tx("pool.field.min-cpu"),
+  "min_free_disk_mb": () => tx("pool.field.min-disk"),
+  "slot_idle_days": () => tx("pool.field.slot-idle-days"),
   "cpu_count": () => tx("pool.field.cpu-count"),
   "cpu_multiplier": () => tx("pool.field.cpu-multiplier"),
   "budget.total": () => tx("pool.field.budget-total"),
@@ -46632,6 +46663,7 @@ function poolWorkerRow(rec, pool) {
     sweep: use.sweep || 0, sweepWidth: budget.sweep_width === undefined ? "?" : budget.sweep_width,
     targeted: use.targeted || 0, targetedWidth: budget.targeted_width === undefined ? "?" : budget.targeted_width,
   })));
+  facts.appendChild(poolDiskFact(rec));
   const policy = rec.policy_state;
   const accepting = !!(policy && policy.eligible);
   const why = policy && Array.isArray(policy.reasons) && policy.reasons.length

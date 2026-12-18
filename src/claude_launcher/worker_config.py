@@ -13,6 +13,13 @@ Fields (all optional in the file; a missing one takes its default):
     min_idle_seconds    >= 0
     min_free_memory_mb  >= 0
     min_free_cpu_pct    0..100
+    min_free_disk_mb    >= 0 (default 15360): free disk the volume holding the
+                        checkout slots needs before any lease, in every mode;
+                        below it the worker first removes free slots, oldest
+                        use first, then takes no lease (claunch-f4ucp). 0: off.
+    slot_idle_days      >= 0 (default 7): a free checkout slot unused for this
+                        many days is removed at ``worker run`` start and after a
+                        lease gives its slot back. 0: never.
     cpu_count           >= 1, or null for every logical CPU
     cpu_multiplier      > 0 and <= 16
     uv_system_certs     true | false (default false): the workspace setup command
@@ -84,7 +91,7 @@ from . import worker_policy as wp
 LOCAL = "local"
 POLICY_FIELDS = (
     "mode", "min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct",
-    "cpu_count", "cpu_multiplier", "budget", "uv_system_certs", "allow_commands",
+    "min_free_disk_mb", "slot_idle_days", "cpu_count", "cpu_multiplier", "budget", "uv_system_certs", "allow_commands",
 )
 BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
 MAX_MULTIPLIER = 16.0
@@ -118,6 +125,8 @@ def defaults() -> Dict[str, Any]:
         "min_idle_seconds": wp.DEFAULT_MIN_IDLE_SECONDS,
         "min_free_memory_mb": wp.DEFAULT_MIN_FREE_MEMORY_MB,
         "min_free_cpu_pct": wp.DEFAULT_MIN_FREE_CPU_PCT,
+        "min_free_disk_mb": wp.DEFAULT_MIN_FREE_DISK_MB,
+        "slot_idle_days": wp.DEFAULT_SLOT_IDLE_DAYS,
         "cpu_count": wp.logical_cpus(),
         "cpu_multiplier": wp.DEFAULT_CPU_MULTIPLIER,
         "budget": {"total": None, "sweep_width": None, "targeted_width": None},
@@ -156,7 +165,7 @@ def validate_field(name: str, value: Any) -> Any:
         if value not in wp.MODES:
             raise ValueError(f"mode: must be one of {', '.join(wp.MODES)}, got {value!r}")
         return value
-    if name in ("min_idle_seconds", "min_free_memory_mb"):
+    if name in ("min_idle_seconds", "min_free_memory_mb", "min_free_disk_mb", "slot_idle_days"):
         return _number(name, value, 0)
     if name == "min_free_cpu_pct":
         return _number(name, value, 0, 100)
@@ -388,6 +397,7 @@ def to_policy(cfg: Dict[str, Any]) -> wp.Policy:
         min_idle_seconds=cfg["min_idle_seconds"],
         min_free_memory_mb=cfg["min_free_memory_mb"],
         min_free_cpu_pct=cfg["min_free_cpu_pct"],
+        min_free_disk_mb=cfg["min_free_disk_mb"],
         cpu_count=cfg["cpu_count"],
         cpu_multiplier=cfg["cpu_multiplier"],
         budget=wp.Budget(**cfg["budget"]),

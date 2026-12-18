@@ -85,6 +85,7 @@ OS_NAMES = ("windows", "linux", "macos")
 #: Fields a daemon may ask a worker to change (docs/test-worker-pool.md 5.1,
 #: claunch-i5bqz.3 CONTRACT). Range checks are the worker's.
 REMOTE_FIELDS = ("mode", "min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct",
+                 "min_free_disk_mb", "slot_idle_days",
                  "cpu_count", "cpu_multiplier", "budget", "uv_system_certs",
                  "allow_commands")
 BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
@@ -372,6 +373,19 @@ def _activity(value) -> Optional[dict]:
         if progress:
             out["pytest"] = progress
     return out
+
+
+def _disk(value: dict) -> dict:
+    """A heartbeat's ``disk`` (claunch-f4ucp) with its numbers checked: a
+    value that is not a finite number becomes None."""
+    def num(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v \
+                or v in (float("inf"), float("-inf")):
+            return None
+        return v
+    path = value.get("path")
+    return {"free_mb": num(value.get("free_mb")), "min_free_mb": num(value.get("min_free_mb")),
+            "path": str(path)[:260] if path else None, "low": value.get("low") is True}
 
 
 def _str_list(value) -> List[str]:
@@ -800,6 +814,11 @@ class WorkerPool:
         for key in ("budget", "policy_state", "config", "last_change"):
             if isinstance(body.get(key), dict):
                 rec[key] = body[key]
+        # Free disk on the worker's slots volume and its min_free_disk_mb
+        # (claunch-f4ucp): {free_mb, min_free_mb, path, low}. A worker from
+        # before the field sends none and the record keeps no value.
+        if isinstance(body.get("disk"), dict):
+            rec["disk"] = _disk(body["disk"])
         if isinstance(body.get("remote_edit"), bool):
             rec["remote_edit"] = body["remote_edit"]
         if body.get("transport") in TRANSPORTS:

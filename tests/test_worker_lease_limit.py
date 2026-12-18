@@ -64,7 +64,7 @@ def _worker(tmp_path):
     return wproc.WorkerProcess(
         "w1", config_file=tmp_path / "wcfg" / "config.json",
         status_file=tmp_path / "wcfg" / "status.json",
-        measure=lambda: IDLE, platform=PLATFORM)
+        measure=lambda: IDLE, platform=PLATFORM, disk=lambda: (10 ** 7, "X:\\"))
 
 
 def _start(worker, repo, sha, tree, files, *, limit=None, timeout=None, baseline=False):

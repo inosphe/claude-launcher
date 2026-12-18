@@ -448,7 +448,7 @@ def register(sub) -> None:
     cfg_sub = cfg.add_subparsers(dest="config_command")
     setp = cfg_sub.add_parser(
         "set", help="KEY VALUE ...: mode, min_idle_seconds, min_free_memory_mb, "
-        "min_free_cpu_pct, cpu_count, cpu_multiplier, uv_system_certs (true|false), "
+        "min_free_cpu_pct, min_free_disk_mb, slot_idle_days, cpu_count, cpu_multiplier, uv_system_certs (true|false), "
         "allow_commands (true|false: whether this worker runs commands that are not pytest), "
         "budget.total|sweep_width|targeted_width"
     )

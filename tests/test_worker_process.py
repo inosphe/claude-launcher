@@ -84,7 +84,13 @@ class Recorder:
         return [p for k, p in self.calls if key is None or k == key]
 
 
+#: Free disk the tests report unless they say otherwise: far above the
+#: default min_free_disk_mb, so the machine's own disk decides nothing.
+PLENTY_DISK = (10 ** 7, "X:\\")
+
+
 def make_worker(tmp_path, *, recorder=None, lease_factory=wl.LeaseRun, **kw):
+    kw.setdefault("disk", lambda: PLENTY_DISK)
     return wproc.WorkerProcess(
         "w1", config_file=tmp_path / "wcfg" / "config.json",
         status_file=tmp_path / "wcfg" / "status.json",
@@ -662,6 +668,82 @@ def test_bodies_carry_the_transport_and_the_idle_signal(tmp_path):
     assert {b["process_started_at"] for b in beats.values()} == {started}
     worker.started_at += 3600
     assert worker._started_iso() != started
+
+
+
+# --------------------------------------------------------------------------- #
+# free disk (claunch-f4ucp)
+# --------------------------------------------------------------------------- #
+
+def _disk_worker(tmp_path, monkeypatch, free, frees_to):
+    """A worker whose slots volume has ``free["mb"]`` MiB; pruning sets it to
+    ``frees_to`` and records its call."""
+    calls = []
+
+    def prune_for_disk(need, say, *, root=None, free=None):
+        calls.append(need)
+        if frees_to is None:
+            return []
+        state["mb"] = frees_to
+        return [tmp_path / "slot"]
+
+    state = free
+    monkeypatch.setattr(wproc.worker_slots, "prune_for_disk", prune_for_disk)
+    worker = make_worker(tmp_path, disk=lambda: (state["mb"], "C:\\"))
+    worker.reload(force=True)
+    return worker, calls
+
+
+def test_low_disk_prunes_slots_then_takes_the_lease(tmp_path, monkeypatch):
+    worker, calls = _disk_worker(tmp_path, monkeypatch, {"mb": 9800.0}, frees_to=20000.0)
+    d = asyncio.run(worker.decide())
+    assert calls == [15360] and d.accept
+    assert worker.disk_doc() == {"free_mb": 20000, "min_free_mb": 15360, "path": "C:\\",
+                                 "low": False}
+
+
+def test_low_disk_with_nothing_to_prune_refuses_with_the_reason(tmp_path, monkeypatch):
+    worker, calls = _disk_worker(tmp_path, monkeypatch, {"mb": 9800.0}, frees_to=None)
+    d = asyncio.run(worker.decide())
+    assert calls == [15360]
+    assert (d.accept, d.code, d.reason) == (False, "low_disk", "C:\\ 9800 MB free, needs 15360 MB")
+    state = worker.policy_state()
+    assert state["code"] == "low_disk" and state["reasons"] == [d.reason]
+    assert worker.disk_doc()["low"] is True
+    assert worker.status_doc()["disk"]["free_mb"] == 9800
+
+
+def test_the_disk_is_measured_for_every_decision(tmp_path, monkeypatch):
+    """The cached reading (READING_TTL) does not cover disk: a lease that has
+    just started may already have written gigabytes."""
+    free = {"mb": 50000.0}
+    worker, calls = _disk_worker(tmp_path, monkeypatch, free, frees_to=None)
+    assert asyncio.run(worker.decide()).accept
+    free["mb"] = 100.0
+    assert asyncio.run(worker.decide()).code == "low_disk"
+    assert calls == [15360]
+
+
+def test_the_heartbeat_carries_the_disk(tmp_path, monkeypatch):
+    worker, _ = _disk_worker(tmp_path, monkeypatch, {"mb": 30000.4}, frees_to=None)
+    write_config(tmp_path / "wcfg" / "config.json", {"lan": {"url": "http://127.0.0.1:9"}})
+    worker.reload(force=True)
+    asyncio.run(worker.decide())
+    conn = next(iter(worker.conns.values()))
+    assert worker._heartbeat_body(conn)["disk"] == {"free_mb": 30000, "min_free_mb": 15360,
+                                                    "path": "C:\\", "low": False}
+
+
+def test_idle_slots_are_pruned_with_the_configured_days(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(wproc.worker_slots, "prune_idle",
+                        lambda days, say, *, root=None: seen.append(days) or [])
+    worker = make_worker(tmp_path)
+    worker.reload(force=True)
+    asyncio.run(worker.prune_idle())
+    worker.cfg["slot_idle_days"] = 0
+    asyncio.run(worker.prune_idle())
+    assert seen == [7.0]
 
 
 # --------------------------------------------------------------------------- #

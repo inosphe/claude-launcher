@@ -36,6 +36,15 @@
       <p class="help" data-help="min_free_cpu_pct"></p>
     </section>
     <section>
+      <h2>Disk</h2>
+      <label for="min_free_disk_mb">Minimum free disk (MB)</label>
+      <input id="min_free_disk_mb" name="min_free_disk_mb" type="number" min="0" step="1">
+      <p class="help" data-help="min_free_disk_mb"></p>
+      <label for="slot_idle_days">Remove unused checkout slots after (days)</label>
+      <input id="slot_idle_days" name="slot_idle_days" type="number" min="0" step="1">
+      <p class="help" data-help="slot_idle_days"></p>
+    </section>
+    <section>
       <h2>CPU Utilization</h2>
       <label for="cpu_count">CPU count</label>
       <input id="cpu_count" name="cpu_count" type="number" min="1" step="1">
