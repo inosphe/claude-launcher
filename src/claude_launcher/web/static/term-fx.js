@@ -26,6 +26,8 @@ globalThis.TermFx = (() => {
   const CHAIN_GAP_S = 3.0;    // a call this soon after the previous extends the chain
   const CHAIN_IDLE_S = 6.0;   // silence this long ends the chain
   const SEED_FRESH_S = 1.5;   // calls this recent launch pulses on the first feed
+  const DURATION_FLOOR_MS = 250;   // faster calls sit at the short/thin end
+  const DURATION_CEIL_MS = 30000;  // this slow or slower sits at the long/thick end
   const MAX_PULSES = 48;
   const MAX_SPARKS = 240;
   const MAX_RINGS = 12;
@@ -52,6 +54,29 @@ globalThis.TermFx = (() => {
     }
     out.sort((a, b) => a - b);
     return out;
+  }
+
+  /* The daemon's call objects ({at, ms}) when present, else legacy times as
+     calls with an unknown duration (ms undefined). */
+  function finiteCalls(times, calls) {
+    if (Array.isArray(calls)) {
+      const out = [];
+      for (const c of calls) {
+        if (!c || typeof c !== "object") continue;
+        const at = Number(c.at);
+        if (!Number.isFinite(at)) continue;
+        let ms;
+        if (c.ms === null) ms = null;
+        else if (c.ms !== undefined) {
+          const v = Number(c.ms);
+          ms = Number.isFinite(v) && v >= 0 ? v : undefined;
+        } else ms = undefined;
+        out.push({ at, ms });
+      }
+      out.sort((a, b) => a.at - b.at);
+      return out;
+    }
+    return finiteTimes(times).map((t) => ({ at: t, ms: undefined }));
   }
 
   /* Calls per second over `windowS` seconds up to `nowS`. */
@@ -119,13 +144,53 @@ globalThis.TermFx = (() => {
     return rgba(rgbAt(heat), alpha);
   }
 
+  /* How long a call took, 0..1 on a log scale: a call under a quarter second
+     is nearly 0 (short, thin, quick), thirty seconds or more is 1 (long, thick,
+     slow). Calls without a duration keep the middle of the scale. */
+  function durationFactor(ms) {
+    const v = Number(ms);
+    if (ms === null || ms === undefined || !Number.isFinite(v) || v < 0) return 0.35;
+    if (v <= DURATION_FLOOR_MS) return 0;
+    const f = Math.log(v / DURATION_FLOOR_MS)
+      / Math.log(DURATION_CEIL_MS / DURATION_FLOOR_MS);
+    return clamp(f, 0, 1);
+  }
+
+  /* Average run time, in milliseconds, of the finished calls inside the
+     trailing window; null when none carries a duration. Calls still running
+     (ms null) are left out so a long call in flight does not skew the mean. */
+  function avgDuration(calls, nowS, windowS = WINDOW_S) {
+    if (!Array.isArray(calls)) return null;
+    const floor = nowS - windowS;
+    let sum = 0, n = 0;
+    for (const c of calls) {
+      if (!c || typeof c !== "object") continue;
+      const at = Number(c.at);
+      if (!Number.isFinite(at) || at < floor || at > nowS) continue;
+      if (c.ms === null || c.ms === undefined) continue;
+      const ms = Number(c.ms);
+      if (!Number.isFinite(ms) || ms < 0) continue;
+      sum += ms;
+      n++;
+    }
+    return n ? sum / n : null;
+  }
+
+  function formatDuration(ms) {
+    const s = Math.max(0, Number(ms) || 0) / 1000;
+    return s >= 10 ? `${s.toFixed(0)}s` : `${s.toFixed(1)}s`;
+  }
+
   /* The one-line reading beside the canvas. */
-  function statsText(rate, chain, available = true) {
+  function statsText(rate, chain, available = true, avgMs = null) {
     if (available === false) return "—";
     const r = Math.max(0, Number(rate) || 0);
     const shown = r >= 10 ? r.toFixed(0) : r.toFixed(1);
     let text = `⚡ ${shown}/s`;
     if (chain >= 2) text += ` · chain ×${chain}`;
+    if (avgMs !== null && avgMs !== undefined && Number.isFinite(Number(avgMs))) {
+      text += ` · ⏱ avg ${formatDuration(avgMs)}`;
+    }
     return text;
   }
 
@@ -161,6 +226,8 @@ globalThis.TermFx = (() => {
     let rings = [];
     let statsShown = "";
     let callsSeen = 0;
+    let avgMs = null;
+    let lastPulse = null;
 
     function ensureCtx() {
       if (ctxTried) return ctx;
@@ -205,26 +272,44 @@ globalThis.TermFx = (() => {
       });
     }
 
-    function spawnPulse(strength) {
+    function spawnPulse(strength, call) {
+      const hasMs = !!(call && call.ms !== null && call.ms !== undefined
+        && Number.isFinite(Number(call.ms)));
+      const live = !!(call && call.ms === null);
+      const ms = hasMs ? Math.max(0, Number(call.ms)) : null;
+      // Colour and the waves belong to the call rate and chain (hot); the run
+      // time is its own axis on the pulse's shape: fast calls are short, thin
+      // and quick, slow calls are long, thick and linger.
+      const factor = live ? 0.9 : durationFactor(hasMs ? ms : undefined);
       const hot = clamp(heatOf(targetHeat, chain) * 0.7 + (strength || 0) * 0.3, 0, 1);
-      const speed = 240 + hot * 880 + random() * 180;
+      const pace = live ? 0.55 : (hasMs ? 1.25 - factor * 0.65 : 1.0);
+      const speed = (240 + hot * 880 + random() * 180) * pace;
       const baseY = h > 0 ? h : 18;
+      const tailLen = (36 + factor * 270) * (live ? 1.15 : 1) + hot * 30;
+      const size = 1.4 + factor * 4.8 + hot * 1.2 + (live ? 0.6 : 0);
       const p = {
         x: -14 - random() * 10,
         y: baseY * (0.28 + random() * 0.44),
         speed,
-        tailLen: 60 + hot * 170,
-        size: 2.2 + hot * 3.2,
+        tailLen,
+        size,
         heat: hot,
         age: 0,
         life: Math.max(0.6, ((w || 640) + 100) / speed),
+        durationMs: ms,
+        running: live,
+        factor,
       };
       pulses.push(p);
       if (pulses.length > MAX_PULSES) pulses.splice(0, pulses.length - MAX_PULSES);
-      const burst = 3 + Math.floor(hot * 7);
+      const burst = 2 + Math.floor(factor * 6 + hot * 3 + (live ? 2 : 0));
       for (let i = 0; i < burst; i++) emitSpark(p.x, p.y, hot, 1);
       flash = Math.max(flash, 0.3 + hot * 0.5);
       callsSeen += 1;
+      lastPulse = {
+        tailLen: p.tailLen, size: p.size, speed: p.speed,
+        durationMs: p.durationMs, running: p.running, factor: p.factor,
+      };
       // A long chain sends a ripple across the strip as a visible milestone.
       if (chain >= 4 && chain % 3 === 0 && rings.length < MAX_RINGS) {
         rings.push({
@@ -241,7 +326,7 @@ globalThis.TermFx = (() => {
     }
 
     function updateStats() {
-      const text = statsText(rate, chain, available);
+      const text = statsText(rate, chain, available, avgMs);
       if (statsEl && text !== statsShown) {
         statsEl.textContent = text;
         statsShown = text;
@@ -249,9 +334,13 @@ globalThis.TermFx = (() => {
     }
 
     /* Take one answer from the daemon: `times` are epoch seconds within the
-       daemon's trailing window, `nowS` the daemon's own clock at the read. */
-    function feed(times, nowS) {
-      const list = finiteTimes(times);
+       daemon's trailing window, `nowS` the daemon's own clock at the read.
+       `calls`, when the daemon sends them, is the same list of calls with
+       each call's run time ({at, ms}); without it the calls are read from
+       `times` and carry no duration. */
+    function feed(times, nowS, calls) {
+      const records = finiteCalls(times, calls);
+      const list = records.map((r) => r.at);
       const serverNowS = Number.isFinite(Number(nowS)) ? Number(nowS) : nowMs() / 1000;
       clockOffsetMs = nowMs() - serverNowS * 1000;
       available = true;
@@ -259,19 +348,20 @@ globalThis.TermFx = (() => {
       if (lastSeenS === null) {
         // The first read seeds the clock: do not replay the whole window as
         // a burst; calls in the last moment still light the line at once.
-        fresh = list.filter((t) => serverNowS - t <= SEED_FRESH_S);
-        if (list.length) lastSeenS = list[list.length - 1];
-      } else if (list.length && list[list.length - 1] < lastSeenS - 5) {
+        fresh = records.filter((r) => serverNowS - r.at <= SEED_FRESH_S);
+        if (records.length) lastSeenS = records[records.length - 1].at;
+      } else if (records.length && records[records.length - 1].at < lastSeenS - 5) {
         // The reading rolled back (another session's transcript, a rewound
         // file): re-anchor instead of replaying.
-        lastSeenS = list[list.length - 1];
+        lastSeenS = records[records.length - 1].at;
       } else {
-        fresh = list.filter((t) => t > lastSeenS);
-        if (fresh.length) lastSeenS = fresh[fresh.length - 1];
+        fresh = records.filter((r) => r.at > lastSeenS);
+        if (fresh.length) lastSeenS = fresh[fresh.length - 1].at;
       }
       rate = rateOf(list, serverNowS, WINDOW_S);
       chain = chainOf(list, serverNowS, CHAIN_GAP_S, CHAIN_IDLE_S);
       targetHeat = heatOf(rate, chain);
+      avgMs = avgDuration(records, serverNowS, WINDOW_S);
       if (!list.length) {
         chain = 0;
         targetHeat = 0;
@@ -279,10 +369,10 @@ globalThis.TermFx = (() => {
           lastSeenS = null;
         }
       }
-      for (const t of fresh) {
-        const ageS = Math.max(0, serverNowS - t);
+      for (const call of fresh) {
+        const ageS = Math.max(0, serverNowS - call.at);
         const strength = Math.max(0.15, 1 - ageS * 0.5);
-        spawnPulse(strength);
+        spawnPulse(strength, call);
       }
       if (fresh.length && !running) heat = Math.max(heat, targetHeat * 0.5);
       updateStats();
@@ -303,6 +393,7 @@ globalThis.TermFx = (() => {
       pulses = []; sparks = []; rings = [];
       timesEmpty();
       heat = 0; flash = 0; phase = 0; callsSeen = 0;
+      avgMs = null; lastPulse = null;
       available = true;
       updateStats();
     }
@@ -392,19 +483,22 @@ globalThis.TermFx = (() => {
 
       for (const p of pulses) {
         const col = rgbAt(clamp(p.heat + (p.age / p.life) * 0.15, 0, 1));
-        const tail = p.tailLen * (0.7 + 0.5 * (p.age / p.life));
+        // A call still running breathes in place so it reads differently
+        // from a finished one on the strip.
+        const breathe = p.running ? 0.75 + 0.35 * Math.sin(p.age * 12) : 1;
+        const tail = p.tailLen * (0.7 + 0.5 * (p.age / p.life)) * breathe;
         const grad = ctx.createLinearGradient(p.x - tail, p.y, p.x, p.y);
         grad.addColorStop(0, rgba(col, 0));
         grad.addColorStop(0.7, rgba(col, 0.55));
         grad.addColorStop(1, "rgba(255, 255, 255, 0.95)");
         ctx.strokeStyle = grad;
         ctx.lineCap = "round";
-        ctx.lineWidth = p.size * 0.75;
+        ctx.lineWidth = p.size * 0.75 * breathe;
         ctx.beginPath();
         ctx.moveTo(p.x - tail, p.y);
         ctx.lineTo(p.x, p.y);
         ctx.stroke();
-        const rad = p.size * (2.2 + heat * 1.7);
+        const rad = p.size * (2.2 + heat * 1.7) * (p.running ? 1.25 : 1);
         const rg = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, rad);
         rg.addColorStop(0, "rgba(255, 255, 255, 0.96)");
         rg.addColorStop(0.35, rgba(col, 0.85));
@@ -450,7 +544,7 @@ globalThis.TermFx = (() => {
         running, available, rate, chain, heat, targetHeat,
         pulses: pulses.length, sparks: sparks.length, rings: rings.length,
         callsSeen, lastSeenS, width: w, height: h,
-        stats: statsShown,
+        stats: statsShown, avgMs, lastPulse,
       };
     }
 
@@ -467,6 +561,7 @@ globalThis.TermFx = (() => {
 
   return {
     create, rateOf, chainOf, heatOf, colorAt, rgbAt, statsText,
+    durationFactor, avgDuration,
     WINDOW_S, CHAIN_GAP_S, CHAIN_IDLE_S,
   };
 })();

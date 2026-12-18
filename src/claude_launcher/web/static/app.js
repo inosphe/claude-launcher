@@ -29419,9 +29419,10 @@ async function refreshTermWindow() {
    The header's fx toggle turns on one extra line inside the measurement
    window strip: a canvas (term-fx.js) that draws the attached session's tool
    calls as light. GET /api/sessions/<name>/tool-pulse hands back the call
-   times over the trailing window, and while the line is on screen the page
-   asks it every 400ms, so a call lights a pulse within a fraction of a
-   second. Off (the default), the strip is what it was: only the session's
+   times over the trailing window (and, from claunch-01zv7.1, each call's run
+   time as {at, ms}), and while the line is on screen the page asks it every
+   400ms, so a call lights a pulse within a fraction of a second. Off (the
+   default), the strip is what it was: only the session's
    test window rows and the keep-warm line. The canvas element is kept across
    the strip's 1s repaint (termFxLine moves the same node in), so the
    animation and its bitmap survive; leaving the terminal or turning the
@@ -29470,7 +29471,7 @@ function termFxLine() {
     termFxStats = el("span", "tw-fx-stats");
     termFxStats.id = "term-fx-stats";
     termFxStats.title =
-      "tool calls over the last 30 seconds, and the current chain of back-to-back calls";
+      "tool calls over the last 30 seconds, the current chain of back-to-back calls, and the average run time of finished calls";
     line.appendChild(termFxCanvas);
     line.appendChild(termFxStats);
     termFxLineEl = line;
@@ -29538,7 +29539,11 @@ async function termFxTick() {
     const ctl = termFxControllerFor();
     if (!ctl) return;
     if (doc && doc.available === false) ctl.markUnavailable();
-    else ctl.feed((doc && doc.times) || [], (doc && doc.now) || Date.now() / 1000);
+    else ctl.feed(
+      (doc && doc.times) || [],
+      (doc && doc.now) || Date.now() / 1000,
+      doc && Array.isArray(doc.calls) ? doc.calls : null,
+    );
   } catch {
     /* offline: the health poll owns saying so; the line keeps its last state */
   } finally {

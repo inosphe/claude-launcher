@@ -1261,6 +1261,129 @@ def test_tool_pulse_keeps_the_window_oldest_first():
     assert ctxsize.tool_pulse([now + 5, now - 10], now=now) == [now - 10]
 
 
+def claude_tool_use(cid: str, at: float, side: bool = False) -> str:
+    return json.dumps({
+        "type": "assistant", "isSidechain": side, "timestamp": _iso(at),
+        "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": cid, "name": "Bash", "input": {}}]},
+    })
+
+
+def claude_tool_result(cid: str, at: float, side: bool = False) -> str:
+    return json.dumps({
+        "type": "user", "isSidechain": side, "timestamp": _iso(at),
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": cid, "content": ""}]},
+    })
+
+
+def codex_tool_item(kind: str, cid: str, at: float) -> str:
+    return json.dumps({
+        "timestamp": _iso(at), "type": "response_item",
+        "payload": {"type": kind, "call_id": cid, "output": ""},
+    })
+
+
+def pi_tool_line(cid: str, at: float, result: bool = False) -> str:
+    if result:
+        return json.dumps({
+            "type": "message", "timestamp": _iso(at),
+            "message": {"role": "toolResult", "toolCallId": cid, "content": []},
+        })
+    return json.dumps({
+        "type": "message", "timestamp": _iso(at),
+        "message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": cid, "name": "bash"}]},
+    })
+
+
+def test_tool_durations_pair_start_and_result_by_call_id(home, tmp_path):
+    now = time.time()
+    sdef = _claude_session(
+        tmp_path,
+        claude_tool_use("a", now - 100.0),
+        claude_tool_result("a", now - 98.6),       # 1.4 s
+        claude_tool_use("b", now - 90.0),
+        claude_tool_use("c", now - 80.5),
+        claude_tool_result("c", now - 80.0),       # 0.5 s
+        claude_tool_use("d", now - 70.0),          # still running
+        claude_tool_result("never", now - 60.0),   # a result with no start
+    )
+    calls = ctxsize.tool_pulse_calls_for_session(sdef)
+    by_id = {c["id"]: c for c in calls}
+    assert by_id["a"]["ms"] == 1400 and by_id["c"]["ms"] == 500
+    assert by_id["b"]["ms"] is None and by_id["d"]["ms"] is None
+    assert "never" not in by_id and len(calls) == 4
+    assert all(c["ms"] is None or c["ms"] >= 0 for c in calls)
+
+
+def test_tool_durations_read_codex_and_pi_transcripts(tmp_path):
+    now = time.time()
+    codex = [
+        codex_tool_item("function_call", "c1", now - 20.0),
+        codex_tool_item("function_call_output", "c1", now - 19.25),
+        codex_tool_item("custom_tool_call", "c2", now - 10.0),
+        codex_tool_item("custom_tool_call_output", "c2", now - 8.5),
+    ]
+    path = write_jsonl(tmp_path, *codex)
+    calls = ctxsize._tool_read_tail(path, now - ctxsize.TOOL_WINDOW).calls
+    assert [(c["id"], c["ms"]) for c in calls] == [("c1", 750), ("c2", 1500)]
+
+    pi = [pi_tool_line("p1", now - 15.0), pi_tool_line("p1", now - 14.75, result=True),
+          pi_tool_line("p2", now - 5.0)]
+    path2 = tmp_path / "pi.jsonl"
+    path2.write_text("\n".join(pi) + "\n", encoding="utf-8")
+    calls = ctxsize._tool_read_tail(path2, now - ctxsize.TOOL_WINDOW).calls
+    assert [(c["id"], c["ms"]) for c in calls] == [("p1", 250), ("p2", None)]
+
+
+def test_tool_durations_follow_an_append_from_pending_to_finished(home, tmp_path):
+    now = time.time()
+    sdef = _claude_session(tmp_path, claude_tool_use("a", now - 40.0))
+    path = ctxsize.transcript_of(sdef)
+    first = ctxsize.tool_pulse_calls_for_session(sdef)
+    assert first is not None and first[0]["ms"] is None
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(claude_tool_result("a", now - 38.0) + "\n")
+    after = ctxsize.tool_pulse_calls_for_session(sdef)
+    assert len(after) == 1 and after[0]["ms"] == 2000
+    # The cached answer is not mutated by the caller's reading.
+    assert first[0]["ms"] is None
+
+
+def test_tool_durations_ignore_sidechain_calls(home, tmp_path):
+    now = time.time()
+    sdef = _claude_session(
+        tmp_path,
+        claude_tool_use("s", now - 20.0, side=True),
+        claude_tool_result("s", now - 19.0, side=True),
+        claude_tool_use("m", now - 10.0),
+        claude_tool_result("m", now - 9.5),
+    )
+    calls = ctxsize.tool_pulse_calls_for_session(sdef)
+    assert [(c["id"], c["ms"]) for c in calls] == [("m", 500)]
+
+
+def test_tool_pulse_calls_keeps_the_window_oldest_first():
+    now = 1000.0
+    calls = [
+        {"at": now - 90, "ms": 100, "id": "x"},
+        {"at": now - 5, "ms": 1200, "id": "b"},
+        {"at": now - 40, "ms": 50, "id": "y"},
+        {"at": now - 1, "ms": None, "id": "c"},
+        {"at": now - 20, "ms": 300, "id": "a"},
+        {"at": now + 5, "ms": 10, "id": "z"},
+    ]
+    got = ctxsize.tool_pulse_calls(calls, now=now, window=30)
+    assert got == [
+        {"at": now - 20, "ms": 300},
+        {"at": now - 5, "ms": 1200},
+        {"at": now - 1, "ms": None},
+    ]
+    assert ctxsize.tool_pulse_calls([], now=now, window=30) == []
+    assert ctxsize.tool_pulse_calls(None, now=now, window=30) == []
+
+
 def test_session_tool_pulse_api(home, tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
@@ -1275,7 +1398,13 @@ def test_session_tool_pulse_api(home, tmp_path, monkeypatch):
     def fake_times(sdef):
         return list(times) if sdef.name == "a" else None
 
+    def fake_calls(sdef):
+        if sdef.name != "a":
+            return None
+        return [{"at": t, "ms": 500, "id": f"i{i}"} for i, t in enumerate(sorted(times))]
+
     monkeypatch.setattr(ctxsize, "tool_times_for_session", fake_times)
+    monkeypatch.setattr(ctxsize, "tool_pulse_calls_for_session", fake_calls)
 
     async def run():
         manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
@@ -1299,10 +1428,14 @@ def test_session_tool_pulse_api(home, tmp_path, monkeypatch):
             assert len(body["times"]) == 2
             assert body["times"] == sorted(body["times"])
             assert all(abs(body["now"] - t) <= 31 for t in body["times"])
+            assert len(body["calls"]) == 2
+            assert [c["at"] for c in body["calls"]] == body["times"]
+            assert all(c["ms"] == 500 and set(c) == {"at", "ms"} for c in body["calls"])
             # No transcript: a reading, just an empty one.
             resp = await client.get("/api/sessions/b/tool-pulse", headers=headers)
             body = await resp.json()
             assert body["available"] is False and body["times"] == []
+            assert body["calls"] == []
             # Bad window values are refused.
             for bad in ("soon", "0", "9999"):
                 assert (await client.get(
