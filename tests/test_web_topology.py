@@ -739,6 +739,7 @@ CHECKS = [
         "cf2landing_check.js",
         "moveplan_check.js",
         "termwindow_check.js",
+        "termfx_check.js",
         "keepwarm_check.js",
         "termtimers_check.js",
         "termprocs_check.js",
