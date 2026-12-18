@@ -816,6 +816,11 @@ function openControlSocket() {
     if (globalThis.CanvasPage && typeof globalThis.CanvasPage.reattach === "function") {
       globalThis.CanvasPage.reattach();
     }
+    // A desk controller finds this tab by its hello (ui-remote.js,
+    // claunch-h2fou); every new socket needs one.
+    if (globalThis.UiRemote && typeof globalThis.UiRemote.connected === "function") {
+      globalThis.UiRemote.connected();
+    }
   };
   sock.onmessage = (ev) => controlMessage(sock, ev);
   sock.onclose = (ev) => controlClosed(sock, ev);
@@ -854,6 +859,13 @@ function controlMessage(sock, ev) {
   if (msg.type === "thread") {
     if (globalThis.ThreadsPane && typeof globalThis.ThreadsPane.push === "function") {
       globalThis.ThreadsPane.push({id: msg.id, seq: msg.seq});
+    }
+    return;
+  }
+  // A desk controller's key (daemon/ui_remote.py, claunch-h2fou).
+  if (msg.type === "ui_command") {
+    if (globalThis.UiRemote && typeof globalThis.UiRemote.command === "function") {
+      globalThis.UiRemote.command(msg);
     }
     return;
   }
