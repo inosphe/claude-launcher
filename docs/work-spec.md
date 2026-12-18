@@ -671,6 +671,7 @@ permissions:
   milestone.verify.waive: {agent: deny}
   milestone.export:   {agent: deny}
   milestone.decision.answer: {agent: deny}
+  milestone.run.stop.agent:  {agent: allow}
   milestone.decision.new:    {agent: deny}
   milestone.reject:          {agent: deny}
 ```
@@ -684,6 +685,7 @@ permissions:
 | `milestone.verify.waive` | deny | 마일스톤 확인 항목을 실행 확인 없이 닫는다(`claunch milestone verify waive`, 거절 시 exit 9). 결과 기록(`verify record`)은 이 표의 대상이 아니다 |
 | `milestone.export` | deny | gds6 명세를 내보내며 gds6의 끝난 묶음을 다시 연다 |
 | `milestone.decision.answer` | deny | gds6 결정 카드에 사람의 선택을 쓴다(`milestone gds6 decision answer`, 거절 시 exit 9) |
+| `milestone.run.stop.agent` | allow | 에이전트 세션이 gds6 배달 실행을 직접 중단하고 스레드에 보고한다(`milestone unlock stop --apply`, 거절 시 gds6를 부르지 않고 exit 9). 사용자 지시(th-9e6516 m-67ded38f)에 따라 기본값이 allow다 |
 | `milestone.decision.new` | deny | gds6 결정함에 질문 카드를 연다(`milestone gds6 decision new`, 거절 시 exit 9) |
 | `milestone.reject` | deny | gds6 설계 회차를 반려해 다음 회차를 연다(`milestone gds6 reject --apply`, 거절 시 exit 9). 미리보기(`--apply` 없음)는 읽기만 해서 표의 대상이 아니다 |
 

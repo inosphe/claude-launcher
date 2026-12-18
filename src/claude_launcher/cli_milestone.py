@@ -1072,11 +1072,20 @@ def _unlock_stop_agent(args, board, conn: dict, caller: str, session: str, fail,
     stopped, 1 refused (409 job running/queued, stale, run_ended; 403 the
     permission is off) with nothing posted, 2 unreachable, 64 usage (no
     claunch session)."""
-    from . import daemon_client, milestone_unlock as mu, planner_scheduler as ps
+    from . import daemon_client, milestone_unlock as mu, permissions, planner_scheduler as ps
+    from .cli_spec import _actor
     from .planner_http import Refused, Unreachable
     if not session:
         return fail("usage", "stop --apply: run it from a claunch session -- the stop is sent as "
                              "that agent session (CLAUNCH_SESSION is not set)")
+    # gds6 cannot read claunch's permission table, so it is checked here,
+    # before anything is sent (gds6-0qw1.78).
+    allowed, why = permissions.allows("milestone.run.stop.agent", _actor())
+    if not allowed:
+        if args.json:
+            print(json.dumps({"ok": False, "result": "denied", "error": why}, ensure_ascii=False, indent=2))
+        print(f"error: {why}", file=sys.stderr)
+        return 9
     try:
         out = mu.stop_apply(board, args.spec, args.scope, reason=args.reason, conn=conn,
                             caller=caller, run=args.run, request_id=args.request_id)
@@ -1084,8 +1093,12 @@ def _unlock_stop_agent(args, board, conn: dict, caller: str, session: str, fail,
         return fail("unreachable", str(exc) or "no answer")
     except Refused as exc:
         code = ps.code_of(exc)
-        return fail("refused", f"gds6 did not stop the run: {exc}" + (f" [{code}]" if code else ""),
-                    code=code, body=exc.body)
+        exit_, meaning = ps.AGENT_STOP_REFUSALS.get(code, (1, ""))
+        result = "usage" if exit_ == 64 else "refused"
+        lost = ps.agent_stop_result(exc.body)["lost"] if code == "job_active" else None
+        return fail(result, f"gds6 did not stop the run: {exc}" + (f" [{code}]" if code else "")
+                    + (f" -- {meaning}" if meaning else ""),
+                    code=code, body=exc.body, **({"lost": lost} if lost else {}))
     except ValueError as exc:
         return fail("usage", str(exc))
     except milestone.MilestoneError as exc:

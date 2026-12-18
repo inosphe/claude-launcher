@@ -1494,26 +1494,34 @@ def _count(value) -> str:
     return "알 수 없음"
 
 
-def _job(value) -> str:
+def _job(lost: dict) -> str:
+    """``<status> <attempts>`` of the run's last job (``abandoned 3/3``),
+    ``없음`` when gds6 sent ``null``, ``알 수 없음`` when it sent nothing."""
+    value = lost.get("last_job")
     if isinstance(value, dict):
-        parts = [str(value.get(k)) for k in ("job_id", "id", "kind", "status") if value.get(k)]
-        return " ".join(dict.fromkeys(parts)) or "알 수 없음"
-    if value in (None, ""):
-        return "알 수 없음" if value is None else "없음"
+        attempts = value.get("attempts")
+        if isinstance(attempts, dict):
+            attempts = "/".join(str(attempts.get(k)) for k in ("used", "max") if attempts.get(k) is not None)
+        parts = [str(x) for x in (value.get("status"), attempts) if x not in (None, "")]
+        return " ".join(parts) or str(value.get("job_id") or "알 수 없음")
+    if value is None:
+        return "없음" if lost.get("last_job_sent") else "알 수 없음"
     return str(value)
 
 
 def agent_stop_report(out: dict, session: str, reason: str) -> str:
-    """The one-line report of an agent's stop, for the thread: the run, its
-    scope and frame when known, why, and what the stop lost."""
+    """The one-line report of an agent's stop, for the thread, in the form
+    gds6-0qw1.78 gives -- ``run.<id> 중단(agent: sched, 이유: ...) -- 열린 질문
+    2, 고른 답 1, 마지막 job abandoned 3/3`` -- with the run's scope and frame
+    when known (s1433)."""
     where = ", ".join(x for x in (f"scope {out['scope']}" if out.get("scope") else "",
                                   f"frame {out['frame']}" if out.get("frame") else "") if x)
     lost = out["result"]["lost"]
-    return (f"run.{out['run']} 중단됨 (agent: {session})"
+    return (f"run.{out['run']} 중단(agent: {session}, 이유: {reason})"
             + (f" [{where}]" if where else "")
-            + f" — {reason}; 잃은 것: 열린 질문 {_count(lost.get('open_questions'))}, "
+            + f" -- 열린 질문 {_count(lost.get('open_questions'))}, "
               f"고른 답 {_count(lost.get('chosen_answers'))}, "
-              f"마지막 작업 {_job(lost.get('last_job'))}")
+              f"마지막 job {_job(lost)}")
 
 
 def agent_stopped_text(out: dict, session: str, reason: str) -> str:

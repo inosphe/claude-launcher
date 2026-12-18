@@ -28,6 +28,7 @@ globalThis.MilestoneSettings = (() => {
   const ACTION_TEXT = {
     "milestone.reject": "설계 회차를 gds6로 되돌린다 (milestone gds6 reject --apply)",
     "milestone.decision.answer": "gds6 결정 카드에 답을 쓴다 (milestone gds6 decision answer)",
+    "milestone.run.stop.agent": "gds6 배달 실행을 직접 중단하고 보고한다 (milestone unlock stop --apply)",
     "milestone.decision.new": "gds6에 새 결정 카드를 만든다 (milestone gds6 decision new)",
     "milestone.export": "마일스톤을 gds6로 내보낸다 (milestone gds6 export)",
     "milestone.verify.waive": "verify 항목을 실행하지 않고 면제한다 (milestone verify waive)",

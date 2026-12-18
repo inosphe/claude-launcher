@@ -259,21 +259,43 @@ def stop_by_agent(conn: dict, run_id: str, **kw) -> dict:
 LOST_KEYS = ("open_questions", "chosen_answers", "last_job")
 
 
+#: gds6's refusals of an agent's stop (gds6-0qw1.78), as the CLI explains
+#: them: ``(exit, what it means)``. 1 is "refused", 64 "usage" (the call was
+#: malformed on this side).
+AGENT_STOP_REFUSALS = {
+    "job_active": (1, "the run's last job is running or queued -- stop it once that job ends"),
+    "run_ended": (1, "the run has already ended"),
+    "request_id_reused": (1, "this request id was used for another request"),
+    "no_run": (1, "gds6 has no such run"),
+    "agent_needs_session": (64, "gds6 got no x-gds6-session header"),
+    "caller_mismatch": (64, "the caller and the x-gds6-session header differ"),
+    "bad_reason": (64, "gds6 refused the reason (1..500 characters)"),
+}
+
+
 def agent_stop_result(answer: Any) -> dict:
     """gds6's answer to :func:`stop_by_agent`, read into ``{written,
-    action_id, replayed, lost: {open_questions, chosen_answers, last_job}}``.
+    action_id, replayed, stopped_by, lost: {open_questions, chosen_answers,
+    last_job}}`` -- the one reader of that shape.
 
-    The draft shape (gds6-0qw1.78, not final): ``{written: true, action_id,
-    lost: {open_questions, chosen_answers, last_job}}``; a ``lost`` key may
-    also sit at the top level. A list is kept as it came, so its length and
-    its items can both be shown. A key gds6 did not send is ``None`` --
-    unknown, which a reader never prints as zero."""
+    The shape (gds6-0qw1.78, s6451 th-16de28 m-4314a3c6): ``201 {written:
+    true, needs_person: false, stopped_by: {kind: "agent", session, reason,
+    at}, lost: {open_questions: int, chosen_answers: [{key, option, by}],
+    last_job: {job_id, status, attempts} | null}, action_id, kind: "stop_run",
+    run_id, frame_id, before, after, evidence, revertible: false}``. The same
+    ``request_id`` again answers ``200 replayed: true`` with the first answer,
+    which is a stop written. A key gds6 did not send is ``None`` -- unknown,
+    which a reader never prints as zero; ``last_job: null`` (sent) is no job."""
     a = answer if isinstance(answer, dict) else {}
     lost_raw = a.get("lost") if isinstance(a.get("lost"), dict) else {}
     lost = {k: (lost_raw[k] if k in lost_raw else a.get(k)) for k in LOST_KEYS}
-    return {"written": a.get("written") is True or bool(a.get("action_id")),
+    lost["last_job_sent"] = "last_job" in lost_raw or "last_job" in a
+    replayed = a.get("replayed") is True
+    stopped_by = a.get("stopped_by") if isinstance(a.get("stopped_by"), dict) else {}
+    return {"written": a.get("written") is True or replayed,
             "action_id": str(a.get("action_id") or ""),
-            "replayed": bool(a.get("replayed")),
+            "replayed": replayed,
+            "stopped_by": stopped_by,
             "lost": lost}
 
 
