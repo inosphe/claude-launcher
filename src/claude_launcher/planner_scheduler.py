@@ -34,7 +34,7 @@ import re
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from . import planner_http
 from .planner_http import Refused, Unreachable
@@ -237,6 +237,44 @@ def stop_run(conn: dict, run_id: str, *, person: str = "", expect: Optional[dict
         if expect:
             extra["expect"] = {k: expect.get(k) for k in ("round", "round_stage", "scan_id")}
     return _write(conn, f"/api/scheduler/runs/{_q(run_id)}/stop", extra, **kw)
+
+
+def stop_by_agent(conn: dict, run_id: str, **kw) -> dict:
+    """Stop a delivery run as the calling agent session (gds6-0qw1.78,
+    claunch-5snza): ``caller_kind: "agent"``, the session in
+    :data:`planner_http.SESSION_HEADER` (the connection's ``session``), no
+    person's card. gds6 checks ``permissions.milestone.run.stop.agent``
+    (403 when off) and answers 409 when the run's last job is running or
+    queued, or the run ended or moved on. The answer is read by
+    :func:`agent_stop_result` -- the one place that knows its shape."""
+    if not str(conn.get("session") or "").strip():
+        raise ValueError("an agent's stop names its session (x-gds6-session); "
+                         "this call has none -- run it from a claunch session")
+    if kw.pop("dry_run", False):
+        raise ValueError("an agent's stop is the write; its judgement is stop_run without person")
+    return _write(conn, f"/api/scheduler/runs/{_q(run_id)}/stop", {"caller_kind": "agent"}, **kw)
+
+
+#: What an agent's stop loses, as :func:`agent_stop_result` reads it.
+LOST_KEYS = ("open_questions", "chosen_answers", "last_job")
+
+
+def agent_stop_result(answer: Any) -> dict:
+    """gds6's answer to :func:`stop_by_agent`, read into ``{written,
+    action_id, replayed, lost: {open_questions, chosen_answers, last_job}}``.
+
+    The draft shape (gds6-0qw1.78, not final): ``{written: true, action_id,
+    lost: {open_questions, chosen_answers, last_job}}``; a ``lost`` key may
+    also sit at the top level. A list is kept as it came, so its length and
+    its items can both be shown. A key gds6 did not send is ``None`` --
+    unknown, which a reader never prints as zero."""
+    a = answer if isinstance(answer, dict) else {}
+    lost_raw = a.get("lost") if isinstance(a.get("lost"), dict) else {}
+    lost = {k: (lost_raw[k] if k in lost_raw else a.get(k)) for k in LOST_KEYS}
+    return {"written": a.get("written") is True or bool(a.get("action_id")),
+            "action_id": str(a.get("action_id") or ""),
+            "replayed": bool(a.get("replayed")),
+            "lost": lost}
 
 
 def revert(conn: dict, action_id: str, **kw) -> dict:
