@@ -22326,12 +22326,12 @@ async def h_session_tool_pulse(request: web.Request) -> web.Response:
         return json_error(
             400, f"'window' must be greater than 0 and at most {int(ctxsize.TOOL_WINDOW)}")
     sdef = getattr(session, "sdef", None)
-    times = await asyncio.to_thread(ctxsize.tool_times_for_session, sdef)
-    calls = await asyncio.to_thread(ctxsize.tool_pulse_calls_for_session, sdef)
+    state = await asyncio.to_thread(ctxsize.tool_pulse_state_for_session, sdef)
+    times, calls = state if state is not None else (None, None)
     now = time.time()
     return json_response({
         "session": session.sdef.name,
-        "available": times is not None,
+        "available": state is not None,
         "window": window,
         "now": now,
         "times": ctxsize.tool_pulse(times, now=now, window=window),

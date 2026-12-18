@@ -259,6 +259,46 @@ function build() {
   check("feed reads calls when times are absent",
         n === 1 && callsOnly.ctl.state().avgMs === 800 && callsOnly.ctl.state().pulses === 1,
         callsOnly.ctl.state());
+
+  // A call seen running on one poll and finished on the next takes its real
+  // run time when the result arrives (the 400ms poll can miss the middle).
+  const resolved = build();
+  resolved.ctl.feed([999], 1000, [{ at: 999, ms: null }]);
+  const liveShape = resolved.ctl.state().lastPulse;
+  check("a call first seen running starts at the middle of the scale",
+        liveShape && liveShape.running === true && liveShape.factor === 0.45,
+        liveShape);
+  resolved.ctl.feed([999], 1001, [{ at: 999, ms: 1500 }]);
+  const doneShape = resolved.ctl.state().lastPulse;
+  check("a call that finishes between polls takes its real run time",
+        resolved.ctl.state().pulses === 1 && doneShape.running === false
+        && doneShape.durationMs === 1500
+        && doneShape.factor === TermFx.durationFactor(1500)
+        && resolved.ctl.state().avgMs === 1500,
+        [doneShape, resolved.ctl.state()]);
+  resolved.ctl.feed([999], 1002, [{ at: 999, ms: 1500 }]);
+  check("a finished call is not resolved twice",
+        resolved.ctl.state().pulses === 1 && resolved.ctl.state().callsSeen === 1);
+
+  // When the live pulse already left the strip, finishing launches its own.
+  const late = build();
+  late.ctl.feed([999], 1000, [{ at: 999, ms: null }]);
+  late.ctl.setRunning(true);
+  for (let i = 0; i < 160; i++) {
+    late.setClock(1000 * 1000 + 20 * (i + 1));
+    late.tick();
+  }
+  check("the live pulse leaves the strip while the call is still running",
+        late.ctl.state().pulses === 0, late.ctl.state());
+  late.ctl.feed([999], 1030, [{ at: 999, ms: 20000 }]);
+  const lateShape = late.ctl.state().lastPulse;
+  check("a slow call finishing after its live pulse left shows its duration",
+        late.ctl.state().pulses === 1 && lateShape.running === false
+        && lateShape.durationMs === 20000
+        && lateShape.factor === TermFx.durationFactor(20000)
+        && lateShape.tailLen > 36 + TermFx.durationFactor(20000) * 270,
+        [lateShape, late.ctl.state()]);
+  late.ctl.setRunning(false);
 }
 
 /* ---- the page wiring ---------------------------------------------------- */

@@ -934,6 +934,18 @@ def tool_times_for_session(sdef) -> Optional[List[float]]:
     return None if state is None else state.times
 
 
+def tool_pulse_state_for_session(sdef) -> Optional[Tuple[List[float], List[dict]]]:
+    """``(times, calls)`` from one cached read of the session's transcript, or
+    ``None`` when there is no transcript to read. The two lists come from the
+    same snapshot so a reader that needs both (the tool-pulse route) looks the
+    transcript up once and reports one moment. The lists are the cache's own:
+    read them, do not change them."""
+    state = _tool_state_for_session(sdef)
+    if state is None:
+        return None
+    return state.times, state.calls
+
+
 def tool_pulse_calls_for_session(sdef) -> Optional[List[dict]]:
     """The tool calls behind :func:`tool_times_for_session`, with their run
     time when the transcript pairs them: chronological dicts

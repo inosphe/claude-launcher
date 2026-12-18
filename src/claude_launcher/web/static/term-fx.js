@@ -228,6 +228,11 @@ globalThis.TermFx = (() => {
     let callsSeen = 0;
     let avgMs = null;
     let lastPulse = null;
+    // Last observed run time of each call in the window, keyed by
+    // "<at>#<ordinal>" (calls started in the same message share `at` but
+    // always enter and leave the window together). A null that turns into a
+    // number means the call finished since the last poll.
+    let seenMs = new Map();
 
     function ensureCtx() {
       if (ctxTried) return ctx;
@@ -272,18 +277,21 @@ globalThis.TermFx = (() => {
       });
     }
 
-    function spawnPulse(strength, call) {
+    function spawnPulse(strength, call, key) {
       const hasMs = !!(call && call.ms !== null && call.ms !== undefined
         && Number.isFinite(Number(call.ms)));
       const live = !!(call && call.ms === null);
       const ms = hasMs ? Math.max(0, Number(call.ms)) : null;
       // Colour and the waves belong to the call rate and chain (hot); the run
       // time is its own axis on the pulse's shape: fast calls are short, thin
-      // and quick, slow calls are long, thick and linger.
-      const factor = live ? 0.9 : durationFactor(hasMs ? ms : undefined);
+      // and quick, slow calls are long, thick and linger. A call still running
+      // has no known run time yet, so it sits at the middle of the scale and
+      // breathes until the result arrives.
+      const factor = live ? 0.45 : durationFactor(hasMs ? ms : undefined);
       const hot = clamp(heatOf(targetHeat, chain) * 0.7 + (strength || 0) * 0.3, 0, 1);
-      const pace = live ? 0.55 : (hasMs ? 1.25 - factor * 0.65 : 1.0);
-      const speed = (240 + hot * 880 + random() * 180) * pace;
+      const pace = live ? 0.8 : (hasMs ? 1.25 - factor * 0.65 : 1.0);
+      const baseSpeed = 240 + hot * 880 + random() * 180;
+      const speed = baseSpeed * pace;
       const baseY = h > 0 ? h : 18;
       const tailLen = (36 + factor * 270) * (live ? 1.15 : 1) + hot * 30;
       const size = 1.4 + factor * 4.8 + hot * 1.2 + (live ? 0.6 : 0);
@@ -291,6 +299,7 @@ globalThis.TermFx = (() => {
         x: -14 - random() * 10,
         y: baseY * (0.28 + random() * 0.44),
         speed,
+        baseSpeed,
         tailLen,
         size,
         heat: hot,
@@ -299,6 +308,7 @@ globalThis.TermFx = (() => {
         durationMs: ms,
         running: live,
         factor,
+        key: key || null,
       };
       pulses.push(p);
       if (pulses.length > MAX_PULSES) pulses.splice(0, pulses.length - MAX_PULSES);
@@ -333,6 +343,36 @@ globalThis.TermFx = (() => {
       }
     }
 
+    /* A call first seen while running finished since the last poll: give its
+       pulse the real run time. If the live pulse is still on screen it takes
+       the finished shape in place; once it has left the strip the finished
+       call launches its own pulse so a slow call always shows its length. */
+    function finishPulse(ms) {
+      const factor = durationFactor(ms);
+      return {
+        factor,
+        pace: 1.25 - factor * 0.65,
+        tailLen: 36 + factor * 270,
+        size: 1.4 + factor * 4.8,
+      };
+    }
+
+    function resolvePulse(p, ms) {
+      const shape = finishPulse(ms);
+      p.running = false;
+      p.durationMs = ms;
+      p.factor = shape.factor;
+      p.speed = p.baseSpeed * shape.pace;
+      p.tailLen = shape.tailLen + p.heat * 30;
+      p.size = shape.size + p.heat * 1.2;
+      p.life = Math.max(0.6, ((w || 640) + 100) / p.speed);
+      flash = Math.max(flash, 0.3 + p.heat * 0.5);
+      lastPulse = {
+        tailLen: p.tailLen, size: p.size, speed: p.speed,
+        durationMs: ms, running: false, factor: p.factor,
+      };
+    }
+
     /* Take one answer from the daemon: `times` are epoch seconds within the
        daemon's trailing window, `nowS` the daemon's own clock at the read.
        `calls`, when the daemon sends them, is the same list of calls with
@@ -340,10 +380,22 @@ globalThis.TermFx = (() => {
        `times` and carry no duration. */
     function feed(times, nowS, calls) {
       const records = finiteCalls(times, calls);
+      const ord = new Map();
+      const nextSeen = new Map();
+      for (const r of records) {
+        const n = ord.get(r.at) || 0;
+        ord.set(r.at, n + 1);
+        r.key = `${r.at}#${n}`;
+        if (r.ms !== undefined) nextSeen.set(r.key, r.ms);
+      }
+      const previous = seenMs;
+      seenMs = nextSeen;
       const list = records.map((r) => r.at);
       const serverNowS = Number.isFinite(Number(nowS)) ? Number(nowS) : nowMs() / 1000;
       clockOffsetMs = nowMs() - serverNowS * 1000;
       available = true;
+      const wasSeeded = lastSeenS !== null;
+      let rolled = false;
       let fresh = [];
       if (lastSeenS === null) {
         // The first read seeds the clock: do not replay the whole window as
@@ -353,6 +405,7 @@ globalThis.TermFx = (() => {
       } else if (records.length && records[records.length - 1].at < lastSeenS - 5) {
         // The reading rolled back (another session's transcript, a rewound
         // file): re-anchor instead of replaying.
+        rolled = true;
         lastSeenS = records[records.length - 1].at;
       } else {
         fresh = records.filter((r) => r.at > lastSeenS);
@@ -369,12 +422,30 @@ globalThis.TermFx = (() => {
           lastSeenS = null;
         }
       }
+      // Calls that were still running on the previous poll and now carry a
+      // run time finished between the two reads.
+      const finished = [];
+      if (wasSeeded && !rolled) {
+        for (const r of records) {
+          if (typeof r.ms === "number" && previous.get(r.key) === null) {
+            finished.push(r);
+          }
+        }
+      }
       for (const call of fresh) {
         const ageS = Math.max(0, serverNowS - call.at);
         const strength = Math.max(0.15, 1 - ageS * 0.5);
-        spawnPulse(strength, call);
+        spawnPulse(strength, call, call.key);
       }
-      if (fresh.length && !running) heat = Math.max(heat, targetHeat * 0.5);
+      for (const call of finished) {
+        const ms = Math.max(0, Number(call.ms));
+        const live = pulses.find((p) => p.key === call.key && p.running);
+        if (live) resolvePulse(live, ms);
+        else spawnPulse(1, call, call.key);
+      }
+      if ((fresh.length || finished.length) && !running) {
+        heat = Math.max(heat, targetHeat * 0.5);
+      }
       updateStats();
       return fresh.length;
     }
@@ -387,6 +458,7 @@ globalThis.TermFx = (() => {
 
     function timesEmpty() {
       rate = 0; chain = 0; targetHeat = 0; lastSeenS = null;
+      seenMs = new Map();
     }
 
     function reset() {

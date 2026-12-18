@@ -1364,6 +1364,20 @@ def test_tool_durations_ignore_sidechain_calls(home, tmp_path):
     assert [(c["id"], c["ms"]) for c in calls] == [("m", 500)]
 
 
+def test_tool_pulse_state_reads_times_and_calls_from_one_snapshot(home, tmp_path):
+    now = time.time()
+    sdef = _claude_session(
+        tmp_path,
+        claude_tool_use("a", now - 10.0),
+        claude_tool_result("a", now - 9.5),
+    )
+    times, calls = ctxsize.tool_pulse_state_for_session(sdef)
+    assert times == [now - 10.0]
+    assert calls == [{"at": now - 10.0, "ms": 500, "id": "a"}]
+    bare = SessionDef(name="s2", harness="claude", cwd=str(tmp_path), conversation_id=None)
+    assert ctxsize.tool_pulse_state_for_session(bare) is None
+
+
 def test_tool_pulse_calls_keeps_the_window_oldest_first():
     now = 1000.0
     calls = [
@@ -1394,17 +1408,14 @@ def test_session_tool_pulse_api(home, tmp_path, monkeypatch):
     from claude_launcher.daemon.manager import SessionManager
 
     times = [time.time() - 90, time.time() - 4, time.time() - 1]
+    calls = [{"at": t, "ms": 500, "id": f"i{i}"} for i, t in enumerate(sorted(times))]
 
-    def fake_times(sdef):
-        return list(times) if sdef.name == "a" else None
-
-    def fake_calls(sdef):
+    def fake_state(sdef):
         if sdef.name != "a":
             return None
-        return [{"at": t, "ms": 500, "id": f"i{i}"} for i, t in enumerate(sorted(times))]
+        return list(times), list(calls)
 
-    monkeypatch.setattr(ctxsize, "tool_times_for_session", fake_times)
-    monkeypatch.setattr(ctxsize, "tool_pulse_calls_for_session", fake_calls)
+    monkeypatch.setattr(ctxsize, "tool_pulse_state_for_session", fake_state)
 
     async def run():
         manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
