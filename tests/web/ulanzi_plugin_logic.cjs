@@ -247,9 +247,20 @@ async function testApp(home, daemon) {
     assert.deepStrictEqual(daemon.posts[0], { target: "auto", action: "session_prev", args: {} });
     await sleep(700);
     assert.strictEqual(daemon.posts.length, 1, "the keyup of the same press is dropped");
+    // a key held past the old 600 ms window still acts once (review of #2540)
+    srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    await until(() => daemon.posts.length === 2);
+    await sleep(700);
+    srv.send({ cmd: "keyup", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    await sleep(300);
+    assert.strictEqual(daemon.posts.length, 2, "a long press's keyup is dropped");
     // a press that arrives as keyup alone (Ulanzi Studio 3.1.9) acts
     srv.send({ cmd: "keyup", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
-    await until(() => daemon.posts.length === 2);
+    await until(() => daemon.posts.length === 3);
+    // and a run right after it, the same press, is dropped
+    srv.send({ cmd: "run", uuid: `${PFX}.prev`, key: "0_0", actionid: "p" });
+    await sleep(300);
+    assert.strictEqual(daemon.posts.length, 3, "the run after a keyup of the same press is dropped");
     await sleep(700);
     // nobody took the command: the dashboard is opened in a new tab
     daemon.delivered = false;
