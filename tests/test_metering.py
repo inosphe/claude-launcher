@@ -1651,14 +1651,19 @@ def test_the_live_window_is_the_window_it_names(home):
     """
     now = 1004.3
     bins = []
+    active = []
     t = 998.0
     while t <= 1004.0:
         bins.append([round(t, 3), 100.0])   # 0.5s of a 200 tok/s stream
+        active.append([round(t, 3), 0.5])
         t += 0.5
     bins[-1][1] = 60.0                      # the slot still filling holds 0.3s
-    doc = {"session": "s1", "fingerprint": "fp", "updated": now, "inflight": 1,
+    active[-1][1] = 0.3
+    doc = {"session": "s1", "fingerprint": "fp", "live_format": metering.LIVE_FORMAT,
+           "updated": now, "inflight": 1,
            "waiting": 0, "since": now - 3, "model": "m",
-           "bin_s": metering.LIVE_BIN_S, "bins": bins, "tokens_per_char": 0.25}
+           "bin_s": metering.LIVE_BIN_S, "bins": bins, "active": active,
+           "tokens_per_char": 0.25}
     live = metering.live_summary("s1", now=now, docs=[doc])
     assert live["rate"] == 200.0
     # The shared-shim figures come from the same window, not a second copy of it.
@@ -1889,13 +1894,17 @@ def test_metering_live_api_answers_one_session(home, tmp_path):
         )))
         await client.start_server()
         try:
-            # Written on the real clock right before the request: written
-            # before the app was built, a loaded machine could age it out of
-            # LIVE_RATE_WINDOW_S first and read rate 0.
-            board = metering.LiveBoard("fp")
+            # Stamp the file just before the request: written before the app
+            # was built, a loaded machine could age it out of
+            # LIVE_RATE_WINDOW_S first and read rate 0. Advance the clock so
+            # the active span is the 0.5s the tokens are counted over.
+            clock = _Clock(time.time() - 1.0)
+            board = metering.LiveBoard("fp", clock=clock)
             m = _streaming_meter("s1")
             board.begin(m)
+            clock.t += 0.25
             m.chunk(_delta("x" * 80))
+            clock.t += 0.25
             board.flush()
             one = await client.get("/api/metering/live?session=s1", headers=bearer)
             assert one.status == 200
@@ -2467,15 +2476,44 @@ def test_live_reader_adds_only_the_burst_wait_beyond_the_cap(home):
     assert live["rate"] == 4.0
 
 
-def test_old_live_file_without_active_uses_its_token_bins(home):
-    """A live file from a shim that predates ``active`` is read without a
-    rewrite: occupied token slots stand in for the active time."""
-    now = 1003.0
+def test_old_live_file_without_active_gives_no_live_rate(home):
+    """claunch-3v27g.1: a live file from a shim that predates ``active``
+    cannot tell how long its tokens took. Occupied token slots are not active
+    time: a burst in one slot must not become a tiny denominator."""
+    now = 1012.0
     doc = {"session": "s1", "fingerprint": "fp", "updated": now, "inflight": 1,
-           "waiting": 0, "since": now - 3.0, "moved": now, "model": "m",
+           "waiting": 0, "since": now - 12.0, "moved": now, "model": "m",
            "bin_s": metering.LIVE_BIN_S,
-           "bins": [[1000.0, 50.0], [1000.5, 50.0]], "tokens_per_char": 0.25}
+           "bins": [[1000.0, 3093.83], [1010.0, 500.0]], "tokens_per_char": 0.25}
     live = metering.live_summary("s1", now=now, docs=[doc])
-    # Two full slots (1.0s) are active; 100 tokens / 1.0s = 100 tok/s.
-    assert live["active_s"] == 1.0
+    assert live["state"] == "streaming" and live["inflight"] == 1
+    assert live["active_s"] == 0.0
+    assert live["rate"] == 0.0
+    assert live["series"] == [0.0] * int(metering.LIVE_SPAN_S / metering.LIVE_BIN_S)
+
+
+def test_old_live_file_tokens_stay_out_of_a_new_shims_rate(home):
+    """When a new shim's file has active seconds, tokens from an old shim's
+    file cannot share that denominator and inflate the rate."""
+    now = 1010.0
+    old = {"session": "s1", "fingerprint": "old", "updated": now, "inflight": 0,
+           "waiting": 0, "since": None, "moved": None, "model": None,
+           "bin_s": metering.LIVE_BIN_S,
+           "bins": [[1000.0, 3000.0]], "tokens_per_char": 0.25}
+    new = {"session": "s1", "fingerprint": "new",
+           "live_format": metering.LIVE_FORMAT, "updated": now, "inflight": 1,
+           "waiting": 0, "since": now - 2.0, "moved": now, "model": "m",
+           "bin_s": metering.LIVE_BIN_S,
+           "bins": [[1009.5, 50.0]], "active": [[1009.5, 0.5]],
+           "tokens_per_char": 0.25}
+    live = metering.live_summary("s1", now=now, docs=[old, new])
     assert live["rate"] == 100.0
+
+
+def test_live_file_carries_the_format_version(home):
+    clock = _Clock()
+    board = metering.LiveBoard("fp", clock=clock)
+    board.begin(_streaming_meter())
+    board.flush()
+    doc = json.loads(metering.live_file("fp", "s1").read_text(encoding="utf-8"))
+    assert doc["live_format"] == metering.LIVE_FORMAT == 2
