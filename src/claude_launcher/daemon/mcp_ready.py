@@ -45,6 +45,15 @@ SETTLE = 2.0
 
 MCP_FLAG = "--mcp-config"
 STRICT_FLAG = "--strict-mcp-config"
+#: Profile config key (``profiles.<name>.mcp_servers_exclude``) naming the
+#: servers a profile's sessions leave out unless the session opts in.
+PROFILE_EXCLUDE_KEY = "mcp_servers_exclude"
+#: File name under the session's directory holding the filtered MCP config
+#: written for a session whose server selection is active.
+SELECTION_FILE = "mcp-config.json"
+
+_JSON_CACHE: Dict[str, tuple] = {}
+_JSON_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -73,6 +82,142 @@ def _servers_of(doc: dict) -> Dict[str, dict]:
     if not isinstance(block, dict):
         return {}
     return {str(k): v for k, v in block.items() if isinstance(v, dict)}
+
+
+def _read_json_cached(path: Path) -> dict:
+    """``_read_json`` with an mtime+size cache (the profile listing reads
+    every profile's ``.claude.json`` on each request)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    stamp = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    with _JSON_CACHE_LOCK:
+        hit = _JSON_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    doc = _read_json(path)
+    with _JSON_CACHE_LOCK:
+        _JSON_CACHE[key] = (stamp, doc)
+    return doc
+
+
+def profile_servers(profile_name: str) -> List[str]:
+    """Names of the MCP servers declared in a profile's user-scope config."""
+    from .. import profile as profile_mod
+
+    try:
+        prof = profile_mod.resolve(str(profile_name).split(":", 1)[0])
+    except Exception:
+        return []
+    return sorted(_servers_of(_read_json_cached(prof.config_dir / ".claude.json")))
+
+
+def profile_default_excluded(
+    profile_name: str, doc: Optional[dict] = None
+) -> List[str]:
+    """Servers a profile leaves out of its sessions unless the session opts in.
+
+    Read from ``profiles.<name>.mcp_servers_exclude`` along the profile's
+    inheritance chain (root ancestor first; a name excluded by any entry stays
+    excluded). An empty list is the historical behaviour: every declared
+    server is attached.
+    """
+    from .. import lineage, profile as profile_mod, store
+
+    try:
+        prof = profile_mod.resolve(str(profile_name).split(":", 1)[0])
+    except Exception:
+        return []
+    try:
+        if doc is None:
+            doc = store.load()
+        entries = [store.profile_entry(p.name, doc) for p in lineage.chain(prof, doc)]
+    except Exception:
+        return []
+    out: List[str] = []
+    for entry in entries:
+        raw = entry.get(PROFILE_EXCLUDE_KEY)
+        if isinstance(raw, str):
+            raw = [part.strip() for part in raw.split(",")]
+        if not isinstance(raw, (list, tuple)):
+            continue
+        for name in raw:
+            text = str(name).strip()
+            if text and text not in out:
+                out.append(text)
+    return out
+
+
+def _user_json_for(sdef) -> Optional[Path]:
+    from .. import config, profile as profile_mod
+
+    try:
+        if getattr(sdef, "profile", None):
+            return profile_mod.require_selector(sdef.profile).config_dir / ".claude.json"
+        return config.user_claude_json()
+    except Exception:  # an unreadable profile is the launch's error to raise
+        return None
+
+
+def _declared_for(sdef) -> Dict[str, dict]:
+    return declared_servers(
+        tuple(getattr(sdef, "args", ()) or ()),
+        getattr(sdef, "cwd", "") or "",
+        _user_json_for(sdef),
+    )
+
+
+def _explicit_selection(sdef) -> Optional[tuple]:
+    return getattr(sdef, "mcp_servers", None)
+
+
+def selection_active(sdef) -> bool:
+    """Whether this session's MCP servers are filtered rather than left to
+    Claude's own reading of the profile and project configs."""
+    if _explicit_selection(sdef) is not None:
+        return True
+    prof = getattr(sdef, "profile", None)
+    return bool(prof and profile_default_excluded(prof))
+
+
+def effective_servers(sdef) -> Dict[str, dict]:
+    """The servers a claude session starts with, after its own selection or
+    its profile's default exclusion list."""
+    servers = _declared_for(sdef)
+    selection = _explicit_selection(sdef)
+    if selection is None:
+        prof = getattr(sdef, "profile", None)
+        excluded = set(profile_default_excluded(prof)) if prof else set()
+        if not excluded:
+            return servers
+        selection = tuple(name for name in servers if name not in excluded)
+    wanted = set(selection)
+    return {k: v for k, v in servers.items() if k in wanted}
+
+
+def selection_args(sdef) -> List[str]:
+    """Claude argv entries pinning a session to its selected MCP servers.
+
+    With ``--strict-mcp-config`` Claude ignores every other MCP config, so the
+    selected servers are written to a file under the session's directory and
+    handed over with ``--mcp-config``. Empty when neither the session nor its
+    profile filters servers: the launch then reads the configs as it always has.
+    """
+    if not selection_active(sdef):
+        return []
+    from . import paths
+
+    target = paths.session_dir(str(getattr(sdef, "name", "") or "")) / SELECTION_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(
+        {"mcpServers": effective_servers(sdef)}, ensure_ascii=False, indent=1
+    )
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(target)
+    return [MCP_FLAG, str(target), STRICT_FLAG]
 
 
 def _flag_values(args: Sequence[str]) -> List[str]:
@@ -156,19 +301,7 @@ def plan_for_servers(servers: Dict[str, dict]) -> Plan:
 
 def plan_for(sdef) -> Plan:
     """The wait for ``sdef``'s claude session; empty when no MCP is attached."""
-    from .. import config, profile as profile_mod
-
-    user_json = None
-    try:
-        if getattr(sdef, "profile", None):
-            user_json = profile_mod.require_selector(sdef.profile).config_dir / ".claude.json"
-        else:
-            user_json = config.user_claude_json()
-    except Exception:  # an unreadable profile is the launch's error to raise
-        user_json = None
-    return plan_for_servers(
-        declared_servers(tuple(sdef.args), sdef.cwd or "", user_json)
-    )
+    return plan_for_servers(effective_servers(sdef))
 
 
 async def wait(session, plan: Plan, *, cap: float = CAP) -> bool:

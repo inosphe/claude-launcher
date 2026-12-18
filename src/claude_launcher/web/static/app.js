@@ -19944,6 +19944,123 @@ function renderNewPiRuntime(f, harnessName, capabilities, parent = null) {
   }
 }
 
+/* Claude's MCP servers (GET /api/profiles → profile_details[].mcp_servers):
+   one checkbox per server the selected profile declares, ticked unless the
+   profile leaves it out by default (mcp_servers_excluded). Generated rows,
+   like Pi's builtin tools: the form's named access is for the markup's
+   controls. A selection that still equals the seed (the profile default, or
+   the parent's explicit choice for a child) travels as no key at all — the
+   daemon applies the profile default or inherits the parent's. */
+function mcpServersDefault(detail) {
+  const all = (detail && Array.isArray(detail.mcp_servers))
+    ? detail.mcp_servers.map(String) : [];
+  const excluded = new Set((detail && Array.isArray(detail.mcp_servers_excluded))
+    ? detail.mcp_servers_excluded.map(String) : []);
+  return all.filter((name) => !excluded.has(name));
+}
+
+function ensureNewMcpServers(f, detail) {
+  const list = $("new-mcp-servers");
+  if (!list) return [];
+  const names = (detail && Array.isArray(detail.mcp_servers))
+    ? detail.mcp_servers.map(String) : [];
+  const key = names.join(" ");
+  if (f._mcpServersListFor === key) return f._mcpServerInputs || [];
+  list.innerHTML = "";
+  f._mcpServerInputs = names.map((name) => {
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.name = `mcp_server_${name}`;
+    const label = document.createElement("label");
+    label.className = "check";
+    const text = document.createElement("span");
+    const strong = document.createElement("strong");
+    strong.textContent = name;
+    text.appendChild(strong);
+    label.append(input, text);
+    list.appendChild(label);
+    return { name, input };
+  });
+  f._mcpServersListFor = key;
+  f._mcpServersFor = null;
+  return f._mcpServerInputs;
+}
+
+function newMcpServersChecked(f) {
+  return (f._mcpServerInputs || [])
+    .filter(({ input }) => input.checked).map(({ name }) => name);
+}
+
+function mcpServersText(names) {
+  return names.length
+    ? `MCP servers: ${names.join(", ")}` : "no MCP servers";
+}
+
+function seedNewMcpServers(f, defaults, key) {
+  const inputs = f._mcpServerInputs || [];
+  key = `${key}:${JSON.stringify(defaults || [])}`;
+  if (!inputs.length || f._mcpServersFor === key) return;
+  const on = new Set((defaults || []).map(String));
+  for (const { name, input } of inputs) input.checked = on.has(name);
+  f._mcpServersFor = key;
+  f._mcpServersOriginal = inputs.filter(({ name }) => on.has(name))
+    .map(({ name }) => name);
+}
+
+/* The ticks as the request's `mcp_servers`, or undefined while they still
+   say what the seed said (absent key = profile default / parent's choice)
+   or while the row is locked by the spawn policy. `[]` is a real answer —
+   no MCP servers — so the caller must not drop it as falsy. */
+function newMcpServersOverride(f) {
+  if (!(f._mcpServerInputs || []).length) return undefined;
+  if (f._mcpServerInputs[0].input.disabled) return undefined;
+  const chosen = newMcpServersChecked(f);
+  return JSON.stringify(chosen) === JSON.stringify(f._mcpServersOriginal || [])
+    ? undefined : chosen;
+}
+
+function renderNewMcpServers(f, harnessName, parent = null) {
+  const row = $("new-mcp-servers-row");
+  if (!row) return;
+  const claude = harnessName === "claude";
+  row.classList.toggle("hidden", !claude);
+  if (!claude) return;
+  const selector = newProfileSelector(f);
+  const detail = newProfileDetail(f, selector);
+  const inputs = ensureNewMcpServers(f, detail);
+  if (parent) {
+    // A child inherits its parent's explicit selection; with none, the
+    // profile default it would get anyway is the seed.
+    const inherited = harnessName === parent.harness &&
+      Array.isArray(parent.mcp_servers)
+      ? parent.mcp_servers.map(String) : null;
+    seedNewMcpServers(
+      f, inherited || mcpServersDefault(detail),
+      `child:${parent.name}:${selector}:${harnessName}`
+    );
+    // Gated by spawn.allow_args, read off the Args row's disable like Pi's
+    // builtin tools do (generated rows are not in SPAWN_INHERITS).
+    for (const { input } of inputs) input.disabled = !!f.args.disabled;
+  } else {
+    seedNewMcpServers(
+      f, mcpServersDefault(detail), `new:${selector}:${harnessName}`
+    );
+    for (const { input } of inputs) input.disabled = false;
+  }
+  const hint = $("new-mcp-servers-hint");
+  if (hint) {
+    const locked = parent && inputs.length && inputs[0].input.disabled;
+    const source = locked
+      ? (harnessName === parent.harness
+        ? ` · inherited from ${parent.name} (spawn.allow_args)`
+        : " · profile default (spawn.allow_args to override)")
+      : "";
+    hint.textContent = (inputs.length
+      ? mcpServersText(newMcpServersChecked(f))
+      : "this profile declares no MCP servers") + source;
+  }
+}
+
 function renderNewClaudeRuntime(f, harnessName, capabilities, parent = null) {
   const panel = $("new-claude-runtime");
   if (!panel || !f.skip_permissions) return;
@@ -19990,6 +20107,7 @@ function renderNewClaudeRuntime(f, harnessName, capabilities, parent = null) {
   renderNewClaudeCompact(f, harnessName, parent);
   renderNewClaudeToolSearch(f, harnessName, parent);
   renderNewClaudeMcpSurface(f, harnessName, parent);
+  renderNewMcpServers(f, harnessName, parent);
 }
 
 /* Claude's auto-compact, as the two env keys claude reads at launch:
@@ -22609,6 +22727,8 @@ function spawnChildFields(f, body) {
     if (toolSearch !== undefined) body.tool_search = toolSearch;
     const surface = newClaudeMcpSurfaceOverride(f);
     if (surface !== undefined) body.mcp_surface = surface;
+    const mcpServers = newMcpServersOverride(f);
+    if (mcpServers !== undefined) body.mcp_servers = mcpServers;
   }
   // The tool ticks travel only when they differ from what the child would
   // inherit anyway — the same rule as model above — and only from an OPEN
@@ -23013,6 +23133,8 @@ $("new-session").addEventListener("submit", async (e) => {
         const surfaceEnv = newClaudeMcpSurfaceEnv(f);
         const env = { ...compactEnv, ...toolSearchEnv, ...surfaceEnv };
         if (Object.keys(env).length) body.env = env;
+        const mcpServers = newMcpServersOverride(f);
+        if (mcpServers !== undefined) body.mcp_servers = mcpServers;
       }
     } else if (harnessName === "pi") {
       // Absent = the profile default, so the ticks travel only once they

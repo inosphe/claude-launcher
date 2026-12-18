@@ -223,6 +223,16 @@ def _cmd_new_session(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    chosen_mcp_servers = _mcp_servers_answer(
+        getattr(args, "mcp_servers", None)
+    )
+    if chosen_mcp_servers is not None and selected != harnesses.CLAUDE_HARNESS:
+        print(
+            f"error: --mcp-servers only applies to the claude harness; "
+            f"profile {args.profile!r} selects {selected!r}",
+            file=sys.stderr,
+        )
+        return 1
     chosen_tools = _tools_answer(getattr(args, "tools", None))
     if chosen_tools is not None and selected_entry is not None:
         # The daemon refuses the same two things with a 400; refusing them
@@ -348,6 +358,10 @@ def _cmd_new_session(args: argparse.Namespace) -> int:
     # default".
     if chosen_tools is not None:
         body["tools"] = chosen_tools
+    # Same rule for the MCP server selection: absent means the profile's
+    # default (its mcp_servers_exclude applied), `[]` is "no MCP servers".
+    if chosen_mcp_servers is not None:
+        body["mcp_servers"] = chosen_mcp_servers
     # (the daemon echoes both back; _warn_dropped_auth reads that echo)
     # Decided at creation because they are what the session is FOR: a mesh it
     # is not in and a run it does not drive have to be arranged afterwards,
@@ -520,6 +534,17 @@ def _tools_answer(text: Optional[str]) -> Optional[list]:
     return names
 
 
+def _mcp_servers_answer(text: Optional[str]) -> Optional[list]:
+    """``--mcp-servers`` as the daemon reads it: absent, ``[]``, or names.
+
+    The same three answers as :func:`_tools_answer`: absent takes the
+    profile's default selection (its ``mcp_servers_exclude`` applied), an
+    explicit ``none`` is ``[]`` ("no MCP servers"), and a comma list names
+    exactly the servers to attach.
+    """
+    return _tools_answer(text)
+
+
 def _warn_dropped_tools(args: argparse.Namespace, info: dict) -> None:
     """Report an old daemon that created the session without its tools."""
     wanted = _tools_answer(getattr(args, "tools", None))
@@ -598,6 +623,7 @@ def _use_spawn_instead(args: argparse.Namespace, parent: str) -> str:
     for flag, value in (
         ("--model", getattr(args, "model", None)),
         ("--tools", getattr(args, "tools", None)),
+        ("--mcp-servers", getattr(args, "mcp_servers", None)),
     ):
         if value:
             out.append(f"{flag} {value}")
@@ -795,6 +821,11 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
     chosen_tools = _tools_answer(getattr(args, "tools", None))
     if chosen_tools is not None:
         payload["tools"] = chosen_tools
+    chosen_mcp_servers = _mcp_servers_answer(
+        getattr(args, "mcp_servers", None)
+    )
+    if chosen_mcp_servers is not None:
+        payload["mcp_servers"] = chosen_mcp_servers
     try:
         result = client.post(f"/api/sessions/{parent}/children", payload)
     except daemon_client.DaemonClientError as exc:
@@ -3958,6 +3989,13 @@ def register(sub) -> None:
         "(Pi: full_read, flow_status, flow_select, flow_report); omitted takes the profile's default, the literal "
         "'none' means no builtin tools",
     )
+    p_new.add_argument(
+        "--mcp-servers", dest="mcp_servers", metavar="NAMES",
+        help="comma-separated MCP servers the session attaches (claude only: "
+        "names from the profile's mcpServers); omitted takes the profile's "
+        "default (its mcp_servers_exclude applied), the literal 'none' means "
+        "no MCP servers",
+    )
     auth = p_new.add_mutually_exclusive_group()
     auth.add_argument(
         "--borrow", metavar="NAME",
@@ -4251,6 +4289,12 @@ def register(sub) -> None:
         "--tools", metavar="NAMES",
         help="comma-separated builtin tools for the child (Pi: full_read, flow_status, flow_select, flow_report); "
         "inherited when omitted, 'none' means no builtin tools, and governed "
+        "by spawn.allow_args when changed",
+    )
+    p_spawn.add_argument(
+        "--mcp-servers", dest="mcp_servers", metavar="NAMES",
+        help="comma-separated MCP servers for the child (claude only); "
+        "inherited when omitted, 'none' means no MCP servers, and governed "
         "by spawn.allow_args when changed",
     )
     s_auth = p_spawn.add_mutually_exclusive_group()

@@ -1807,6 +1807,17 @@
                   <option value="eco">eco</option>
                 </select></label>
               <p id="new-claude-toolsearch-hint" class="wf-note claude-only"></p>
+              <!-- MCP servers: which of the profile's declared mcpServers
+                   this session attaches. Boxes are drawn by JavaScript from
+                   profile_details[].mcp_servers, ticked unless the profile
+                   excludes the server by default (mcp_servers_excluded); an
+                   empty answer keeps the daemon's default, and a changed
+                   selection travels as `mcp_servers`. -->
+              <div id="new-mcp-servers-row" class="claude-only hidden">
+                <span class="new-mcp-servers-label">MCP servers</span>
+                <div id="new-mcp-servers"></div>
+                <p id="new-mcp-servers-hint" class="wf-note"></p>
+              </div>
             </fieldset>
             <fieldset id="new-codex-runtime" class="harness-runtime hidden">
               <legend>Codex runtime</legend>
