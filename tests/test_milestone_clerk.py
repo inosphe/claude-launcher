@@ -278,6 +278,71 @@ def test_a_stale_wait_with_an_active_clerk_does_not_also_say_it_rechecks_by_itse
     assert milestone.CLERK_STATE_NEXT["held"] in text(old, "held")
 
 
+def _live_answer(live):
+    body = {"ok": True, "row": {"session": "clerk-w-h-g71", "generation": 71, "state": "active"}}
+    if live is not None:
+        body["live"] = live
+    return {"state": "ok", "error": "", "body": body}
+
+
+def test_the_session_keeps_gds6_live_idle_context_and_last_activity():
+    got = milestone._clerk_session(_live_answer({"idle": True, "last_activity_at": "2026-12-19T01:02:03Z",
+                                                 "context": {"tokens": 182000, "window": 200000, "ratio": 0.91}}))
+    assert (got["state"], got["idle"], got["context_ratio"], got["last_activity_at"]) == \
+        ("active", True, 0.91, "2026-12-19T01:02:03Z")
+    old = milestone._clerk_session(_live_answer({}))
+    assert (old["state"], old["idle"], old["context_ratio"], old["last_activity_at"]) == ("active", False, None, "")
+    for bad in ({"idle": "yes", "context": {"ratio": True}}, {"idle": 1, "context": {"ratio": 1.5}},
+                {"context": None}, {"context": {"ratio": "0.9"}}):
+        got = milestone._clerk_session(_live_answer(bad))
+        assert got["idle"] is False and got["context_ratio"] is None
+    # gds6 contract (th-16de28 m-7ab54fb3): window and ratio may be null, and
+    # so may last_activity_at -- no share, and "" (not "None")
+    nulls = milestone._clerk_session(_live_answer({"idle": True, "last_activity_at": None,
+                                                   "context": {"tokens": 1000, "window": None, "ratio": None}}))
+    assert (nulls["idle"], nulls["context_ratio"], nulls["last_activity_at"]) == (True, None, "")
+    line = milestone._clerk_item(milestone.CLERK_OPEN_FLAGS_NOW, {"open_flags_now": 1}, 1, nulls,
+                                 now=time.time())["text"]
+    assert "상태 동작 중(idle) — " in line and "맥락" not in line and "None" not in line
+    none = milestone._clerk_session(_live_answer(None))
+    assert (none["state"], none["idle"], none["context_ratio"]) == ("unknown", False, None)
+    err = milestone._clerk_session({"state": "unreachable", "error": "x"})
+    assert (err["idle"], err["context_ratio"], err["last_activity_at"]) == (False, None, "")
+
+
+def test_the_clerk_line_names_an_idle_clerk_and_its_context_share():
+    now = time.time()
+    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 25 * 3600))
+    fresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 3600))
+
+    def item(checked_at, live):
+        row = {"open_flags": 1, "open_flags_now": 1, "checked_at": checked_at}
+        return milestone._clerk_item(milestone.CLERK_OPEN_FLAGS_NOW, row, 1,
+                                     milestone._clerk_session(_live_answer(live)), now=now)
+
+    stale_idle = item(old, {"idle": True, "context": {"ratio": 0.91}})
+    assert "상태 동작 중(idle) · 맥락 91% — " + milestone.CLERK_STALE_IDLE_NEXT in stale_idle["text"]
+    assert milestone.CLERK_STATE_NEXT["active"] not in stale_idle["text"]
+    assert milestone.CLERK_STALE_ACTIVE_NEXT not in stale_idle["text"]
+    assert (stale_idle["clerk_idle"], stale_idle["clerk_context_ratio"]) == (True, 0.91)
+    fresh_idle = item(fresh, {"idle": True})
+    assert "상태 동작 중(idle) — " + milestone.CLERK_STATE_NEXT["active"] in fresh_idle["text"]
+    assert "맥락" not in fresh_idle["text"]
+    busy = item(old, {"idle": False, "context": {"ratio": 0.4}})
+    assert "상태 동작 중 · 맥락 40% — " + milestone.CLERK_STALE_ACTIVE_NEXT in busy["text"]
+    # an older gds6 sends no live fields: the line is the one it was before
+    for live in ({}, {"idle": False}):
+        legacy = item(old, live)
+        assert legacy["text"].endswith(
+            "해제 주체: 서기 g71, 상태 동작 중 — " + milestone.CLERK_STALE_ACTIVE_NEXT)
+        assert (legacy["clerk_idle"], legacy["clerk_context_ratio"]) == (False, None)
+    held = milestone._clerk_session({"state": "ok", "body": {
+        "row": {"generation": 71}, "live": {"held": True, "idle": True, "context": {"ratio": 0.5}}}})
+    line = milestone._clerk_item(milestone.CLERK_OPEN_FLAGS_NOW,
+                                 {"open_flags_now": 1, "checked_at": old}, 1, held, now=now)["text"]
+    assert "상태 held(쉼) · 맥락 50% — " + milestone.CLERK_STATE_NEXT["held"] in line
+
+
 def test_a_pass_holds_nothing(monkeypatch):
     ck = _ck(monkeypatch, [_row("s1")])
     assert ck["scopes"]["s1"]["kind"] == milestone.CLERK_PASS
