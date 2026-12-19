@@ -913,6 +913,10 @@ CLERK_STATE_NEXT = {"active": "서기가 스스로 다시 확인한다", "held":
                     "stopped": "사람이 마일스톤 화면에서 시작한다",
                     "absent": "사람이 다음 세대를 시작한다",
                     "unknown": "서기 상태를 읽지 못했다 — 사람이 확인한다"}
+#: An open-flags wait past CLERK_STALE_WAIT with an active clerk (claunch-coz36):
+#: the line already tells a person to act, so "it re-checks by itself" would
+#: contradict it; this says the active clerk has not re-checked the scope.
+CLERK_STALE_ACTIVE_NEXT = "그러나 24시간 넘게 이 범위를 다시 확인하지 않았다"
 
 
 def _clerk_session(answer: dict) -> dict:
@@ -1089,6 +1093,8 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
         who = CLERK_STATE_WORDS.get(str(session.get("state") or ""), str(session.get("state") or ""))
         gen = f"g{session['generation']}" if session.get("generation") else "세대 기록 없음"
         nxt = CLERK_STATE_NEXT.get(str(session.get("state") or ""), "")
+        if stale_wait and session.get("state") == "active":
+            nxt = CLERK_STALE_ACTIVE_NEXT
         text += f" · 해제 주체: 서기 {gen}, 상태 {who}" + (f" — {nxt}" if nxt else "")
         if session.get("error"):
             text += f" · 서버: {session['error']}"
