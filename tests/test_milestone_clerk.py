@@ -296,6 +296,14 @@ def test_the_session_keeps_gds6_live_idle_context_and_last_activity():
                 {"context": None}, {"context": {"ratio": "0.9"}}):
         got = milestone._clerk_session(_live_answer(bad))
         assert got["idle"] is False and got["context_ratio"] is None
+    # gds6 contract (th-16de28 m-7ab54fb3): window and ratio may be null, and
+    # so may last_activity_at -- no share, and "" (not "None")
+    nulls = milestone._clerk_session(_live_answer({"idle": True, "last_activity_at": None,
+                                                   "context": {"tokens": 1000, "window": None, "ratio": None}}))
+    assert (nulls["idle"], nulls["context_ratio"], nulls["last_activity_at"]) == (True, None, "")
+    line = milestone._clerk_item(milestone.CLERK_OPEN_FLAGS_NOW, {"open_flags_now": 1}, 1, nulls,
+                                 now=time.time())["text"]
+    assert "상태 동작 중(idle) — " in line and "맥락" not in line and "None" not in line
     none = milestone._clerk_session(_live_answer(None))
     assert (none["state"], none["idle"], none["context_ratio"]) == ("unknown", False, None)
     err = milestone._clerk_session({"state": "unreachable", "error": "x"})
