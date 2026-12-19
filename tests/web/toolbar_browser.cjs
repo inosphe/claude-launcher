@@ -92,6 +92,55 @@ const header = headerMarkup(html);
       return { shown: g.width > 0, timer: inside("term-timer"), skip: inside("term-timer-skip") };
     });
     assert.deepEqual(group, { shown: true, timer: true, skip: true }, "reminder group frames both controls");
+    // A squeezed row is fitted in one arithmetic step (claunch-lz530). The
+    // squeeze width is solved from the loose and tight widths, but the curve
+    // between them bends under the straight line (a clamped width, the
+    // ceil() in the lane's reserve, pixel rounding), so the old solve at the
+    // fit test's edge fell short and dropped into the twelve-step bisection:
+    // each step a style recalculation of the whole page, ~390 ms per fit on
+    // a loaded dashboard, with the keystrokes that arrived in it waiting.
+    // Counting the --tb-gap values tells the paths apart: every fit writes
+    // the reset (10px) and the tight probe (4px) and then the solve, so a
+    // fit that stays on the arithmetic path writes one value that is neither
+    // of those; the fallback additionally writes the 12 bisection probes
+    // and the final state (14 such values would come from one fit). The
+    // counter ignores the two fixed probes and counts the rest.
+    await page.evaluate(() => {
+      window.origSetProperty = CSSStyleDeclaration.prototype.setProperty;
+      window.gapProbes = 0;
+      CSSStyleDeclaration.prototype.setProperty = function (name, value, ...rest) {
+        if (name === "--tb-gap" && value !== "10px" && value !== "4px") window.gapProbes += 1;
+        return window.origSetProperty.call(this, name, value, ...rest);
+      };
+    });
+    try {
+      for (const width of [1860, 1800, 1760, 1700, 1600]) {
+        await page.locator("#layout").evaluate((el, px) => { el.style.width = `${px}px`; }, width);
+        await settle();
+        await page.evaluate((px) => {
+          window.gapProbes = 0;
+          // A title change widens the title and forces the fitting pass.
+          document.getElementById("term-title").textContent = "s581" + "x".repeat(px % 17);
+        }, width);
+        await settle();
+        const fitted = await page.evaluate(() => {
+          const h = document.getElementById("term-header");
+          return { probes: window.gapProbes, overflows: h.scrollWidth - h.clientWidth };
+        });
+        // A title change can schedule two fits (the observer fires again on
+        // the attributes fit writes); each arithmetic fit adds exactly one.
+        assert(fitted.probes > 0 && fitted.probes <= 4,
+          `squeeze at ${width}px takes the arithmetic path, not the bisection fallback (${fitted.probes} probe writes)`);
+        assert(fitted.overflows <= 0, `header fits its column at ${width}px after the squeeze (${fitted.overflows}px over)`);
+      }
+    } finally {
+      await page.evaluate(() => {
+        CSSStyleDeclaration.prototype.setProperty = window.origSetProperty;
+        delete window.origSetProperty;
+        delete window.gapProbes;
+      });
+    }
+    await check(1920);
     // The countdown rewrites its text every second (claunch-i3es6): a rewrite
     // that leaves the chip as wide as it was re-describes the controls
     // without the measuring pass, and one that widens it still re-fits.
