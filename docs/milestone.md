@@ -406,7 +406,7 @@ HTTP 를 부르지 않는다.
 
 | 노드 | 하는 일 |
 |---|---|
-| `rebase` | 워커 몫의 마일스톤 저장소 워크트리(`claunch milestone scope-checkout` 이 만든다. `<worktrees_dir>/sc/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
+| `rebase` | 워커의 고정 워크트리(`claunch milestone scope-checkout --worker "$CLAUNCH_SESSION"` 이 열어 준다. `<worktrees_dir>/sc/w-<워커>`, 모든 범위에서 다시 쓴다. claunch-xneb1)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 미커밋 변경(종료 코드 6)이나 원격·통합 브랜치에 없는 앞 범위 커밋(7)이 있으면 고치지 않고 스케줄러에게 `SCOPE CHECKOUT REFUSED` 로 보고한다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
 | `design` | `G design` → `G wait`(`G` = `claunch milestone gds6 --spec <명세>`). 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `G status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `G packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄, 패킷의 「허용 파일: …」 줄 코멘트 하나 |
 | `build` | 구현·시험. 결과 커밋은 이 런에서 새로 만든다. 이미 있는 커밋을 넣으려면 스케줄러를 거쳐 사용자 승인을 받는다. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다. 허용 파일 밖 파일은 고치기 전에 `outside` 로 판정받는다. 기능 미완은 `partial`, 검증 환경 제한은 `unverified` 로 보고한다(9절) |
 
