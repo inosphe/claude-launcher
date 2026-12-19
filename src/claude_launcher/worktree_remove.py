@@ -359,12 +359,96 @@ def strict_pytest_artifact(path: str, top) -> bool:
                             allow_mktemp=False)
 
 
-def _clone_git(clone_dir: str, *args: str):
+def _clone_git(clone_dir: str, *args: str, stdin: Optional[str] = None):
     """One read-only git question about ``clone_dir`` (listing only, as the
     module docstring allows: ``status``, ``rev-parse``, ``rev-list``)."""
     return subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
                            "-C", clone_dir, *args], capture_output=True, text=True,
+                          input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL,
                           encoding="utf-8", errors="replace", timeout=CLONE_GIT_TIMEOUT)
+
+
+def _tag_refs(git_dir: str) -> Optional[Tuple[List[str], List[str]]]:
+    """``(fetched, local)``: the clone's tags as ``refs/tags/<name>``, split
+    by where git keeps them, or ``None`` when that cannot be read or the
+    clone keeps its refs in reftable (no loose/packed split to read).
+
+    ``git clone`` writes every tag it fetched into ``packed-refs`` and none
+    as a loose file; ``git tag`` writes a loose one (claunch-cy8jk). So a
+    tag only in ``packed-refs`` is read as fetched, a loose one as made in
+    the clone -- or fetched later by ``git fetch``, which this cannot tell
+    apart and keeps (errs to keep). A local tag that ``git pack-refs``/gc
+    later packed reads as fetched. Reading these is a file read: no git
+    write and no network."""
+    # read from lstat, as every test of an entry here (no isdir: rule 1)
+    if os.path.lexists(os.path.join(git_dir, "reftable")):
+        return None
+    base = os.path.join(git_dir, "refs", "tags")
+    local: List[str] = []
+    try:
+        for root, _dirs, files in os.walk(base, followlinks=False):
+            for f in files:
+                rel = os.path.relpath(os.path.join(root, f), base).replace(os.sep, "/")
+                local.append("refs/tags/" + rel)
+    except OSError:
+        return None
+    packed: List[str] = []
+    try:
+        with open(os.path.join(git_dir, "packed-refs"), "r", encoding="utf-8",
+                  errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) == 2 and not line.startswith(("#", "^")) \
+                        and parts[1].startswith("refs/tags/"):
+                    packed.append(parts[1])
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    mine = set(local)
+    return sorted(t for t in packed if t not in mine), sorted(local)
+
+
+def _unpushed(clone_dir: str) -> Tuple[str, str]:
+    """``(UNPUSHED_CLONE, why)`` when the clone has commits that removing it
+    would lose, ``(UNREADABLE_CLONE, why)`` when git cannot say, else
+    ``("", "")``. Lost means reachable from a local branch, ``HEAD``
+    (detached included) or a tag made here, and from no remote-tracking ref
+    and no tag fetched with the clone (:func:`_tag_refs`). A fetched tag is
+    the remote's: a FetchContent clone of googletest has release tags on
+    commits no branch of origin reaches, and nothing of them is lost
+    (claunch-cy8jk; before, ``rev-list --all --not --remotes`` counted
+    them). The refs go to git on stdin: a clone may hold many tags."""
+    tags = _tag_refs(os.path.join(clone_dir, ".git"))
+
+    def ask(mine: List[str], theirs: List[str]):
+        r = _clone_git(clone_dir, "rev-list", "--max-count=1", "--stdin",
+                       stdin="\n".join([*mine, "--not", "--remotes", *theirs]) + "\n")
+        if r.returncode != 0:
+            return None, "git rev-list failed: " + (r.stderr or "").strip()[:200]
+        return bool((r.stdout or "").strip()), ""
+
+    if tags is None:
+        hit, err = ask(["--all"], [])
+        if hit is None:
+            return UNREADABLE_CLONE, err
+        return (UNPUSHED_CLONE, "has commits reachable from no remote-tracking ref") if hit else ("", "")
+    fetched, local = tags
+    hit, err = ask(["--branches", "HEAD"], fetched)
+    if hit is None:
+        return UNREADABLE_CLONE, err
+    if hit:
+        return UNPUSHED_CLONE, ("has commits on a local branch or HEAD reachable from no "
+                                "remote-tracking ref or fetched tag")
+    if local:
+        hit, err = ask(local, fetched)
+        if hit is None:
+            return UNREADABLE_CLONE, err
+        if hit:
+            shown = ", ".join(local[:3]) + (f" (+{len(local) - 3})" if len(local) > 3 else "")
+            return UNPUSHED_CLONE, (f"a tag made here ({shown}) reaches commits on no "
+                                    "remote-tracking ref or fetched tag")
+    return "", ""
 
 
 def clone_verdict(clone_dir: str, top, is_basetemp=None) -> Tuple[str, str]:
@@ -375,8 +459,10 @@ def clone_verdict(clone_dir: str, top, is_basetemp=None) -> Tuple[str, str]:
     ``("", "")`` when it may go. **Anchored** (a remote outside the tree,
     :func:`_remote_is_outside`) goes by git whatever its path shape: it
     stays with modified or untracked files (:data:`CHANGES`), a stash
-    (``stash``), a commit reachable from no remote-tracking ref
-    (``unpushed``), or when git cannot answer (``unreadable``).
+    (``stash``), a commit of its own reachable from no remote-tracking ref
+    (``unpushed``, :func:`_unpushed`: a local branch, ``HEAD`` or a tag made
+    here -- tags fetched with the clone do not count), or when git cannot
+    answer (``unreadable``).
     **Unanchored** (no remote, or only remotes inside the tree) goes when it
     is below a pytest basetemp directory (:func:`_pytest_artifact`), and
     elsewhere only when it is empty -- no commit and no change; otherwise it
@@ -396,12 +482,7 @@ def clone_verdict(clone_dir: str, top, is_basetemp=None) -> Tuple[str, str]:
             stash = _clone_git(clone_dir, "rev-parse", "--verify", "--quiet", "refs/stash")
             if stash.returncode == 0 and (stash.stdout or "").strip():
                 return STASH, "has a stash"
-            ahead = _clone_git(clone_dir, "rev-list", "--all", "--not", "--remotes")
-            if ahead.returncode != 0:
-                return UNREADABLE_CLONE, "git rev-list failed: " + (ahead.stderr or "").strip()[:200]
-            if (ahead.stdout or "").strip():
-                return UNPUSHED_CLONE, "has commits reachable from no remote-tracking ref"
-            return "", ""
+            return _unpushed(clone_dir)
         except (OSError, subprocess.SubprocessError) as exc:
             return UNREADABLE_CLONE, f"git could not be run: {exc}"
     if _pytest_artifact(clone_dir, top_written, is_basetemp):
