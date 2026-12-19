@@ -264,9 +264,23 @@ const fireVisible = () => { for (const fn of docListeners.visibilitychange || []
   assert.ok(!root().classList.contains('th-solo'), 'with both halves');
   assert.ok(host.querySelector('.th-list-loading'), 'the list half says it is being read');
   assert.ok(host.querySelector('.th-convo-loading'), 'and so does the conversation half');
+  // claunch-dxodu: the loading halves are skeletons of what is coming, not a
+  // bare line of text; the count is unknown, not zero.
+  assert.ok(host.querySelector('.th-list-loading').byClass('th-skel-row').length >= 3,
+            'the list half draws skeleton rows');
+  assert.ok(host.querySelector('.th-convo-loading').byClass('th-skel-bubble').length >= 2,
+            'the conversation half draws skeleton bubbles');
+  assert.ok(host.querySelector('.th-convo-loading').byClass('th-skel-compose'),
+            'and a skeleton composer');
+  assert.deepStrictEqual(host.querySelectorAll('.th-side-tab').map(t => t.textContent), ['쓰레드 …'],
+                         'while the list is read the tab count is unknown, not 0');
+  assert.strictEqual(host.querySelector('.th-meta').byClass('th-skel').length, 1,
+                     'the head meta is a skeleton bar rather than a loading line');
   release(); stall = null;
   await settle();
   assert.ok(!host.querySelector('.th-list-loading'), 'the list replaces its loading line');
+  assert.strictEqual(host.querySelectorAll('.th-side-tab')[0].textContent, `쓰레드 ${rows.length}`,
+                     'the tab shows the count once the list is known');
   assert.ok(host.byClass('th-msg').length >= 1, 'and the first thread is drawn');
 
   // --- slow, remount with the list kept and the thread not: both halves.

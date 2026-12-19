@@ -13245,6 +13245,43 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-messages { flex: 1 1 0; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column;
   gap: 8px; padding: 8px 2px; overscroll-behavior: contain; }
 .th-empty { margin: auto; color: #7d8590; font-size: 12px; text-align: center; }
+/* Loading skeletons (claunch-dxodu): while the list or a conversation is
+   being read, the pane draws quiet shapes of what is coming instead of a
+   bare line of text -- thread rows on the left, a head, bubbles and a
+   composer on the right. The shapes carry the conversation's palette so
+   the light theme's inversion (theme.js) reaches them too. */
+.th-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; border: 0; padding: 0; margin: -1px; }
+.th-skeleton { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.th-skel { display: block; border-radius: 5px; flex: 0 0 auto;
+  background: linear-gradient(90deg, #161b22 0%, #21262d 35%, #2a313a 50%, #21262d 65%, #161b22 100%);
+  background-size: 200% 100%; animation: th-skel-shimmer 1.6s ease-in-out infinite; }
+.th-skel-title { height: 12px; width: 62%; }
+.th-skel-line { height: 9px; width: 88%; margin-top: 7px; }
+.th-skel-line.th-skel-short { width: 58%; }
+.th-skel-who { height: 8px; width: 34px; margin-bottom: 7px; }
+.th-skel-row { padding: 9px 8px 9px 9px; border-left: 3px solid transparent; }
+.th-skel-row .th-skel-line { margin-top: 8px; width: 74%; }
+.th-skeleton.th-list-loading { gap: 2px; }
+.th-skeleton.th-convo-loading { flex: 1 1 0; gap: 8px; padding: 8px 2px; }
+.th-skel-head { display: flex; align-items: center; gap: 8px; padding-bottom: 6px;
+  border-bottom: 1px solid #21262d; }
+.th-skel-head-title { height: 14px; width: 34%; }
+.th-skel-chip { height: 12px; width: 34px; margin-left: auto; border-radius: 8px; }
+.th-skel-msgs { display: flex; flex-direction: column; gap: 8px; flex: 1 1 0; min-height: 0; overflow: hidden; }
+.th-skel-bubble { align-self: flex-start; max-width: 72%; min-width: 44%; padding: 8px 12px 9px;
+  border-radius: 10px; border: 1px solid #30363d; background: #161b22; }
+.th-skel-bubble.th-skel-own { align-self: flex-end; min-width: 34%; background: #12274a;
+  border-color: #1f4f99; }
+.th-skel-compose { display: flex; align-items: center; gap: 8px; margin-top: 6px; padding: 8px 10px;
+  border: 1px solid #30363d; border-radius: 8px; background: #0d1117; }
+.th-skel-input { height: 12px; flex: 1 1 auto; }
+.th-skel-btn { height: 20px; width: 46px; }
+.th-skel-float { padding: 0; gap: 6px; }
+.th-meta-loading { display: inline-flex; align-items: center; gap: 6px; }
+.th-skel-meta { display: inline-block; height: 8px; width: 72px; vertical-align: middle; }
+@keyframes th-skel-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .th-skel { animation: none; } }
 /* The page before the one on screen (claunch-jfb6u): a quiet bar above the
    list, so it never competes with the conversation. */
 .th-older { align-self: center; flex: 0 0 auto; margin: 0 0 4px; font-size: 12px; color: #9da5b0;

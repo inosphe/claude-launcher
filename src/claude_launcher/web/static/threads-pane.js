@@ -2034,7 +2034,7 @@ function ThreadsPaneModule(deps) {
     shut.addEventListener("click", closeFloat);
     head.append(grow, shut);
     const body = node("div", "th-float-body");
-    if (w.loading) body.append(node("p", "wf-note", "불러오는 중…"));
+    if (w.loading) body.append(skeletonBubbles("대화를 불러오는 중…", "th-skel-float"));
     else if (w.error) body.append(node("p", "wf-warning", w.error));
     else if (!w.messages.length) body.append(node("p", "wf-note", "메시지가 없습니다."));
     else {
@@ -4043,9 +4043,68 @@ function ThreadsPaneModule(deps) {
     return wrap;
   }
 
+  /* Loading skeletons (claunch-dxodu): while a half is being read it draws
+     quiet shapes of what is coming -- thread rows on the left, bubbles and a
+     composer on the right -- rather than a bare line of text. The hidden
+     status line keeps the read announced to assistive tech. */
+  function skelBar(cls) {
+    const b = node("span", "th-skel " + cls);
+    b.setAttribute?.("aria-hidden", "true");
+    return b;
+  }
+
+  function skelStatus(text) {
+    return node("span", "th-sr", text);
+  }
+
+  function skelBubble(own, lines) {
+    const box = node("div", own ? "th-skel-bubble th-skel-own" : "th-skel-bubble");
+    box.append(skelBar("th-skel-who"));
+    for (let i = 0; i < lines; i++) box.append(skelBar(i ? "th-skel-line th-skel-short" : "th-skel-line"));
+    return box;
+  }
+
+  function skeletonRows(status) {
+    const box = node("div", "th-skeleton th-list-loading");
+    box.setAttribute?.("role", "status");
+    box.setAttribute?.("aria-busy", "true");
+    box.append(skelStatus(status));
+    for (let i = 0; i < 5; i++) {
+      const row = node("div", "th-skel-row");
+      row.append(skelBar("th-skel-title"), skelBar("th-skel-line"));
+      box.append(row);
+    }
+    return box;
+  }
+
+  function skeletonBubbles(status, extra) {
+    const box = node("div", "th-skeleton th-skel-msgs" + (extra ? " " + extra : ""));
+    box.setAttribute?.("role", "status");
+    box.setAttribute?.("aria-busy", "true");
+    box.append(skelStatus(status));
+    box.append(skelBubble(false, 2), skelBubble(true, 1), skelBubble(false, 2), skelBubble(true, 1));
+    return box;
+  }
+
+  function skeletonConvo() {
+    const box = node("div", "th-skeleton th-convo-loading");
+    box.setAttribute?.("role", "status");
+    box.setAttribute?.("aria-busy", "true");
+    box.append(skelStatus("대화를 불러오는 중…"));
+    const head = node("div", "th-skel-head");
+    head.append(skelBar("th-skel-head-title"), skelBar("th-skel-chip"));
+    const msgs = node("div", "th-skel-msgs");
+    msgs.append(skelBubble(false, 2), skelBubble(true, 1), skelBubble(false, 2), skelBubble(true, 1));
+    const compose = node("div", "th-skel-compose");
+    compose.append(skelBar("th-skel-input"), skelBar("th-skel-btn"));
+    box.append(head, msgs, compose);
+    return box;
+  }
+
   /* The two lists the left column can show. `ask N` is drawn only while
      something waits on the user; the thread list is always there, so a pane
-     with no ask never grows a dead tab. */
+     with no ask never grows a dead tab. While the list has not answered the
+     count is unknown, not zero: the tab says so with an ellipsis. */
   function sideTabs(threads, asks) {
     const bar = node("div", "th-side-tabs");
     bar.setAttribute?.("role", "tablist");
@@ -4062,7 +4121,7 @@ function ThreadsPaneModule(deps) {
       });
       return b;
     };
-    bar.append(tab("threads", `쓰레드 ${threads.length}`));
+    bar.append(tab("threads", list ? `쓰레드 ${threads.length}` : "쓰레드 …"));
     if (asks.length) bar.append(tab("asks", `답변 대기 ${asks.length}`, " th-side-tab-asks"));
     return bar;
   }
@@ -4226,7 +4285,7 @@ function ThreadsPaneModule(deps) {
     const live = threads.filter((t) => !closedQuiet(t));
     if (!list) {
       // The pane is up before its list (claunch-az31y): unread is not empty.
-      side.append(node("p", "wf-note th-list-loading", "불러오는 중…"));
+      side.append(skeletonRows("쓰레드 목록을 불러오는 중…"));
     } else if (!live.length && !quietClosed.length) {
       side.append(node("p", "wf-note", "쓰레드가 없습니다. 주제별로 쓰레드를 열면 세션과 따로 대화할 수 있습니다. 주제와 첫 메시지는 비워 두어도 됩니다."));
     } else {
@@ -4453,10 +4512,11 @@ function ThreadsPaneModule(deps) {
   function renderConvo(main, holdRow) {
     if (!convo) {
       // A chosen thread on its way, or a list not read yet: the half is
-      // held with a loading line rather than an invitation to choose.
+      // held with a skeleton of the conversation rather than an invitation
+      // to choose.
       const waiting = !!current || !list;
-      main.replaceChildren(node("p", waiting ? "wf-note th-convo-loading" : "wf-note",
-                                waiting ? "불러오는 중…" : "왼쪽에서 쓰레드를 고르거나 새 쓰레드를 여세요."));
+      main.replaceChildren(waiting ? skeletonConvo()
+                                   : node("p", "wf-note", "왼쪽에서 쓰레드를 고르거나 새 쓰레드를 여세요."));
       return;
     }
     const t = convo.thread;
@@ -4964,10 +5024,17 @@ function ThreadsPaneModule(deps) {
     fold.setAttribute("aria-pressed", folded ? "true" : "false");
     fold.disabled = !convo;
     fold.addEventListener("click", () => { saveFold(!loadFold()); render(); });
+    let meta;
+    if (list) {
+      meta = node("span", "th-meta", `열림 ${list.open} · 전체 ${threads.length}`);
+    } else {
+      meta = node("span", "th-meta th-meta-loading");
+      meta.append(skelBar("th-skel-meta"), skelStatus("목록을 불러오는 중…"));
+    }
     head.replaceChildren(
       fold,
       node("h2", null, `${name} — 쓰레드`),
-      node("span", "th-meta", list ? `열림 ${list.open} · 전체 ${threads.length}` : "불러오는 중…"),
+      meta,
     );
     if (error) head.append(node("p", "wf-warning", error));
     if (notice) head.append(node("p", "wf-warning", notice));
