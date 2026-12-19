@@ -705,25 +705,89 @@ def addresses_of(value) -> List[dict]:
     return out
 
 
-def public_addresses(server: str, table=None) -> List[dict]:
+def _relay_base(url: str) -> str:
+    """A relay's ``ws``/``wss`` address as the ``http``/``https`` root its
+    ``/t/<target>`` pages are served under, or ``""``. Only scheme, host and
+    port are kept: no credentials, path or query of the row reach a link."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return ""
+    scheme = {"wss": "https", "ws": "http", "https": "https", "http": "http"}.get(parts.scheme)
+    if not scheme or not host or parts.username or parts.password:
+        return ""
+    netloc = f"[{host}]" if ":" in host else host
+    if port == {"https": 443, "http": 80}[scheme]:
+        port = None
+    return f"{scheme}://{netloc}" + (f":{port}" if port else "")
+
+
+def relay_addresses(server: str, relays) -> List[dict]:
+    """The planner screen of ``server`` at every relay of ``relays``
+    (``daemon.relays`` rows, claunch-qssy1.4): when ``server`` is some relay's
+    ``<root>/t/<target>``, each relay's ``<root>/t/<target>`` as ``{name, url}``
+    in the rows' order, named by its host; else ``[]``. Only a row's ``url``
+    is read -- its token never reaches an address."""
+    try:
+        parts = urllib.parse.urlsplit(str(server or "").strip().rstrip("/"))
+    except ValueError:
+        return []
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return []
+    own = _relay_base(f"{parts.scheme}://{parts.netloc}") if parts.scheme in ("http", "https") else ""
+    path = parts.path
+    if not path.startswith("/t/") or len(path) <= 3:
+        return []
+    roots = [_relay_base(r.get("url")) for r in relays or [] if isinstance(r, dict)]
+    roots = [r for r in roots if r]
+    if not own or own not in roots:
+        return []
+    return addresses_of([{"name": _address_name(r), "url": r + path} for r in roots])
+
+
+def _live_relays(cfg: dict) -> list:
+    """The relay rows of the ``daemon`` block ``cfg``: ``relays`` when it is a
+    list, else the single legacy ``relay`` block (as ``store.relays_config``
+    reads them)."""
+    rows = cfg.get("relays")
+    if isinstance(rows, list):
+        return [r for r in rows if isinstance(r, dict)]
+    block = cfg.get("relay")
+    return [block] if isinstance(block, dict) and block else []
+
+
+def public_addresses(server: str, table=None, relays=None) -> List[dict]:
     """Every public address a person may open planner ``server`` at, in
     order: the ``daemon.fleet_planner_public`` entry for it when there is one
     (string or list, :func:`addresses_of`), else the server itself when it is
-    public (:func:`server_public`), else none. ``table`` defaults to the live
-    setting."""
-    if table is None:
+    public (:func:`server_public`); then the same screen at every configured
+    relay when the server is a relay page (:func:`relay_addresses`), with a
+    url already listed left out. ``table`` and ``relays`` default to the live
+    settings."""
+    if table is None or relays is None:
         from . import store
-        table = store.daemon_config().get("fleet_planner_public") or {}
+        cfg = store.daemon_config()
+        if table is None:
+            table = cfg.get("fleet_planner_public") or {}
+        if relays is None:
+            relays = _live_relays(cfg)
     server = str(server or "").strip()
+    got: List[dict] = []
     if isinstance(table, dict) and server:
         named = table.get(server)
         if named in (None, "", []):
             named = table.get(server.rstrip("/"))
         got = addresses_of(named)
-        if got:
-            return got
-    own = server_public(server)
-    return [{"name": _address_name(own), "url": own}] if own else []
+    if not got:
+        own = server_public(server)
+        got = [{"name": _address_name(own), "url": own}] if own else []
+    seen = {a["url"] for a in got}
+    for a in relay_addresses(server, relays):
+        if a["url"] not in seen:
+            seen.add(a["url"])
+            got.append(a)
+    return got
 
 
 def public_for(server: str, table=None) -> str:

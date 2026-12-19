@@ -45,6 +45,50 @@ def test_without_an_entry_a_public_server_is_its_own_address_and_a_loopback_one_
     assert planner_http.public_for(SERVER, {}) == ""
 
 
+RELAYS = [{"id": "relay1", "url": "wss://relay.inosphe.work", "token": "SECRET-1"},
+          {"id": "relay-nc", "name": "", "url": "wss://yusanghyun-d06:8443/", "token": "SECRET-2"}]
+RELAY_SERVER = "https://yusanghyun-d06:8443/t/gds6"
+
+
+def test_a_relay_page_server_is_offered_at_every_configured_relay():
+    got = planner_http.public_addresses(RELAY_SERVER, {}, RELAYS)
+    assert got == [{"name": "yusanghyun-d06", "url": "https://yusanghyun-d06:8443/t/gds6"},
+                   {"name": "relay.inosphe.work", "url": "https://relay.inosphe.work/t/gds6"}]
+    assert "SECRET" not in json.dumps(got)
+    assert planner_http.public_for(RELAY_SERVER, {}) == RELAY_SERVER
+    ws = [{"url": "ws://lan.example:8080"}, {"url": "wss://relay.inosphe.work/"}]
+    assert planner_http.public_addresses("http://lan.example:8080/t/gds6", {}, ws) == [
+        {"name": "lan.example", "url": "http://lan.example:8080/t/gds6"},
+        {"name": "relay.inosphe.work", "url": "https://relay.inosphe.work/t/gds6"}]
+    assert [a["url"] for a in planner_http.public_addresses(
+        "https://relay.inosphe.work:443/t/gds6", {}, RELAYS)][1:] == [
+        "https://relay.inosphe.work/t/gds6", "https://yusanghyun-d06:8443/t/gds6"]
+
+
+def test_table_entries_come_first_and_a_relay_url_already_listed_is_not_repeated():
+    table = {RELAY_SERVER: [{"name": "LAN", "url": "https://10.0.0.5:8443/t/gds6"},
+                            {"name": "outside", "url": "https://relay.inosphe.work/t/gds6/"}]}
+    assert planner_http.public_addresses(RELAY_SERVER, table, RELAYS) == [
+        {"name": "LAN", "url": "https://10.0.0.5:8443/t/gds6"},
+        {"name": "outside", "url": "https://relay.inosphe.work/t/gds6"},
+        {"name": "yusanghyun-d06", "url": "https://yusanghyun-d06:8443/t/gds6"}]
+
+
+@pytest.mark.parametrize("server", [SERVER, "https://gds6.example.com", "https://other.example/t/gds6",
+                                    "https://yusanghyun-d06:8443/x/gds6", "https://yusanghyun-d06:8443/t/"])
+def test_a_server_that_is_no_relay_page_keeps_its_addresses(server):
+    assert planner_http.public_addresses(server, {}, RELAYS) == planner_http.public_addresses(server, {}, [])
+
+
+def test_the_live_relays_are_read_with_the_table(monkeypatch):
+    monkeypatch.setattr(store, "daemon_config", lambda: {"relays": RELAYS})
+    assert [a["url"] for a in planner_http.public_addresses(RELAY_SERVER)] == [
+        RELAY_SERVER, "https://relay.inosphe.work/t/gds6"]
+    monkeypatch.setattr(store, "daemon_config", lambda: {"relay": RELAYS[0]})
+    assert [a["url"] for a in planner_http.public_addresses("https://relay.inosphe.work/t/gds6")] == [
+        "https://relay.inosphe.work/t/gds6"]
+
+
 def test_the_live_setting_is_read_and_frame_links_take_its_first_address(monkeypatch):
     from claude_launcher import milestone_gds6
     from claude_launcher.daemon import fleet_status
