@@ -32,6 +32,37 @@ function packsWhy(row) {
   return "chosen at creation";
 }
 
+/* Thread reporting mode (claunch-4bm7l), 1:1 with the thread-reporting pack.
+   One state source: the daemon reads it from session_packs' records (the
+   opening's packs, held sends, off marks) and answers it as
+   `thread_reporting` {on, why} -- on the packs view, on the POST and DELETE
+   below, and on every session row. Both controls (this pane's line and the
+   detail panel's toggle, app.js sessThreadReporting) act only through
+   `set`, which is the pane's own send and drop, and announce the change so
+   the other re-reads. */
+const THREAD_REPORTING_PACK = "thread-reporting";
+const THREAD_REPORTING_EVENT = "claunch:packs-changed";
+const THREAD_REPORTING_WHY = {
+  opening: "the opening carried the pack", sent: "the pack was sent and is held",
+  off: "the opening's pack was turned off", absent: "the session does not have the pack",
+};
+const ThreadReporting = {
+  PACK: THREAD_REPORTING_PACK,
+  EVENT: THREAD_REPORTING_EVENT,
+  why(state) { return THREAD_REPORTING_WHY[state && state.why] || ""; },
+  label(state) { return state && state.on ? "on" : "off"; },
+  /* on: the pane's send (typed once, held); off: the pane's drop. */
+  async set(session, on) {
+    const base = "/api/sessions/" + encodeURIComponent(session) + "/packs";
+    const out = on
+      ? await packsRequest(base, "POST", {pack: THREAD_REPORTING_PACK})
+      : await packsRequest(base + "?pack=" + THREAD_REPORTING_PACK, "DELETE");
+    globalThis.dispatchEvent?.(new CustomEvent(THREAD_REPORTING_EVENT, {detail: {session}}));
+    return out;
+  },
+};
+globalThis.ThreadReporting = ThreadReporting;
+
 const PACKS_KIND = {
   mcp: "MCP tool guide", "on-demand": "on demand", opening: "opening pack", always: "workspace prompt",
 };
@@ -150,6 +181,7 @@ function makePacksPane({root, session}) {
     if (error) { const a = node("p", error, "packs-error"); a.setAttribute("role", "alert"); shell.append(a); }
     if (notice) shell.append(node("p", notice, "packs-notice"));
     if (!view) { shell.append(node("p", error ? "" : "loading…", "wf-note")); el.append(shell); return; }
+    shell.append(reportingLine());
     shell.append(section("Briefing",
       "mesh, run, parent and children, opening task -- composed now from the daemon's state",
       [row("briefing", "", briefing ? `${briefing.split("\n").length} lines` : "empty", "send")]));
@@ -177,7 +209,44 @@ function makePacksPane({root, session}) {
     el.append(shell);
   }
 
-  return {open: load, stop: () => { ++seq; }};
+  async function setReporting(on) {
+    if (busy) return;
+    if (on && !globalThis.confirm(`Turn thread reporting on for ${session}? ` +
+        `The ${THREAD_REPORTING_PACK} pack is typed into the terminal as a new message and held.`)) return;
+    busy = THREAD_REPORTING_PACK; error = ""; notice = ""; render();
+    try {
+      const out = await ThreadReporting.set(session, on);
+      notice = on && out.delivered === false
+        ? "the session did not take it: it is not running or not reading input"
+        : `thread reporting ${ThreadReporting.label(out.thread_reporting)}`;
+    } catch (exc) { error = exc.message; }
+    finally { busy = ""; await load(); }
+  }
+
+  function reportingLine() {
+    const state = view.thread_reporting || {};
+    const box = node("section", null, "packs-section packs-reporting");
+    const line = node("div", null, "packs-line");
+    line.dataset.reporting = state.on ? "on" : "off";
+    const name = node("span", null, "packs-name");
+    name.append(node("strong", "thread reporting"), node("span", ThreadReporting.label(state), "packs-reporting-state"));
+    const go = node("button", busy === THREAD_REPORTING_PACK ? "…" : state.on ? "turn off" : "turn on",
+                    "wf-btn packs-reporting-toggle");
+    go.type = "button"; go.disabled = !!busy; go.onclick = () => setReporting(!state.on);
+    line.append(name, node("span", ThreadReporting.why(state), "packs-meta"), go);
+    box.append(line);
+    return box;
+  }
+
+  // The detail panel's toggle changed it: read again (this pane's own
+  // change reloads in setReporting).
+  const onChanged = (ev) => {
+    if (busy === THREAD_REPORTING_PACK) return;
+    if (!ev.detail || ev.detail.session === session) load();
+  };
+  globalThis.addEventListener?.(THREAD_REPORTING_EVENT, onChanged);
+
+  return {open: load, stop: () => { ++seq; globalThis.removeEventListener?.(THREAD_REPORTING_EVENT, onChanged); }};
 }
 
 /* One instance per call (claunch-canvas-implement-lntx1.5): the page's

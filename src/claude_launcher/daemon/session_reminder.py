@@ -27,7 +27,7 @@ from pathlib import Path
 
 from .. import digests, prompt_packs, store, workspaces
 from ..cflow import engine as cflow_engine, state as cflow_state
-from . import cflow_clock, compaction_state, daemon_prompt, mesh_roles, rebrief, reminder_cadence, score_goal, session_fault, session_packs, wallclock
+from . import cflow_clock, compaction_state, daemon_prompt, mesh_roles, rebrief, reminder_cadence, score_goal, session_fault, session_packs, thread_reporting, wallclock
 from .session import STATUS_BUSY, delivery_wake
 
 log = logging.getLogger("claunch.daemon.session-reminder")
@@ -512,6 +512,7 @@ def reminder_block(
     instructions: str = "",
     unchanged: Optional[List[str]] = None,
     quick_fork_of: str = "",
+    reporting: Optional[List[str]] = None,
 ) -> str:
     """Render one session reminder with its peer source sections.
 
@@ -529,6 +530,11 @@ def reminder_block(
     ``unchanged`` names the sections a reduced reminder left out because
     nothing in them changed since the last one (:mod:`reminder_cadence`);
     empty or ``None`` renders no such section.
+
+    ``reporting`` is the Thread reporting section of a session whose thread
+    reporting mode is on (:func:`thread_reporting.section`, claunch-4bm7l).
+    Like ``instructions`` it is no source of its own: it rides every
+    delivery, just before them.
     """
     sections: List[Tuple[str, List[str]]] = []
     if goal:
@@ -560,6 +566,9 @@ def reminder_block(
                 ],
             )
         )
+    reporting_lines = list(reporting or [])
+    if reporting_lines:
+        sections.append(("Thread reporting", reporting_lines))
     note = str(instructions or "").strip()
     if note:
         sections.append(
@@ -618,6 +627,26 @@ class SessionReminderService:
         #: reduced body: role key, context and situation lines, pack key,
         #: and how many reduced reminders ran since the last full one.
         self._bodies: Dict[str, dict] = {}
+        #: The threads store the Thread reporting section reads, opened on
+        #: first use (claunch-4bm7l).
+        self._threads = None
+
+    def _recent_threads(self, name: str) -> List[dict]:
+        if self._threads is None:
+            from ..threads import store as thread_store
+            from . import paths
+
+            self._threads = thread_store.ThreadStore(paths.threads_db())
+        return self._threads.recent_writes(name, limit=thread_reporting.RECENT_LIMIT)
+
+    def _reporting_lines(self, name: str, sdef) -> List[str]:
+        """The Thread reporting section for ``name``, for a worker thread."""
+        try:
+            return thread_reporting.section(
+                name, sdef, workspace=_session_workspace(sdef), recent=self._recent_threads)
+        except Exception:  # noqa: BLE001 - decoration never sinks a reminder
+            log.warning("thread reporting section failed for %r", name, exc_info=True)
+            return []
 
     async def _open_window_lines(self, name: str) -> List[str]:
         if self.window is None:
@@ -1603,6 +1632,8 @@ class SessionReminderService:
             if packs_due else None,
         )
 
+        reporting = await asyncio.to_thread(self._reporting_lines, name, session.sdef)
+
         def render():
             active = score_goal.active(session.sdef)
             if not cflow_block and not role_due and not pack_lines and not active:
@@ -1619,6 +1650,7 @@ class SessionReminderService:
                 instructions=getattr(session.sdef, "reminder_note", None) or "",
                 unchanged=body["unchanged"],
                 quick_fork_of=getattr(session.sdef, "quick_fork_of", None) or "",
+                reporting=reporting,
             )
 
         # Score may change while delivery waits for the person's input draft.

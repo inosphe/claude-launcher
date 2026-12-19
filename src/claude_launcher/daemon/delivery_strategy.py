@@ -151,6 +151,8 @@ NOTICE_KINDS: Tuple[Tuple[str, str, str], ...] = (
     ("# claunch: session resume", "session_resume", "daemon/resume.py"),
     ("# claunch: daemon restart", "daemon_restart", "daemon/restart_notice.py"),
     ("# claunch session: reminder", "session_reminder", "daemon/session_reminder.py"),
+    ("# claunch session: thread report nudge", "thread_report_nudge",
+     "daemon/thread_report_nudge.py"),
     ("# claunch cflow2: the run moved", "cflow2_renudge", "daemon/cflow2_clock.py"),
     ("# claunch cflow2: reminder", "cflow2_reminder", "daemon/cflow_clock.py"),
     ("# claunch cflow2: restart result", "cflow2_restart_result", "daemon/cflow2_clock.py"),

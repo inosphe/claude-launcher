@@ -978,6 +978,7 @@ CHECKS = [
         "retrospectionpage_check.js",
         "categorypage_check.js",
         "packspane_check.js",
+        "threadreporting_check.js",
         "subprocs_check.js",
         "subprocrow_check.js",
         "landingwait_check.js",

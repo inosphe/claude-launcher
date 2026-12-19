@@ -70050,6 +70050,10 @@ function renderSession(data) {
     // session receives no reminder, so it has no editor.
     if (s.name && s.status !== "exited") view.appendChild(sessReminderNote(s));
 
+    // Thread reporting mode (claunch-4bm7l): on/off and its toggle, read off
+    // the row's thread_reporting -- the same state the Packs pane shows.
+    if (s.name && s.status !== "exited") view.appendChild(sessThreadReporting(s));
+
     // What it was asked to do, in the words it was asked in. Above the
     // briefing because the briefing is a reading OF this — the summary says
     // what the session has made of the job, and comparing the two is only
@@ -71889,6 +71893,59 @@ function sessNote(s) {
   });
   return box;
 }
+
+/* ---- thread reporting mode: the thread-reporting pack, on or off ----
+   claunch-4bm7l. The indicator reads the row's `thread_reporting` {on, why},
+   which the daemon computes from session_packs' records only; the toggle is
+   ThreadReporting.set (packs-pane.js): the Packs pane's own send (on: typed
+   once, held) and drop (off). Either control announces the change, and the
+   other re-reads: the pane reloads its view, this panel the session rows. */
+function sessThreadReporting(s) {
+  const tr = globalThis.ThreadReporting;
+  const state = s.thread_reporting || { on: false, why: "absent" };
+  const box = el("div", "sess-thread-reporting");
+  box.dataset.reporting = state.on ? "on" : "off";
+  const head = el("h3", null, "Thread reporting");
+  head.title =
+    "the thread-reporting prompt pack: while on, every reminder carries a " +
+    "Thread reporting section and a long report left only in the terminal " +
+    "gets one nudge";
+  box.appendChild(head);
+  const line = el("p", "wf-note");
+  const mark = el("strong", "sess-thread-reporting-state", state.on ? "on" : "off");
+  line.append(mark, document.createTextNode(tr ? ` — ${tr.why(state)}` : ""));
+  const toggle = el("button", "wf-btn option sess-thread-reporting-toggle",
+                    state.on ? "Turn off" : "Turn on");
+  toggle.type = "button";
+  toggle.disabled = !tr;
+  const status = el("p", "wf-note hidden");
+  toggle.addEventListener("click", async () => {
+    const on = !state.on;
+    if (on && !confirm(`Turn thread reporting on for ${s.name}? The thread-reporting ` +
+                       "pack is typed into the terminal as a new message and held.")) return;
+    toggle.disabled = true;
+    status.className = "wf-note";
+    status.textContent = on ? "sending…" : "turning off…";
+    try {
+      const out = await tr.set(s.name, on);
+      status.textContent = on && out.delivered === false
+        ? "the session did not take it: it is not running or not reading input"
+        : `thread reporting ${tr.label(out.thread_reporting)}`;
+    } catch (exc) {
+      status.className = "wf-warning";
+      status.textContent = exc.message || String(exc);
+    }
+    // The rows are read again by the claunch:packs-changed listener below.
+    toggle.disabled = false;
+  });
+  box.append(line, toggle, status);
+  return box;
+}
+
+// The Packs pane sent or dropped the pack: the rows carry the new state.
+globalThis.addEventListener?.("claunch:packs-changed", () => {
+  if (typeof refreshSessions === "function") refreshSessions();
+});
 
 /* ---- temporary instructions: restated with every session reminder ----
    For a session that keeps losing an instruction mid-run (claunch-ozyje).
