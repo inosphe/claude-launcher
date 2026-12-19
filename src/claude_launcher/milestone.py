@@ -917,6 +917,22 @@ CLERK_STATE_NEXT = {"active": "서기가 스스로 다시 확인한다", "held":
 #: the line already tells a person to act, so "it re-checks by itself" would
 #: contradict it; this says the active clerk has not re-checked the scope.
 CLERK_STALE_ACTIVE_NEXT = "그러나 24시간 넘게 이 범위를 다시 확인하지 않았다"
+#: An active clerk that gds6 reports idle (live.idle, gds6-0qw1.83,
+#: claunch-ep1q4): its state word, and the next step of a stale wait -- an
+#: idle clerk does not pick the scope up on its own.
+CLERK_IDLE_WORD = "동작 중(idle)"
+CLERK_STALE_IDLE_NEXT = "사람이 서기를 깨우거나 다음 세대를 시작한다"
+
+
+def _live_ratio(live: dict):
+    """``live.context.ratio`` as a float in 0..1, or ``None`` (absent, not a
+    number, a bool, or out of range)."""
+    ctx = live.get("context") if isinstance(live, dict) else None
+    ratio = ctx.get("ratio") if isinstance(ctx, dict) else None
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        return None
+    ratio = float(ratio)
+    return ratio if 0.0 <= ratio <= 1.0 else None
 
 
 def _clerk_session(answer: dict) -> dict:
@@ -924,10 +940,14 @@ def _clerk_session(answer: dict) -> dict:
     ``state``: active, held (the daemon holds it), stopped (a person stopped
     it), absent (no row -- no generation), or unknown (the answer itself could
     not be read, or the row is there but the live state was not: a card must
-    not tell a person to start a new generation that already exists)."""
+    not tell a person to start a new generation that already exists).
+    ``idle``, ``context_ratio`` and ``last_activity_at`` are gds6's live
+    fields (gds6-0qw1.83, claunch-ep1q4): ``False`` / ``None`` / ``""`` when
+    the server does not send them."""
     if str(answer.get("state") or "") != "ok":
         return {"generation": 0, "state": "unknown", "session": "",
-                "error": str(answer.get("error") or "")}
+                "error": str(answer.get("error") or ""),
+                "idle": False, "context_ratio": None, "last_activity_at": ""}
     body = answer.get("body") or {}
     row = body.get("row") if isinstance(body.get("row"), dict) else None
     live = body.get("live") if isinstance(body.get("live"), dict) else None
@@ -950,7 +970,10 @@ def _clerk_session(answer: dict) -> dict:
         generation = 0
     return {"generation": generation, "state": state,
             "session": str((row or {}).get("session") or ""),
-            "error": str(body.get("error") or "") if state == "unknown" else ""}
+            "error": str(body.get("error") or "") if state == "unknown" else "",
+            "idle": bool(live) and live.get("idle") is True,
+            "context_ratio": _live_ratio(live) if live else None,
+            "last_activity_at": str((live or {}).get("last_activity_at") or "")}
 
 
 def _read_clerk(planner: dict) -> dict:
@@ -1093,8 +1116,14 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
         who = CLERK_STATE_WORDS.get(str(session.get("state") or ""), str(session.get("state") or ""))
         gen = f"g{session['generation']}" if session.get("generation") else "세대 기록 없음"
         nxt = CLERK_STATE_NEXT.get(str(session.get("state") or ""), "")
+        idle = session.get("state") == "active" and session.get("idle") is True
+        if idle:
+            who = CLERK_IDLE_WORD
         if stale_wait and session.get("state") == "active":
-            nxt = CLERK_STALE_ACTIVE_NEXT
+            nxt = CLERK_STALE_IDLE_NEXT if idle else CLERK_STALE_ACTIVE_NEXT
+        ratio = session.get("context_ratio")
+        if isinstance(ratio, float):
+            who += f" · 맥락 {round(ratio * 100)}%"
         text += f" · 해제 주체: 서기 {gen}, 상태 {who}" + (f" — {nxt}" if nxt else "")
         if session.get("error"):
             text += f" · 서버: {session['error']}"
@@ -1106,6 +1135,9 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
             "design_ref": row.get("design_ref") or "",
             "current_design_ref": row.get("current_design_ref") or "",
             "clerk_state": str(session.get("state") or ""),
+            "clerk_idle": session.get("idle") is True,
+            "clerk_context_ratio": session.get("context_ratio")
+            if isinstance(session.get("context_ratio"), float) else None,
             "stale_wait": stale_wait, "pass_markers": markers}
 
 
