@@ -261,6 +261,23 @@ def test_a_wait_older_than_a_day_is_raised_to_the_person(monkeypatch):
     assert "24시간 넘게 재확인 없음" in item["text"]
 
 
+def test_a_stale_wait_with_an_active_clerk_does_not_also_say_it_rechecks_by_itself():
+    now = time.time()
+    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 25 * 3600))
+    fresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 3600))
+
+    def text(checked_at, state):
+        row = {"open_flags": 1, "open_flags_now": 1, "checked_at": checked_at}
+        return milestone._clerk_item(milestone.CLERK_OPEN_FLAGS_NOW, row, 1,
+                                     {"state": state, "generation": 71}, now=now)["text"]
+
+    stale_active = text(old, "active")
+    assert milestone.CLERK_STALE_ACTIVE_NEXT in stale_active
+    assert milestone.CLERK_STATE_NEXT["active"] not in stale_active
+    assert milestone.CLERK_STATE_NEXT["active"] in text(fresh, "active")
+    assert milestone.CLERK_STATE_NEXT["held"] in text(old, "held")
+
+
 def test_a_pass_holds_nothing(monkeypatch):
     ck = _ck(monkeypatch, [_row("s1")])
     assert ck["scopes"]["s1"]["kind"] == milestone.CLERK_PASS
