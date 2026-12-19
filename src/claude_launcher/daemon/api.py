@@ -1536,6 +1536,11 @@ def build_app(
     # After qa_api: the clock reads app["qa"] for the agent's own writes.
     from . import qa_nudge
     qa_nudge.install(app)
+    # Thread reporting mode's nudge (daemon/thread_report_nudge.py,
+    # claunch-4bm7l): a long report left only in the terminal by a session
+    # holding the thread-reporting pack is told once to post it to a thread.
+    from . import thread_report_nudge
+    thread_report_nudge.install(app)
     # The work board (daemon/workboard.py, claunch-29dda): every task tree
     # and what it waits on, read on demand from the records below.
     from . import workboard
@@ -17461,6 +17466,9 @@ RAIL_FIELDS = {
     # while the detail panel still showed it on.
     "auto_key_switch",
     "reminder_note",
+    # The thread reporting mode, {on, why} (claunch-4bm7l): the detail
+    # panel's indicator and toggle read it off this poll.
+    "thread_reporting",
     "status",
     "score_goal", "user_reward", "user_penalty",
     "pid", "exit_code", "created_at", "last_output_at",
@@ -18281,6 +18289,16 @@ async def _sessions_list(request: web.Request) -> web.Response:
                         info.get("name") or "", cfg=reminder_cfg, session=s,
                     )
                 prof.add("row.reminder", prof.stop(part))
+                # Thread reporting mode (claunch-4bm7l): the detail panel's
+                # indicator. Read from session_packs' records (the opening's
+                # packs, the held ones, the off marks) and nothing else, so it
+                # always agrees with the Packs pane.
+                if not s.exited:
+                    try:
+                        info["thread_reporting"] = session_packs.thread_reporting(
+                            info.get("name") or "", s.sdef)
+                    except Exception:  # noqa: BLE001 - a row never fails on it
+                        pass
                 # Which runs this session watches. Read here, in the worker, for
                 # the same reason as the row's other per-session files; an
                 # archived record skips it like its other numbers, since a
@@ -26583,7 +26601,9 @@ async def h_session_packs(request: web.Request) -> web.Response:
     written to the session definition. A delivered mcp- or other pack the
     opening did not carry is also held, so the session reminder names its id
     and ``rebrief`` serves it back after a compaction
-    (:func:`session_packs.held_entries`); ``DELETE ?pack=`` stops holding it.
+    (:func:`session_packs.held_entries`); ``DELETE ?pack=`` stops holding it,
+    and for a pack the opening carried records an off mark (claunch-4bm7l).
+    POST and DELETE answer the session's ``thread_reporting`` state.
     An on-demand pack is not held: it asks for work once.
     """
     manager: SessionManager = request.app["manager"]
@@ -26591,8 +26611,12 @@ async def h_session_packs(request: web.Request) -> web.Response:
     session = manager.get(name)
     if request.method == "DELETE":
         pack = (request.query.get("pack") or "").strip().lower()
-        dropped = await asyncio.to_thread(session_packs.drop, name, pack)
-        return json_response({"ok": True, "session": name, "pack": pack, "dropped": dropped})
+        given = any(r.get("id") == pack for r in session_packs._given(session.sdef))
+        dropped = await asyncio.to_thread(session_packs.drop, name, pack, given=given)
+        state = await asyncio.to_thread(session_packs.pack_state, name, session.sdef, pack)
+        return json_response({"ok": True, "session": name, "pack": pack, "dropped": dropped,
+                              "state": state,
+                              "thread_reporting": session_packs.thread_reporting(name, session.sdef)})
     if request.method == "GET":
         pack = (request.query.get("pack") or "").strip()
         if not pack:
@@ -26620,7 +26644,8 @@ async def h_session_packs(request: web.Request) -> web.Response:
     row = session_packs.sent_row(pack_id, how, block, delivered)
     keep = text if how in (session_packs.MCP, session_packs.OTHER) else None
     await asyncio.to_thread(session_packs.record_sent, name, row, keep)
-    return json_response({"ok": True, "session": name, **row})
+    return json_response({"ok": True, "session": name, **row,
+                          "thread_reporting": session_packs.thread_reporting(name, session.sdef)})
 
 
 #: How long a re-injection waits for the terminal to take the block. A session

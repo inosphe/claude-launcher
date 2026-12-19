@@ -2316,6 +2316,37 @@ class ThreadStore:
             "agent_seq": int(agent_seq),
         }
 
+    def recent_writes(self, session: str, *, limit: int = 5) -> list[dict]:
+        """The open threads ``session`` wrote in most recently, newest first
+        (claunch-4bm7l: the session reminder's Thread reporting section).
+
+        A write is a message by the session: an agent message in a thread it
+        owns, or a guest message it posted in a thread it was invited to.
+        Each row: ``id``, ``title``, ``topic`` (the stated summary, or
+        ``None``), ``at`` (the session's last write there), ``guest`` (True
+        in a thread it does not own).
+        """
+        limit = max(0, int(limit))
+        if not limit:
+            return []
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT t.id, t.title, t.topic_summary, MAX(m.seq) AS seq, MAX(m.at) AS at, 0 AS guest"
+                " FROM messages m JOIN threads t ON t.id = m.thread"
+                " WHERE m.session = ? AND m.author = 'agent' AND t.status = 'open'"
+                " GROUP BY t.id"
+                " UNION ALL"
+                " SELECT t.id, t.title, t.topic_summary, MAX(m.seq), MAX(m.at), 1"
+                " FROM guests g JOIN threads t ON t.id = g.thread"
+                " JOIN messages m ON m.thread = g.thread AND m.author = 'guest' AND m.guest = g.session"
+                " WHERE g.session = ? AND t.status = 'open'"
+                " GROUP BY t.id"
+                " ORDER BY 4 DESC LIMIT ?",
+                (session, session, limit),
+            ).fetchall()
+        return [{"id": r[0], "title": r[1], "topic": r[2] or None, "at": r[4],
+                 "guest": bool(r[5])} for r in rows]
+
     def work_threads(self, owners: Any, issues: Any = (), *, limit: int = 200) -> list[dict]:
         """Thread summaries for the work board (daemon/workboard.py,
         claunch-7oy1d).

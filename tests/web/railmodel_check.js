@@ -138,6 +138,7 @@ function sessMigrate() { return el("div", "sess-migrate"); }
    and the note's own behaviour is railnote_check's subject. */
 function sessNote() { return el("div", "sess-note"); }
 function sessReminderNote() { return el("div", "sess-reminder-note"); }
+function sessThreadReporting() { return el("div", "sess-thread-reporting"); }
 function rolePanels() { return []; }
 function sessBeads() { return el("div", "sess-beads"); }
 function sessCommits() { return el("div", "sess-commits"); }

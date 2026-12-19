@@ -24,6 +24,12 @@ in the session's own directory, text included, until a person drops it;
 :mod:`daemon.rebrief` serves the text back by its id. The text is kept as it
 was sent, so the id the agent was handed keeps answering after the file it
 came from is edited.
+
+A pack the opening carried cannot be unheld -- the definition is not
+written -- so dropping one records an *off* mark in the same file
+(claunch-4bm7l). Sending it again clears the mark. The thread reporting mode
+(:func:`thread_reporting`) is read from these records and nothing else: the
+opening's packs, the held ones and the off marks.
 """
 
 from __future__ import annotations
@@ -63,7 +69,7 @@ def _load(name: str) -> dict:
     try:
         stat = os.stat(path)
     except OSError:
-        return {"log": [], "held": {}}
+        return {"log": [], "held": {}, "off": {}}
     stamp = (stat.st_mtime_ns, stat.st_size)
     with _lock:
         hit = _cache.get(str(path))
@@ -79,7 +85,8 @@ def _load(name: str) -> dict:
         k: v for k, v in (raw.get("held") or {}).items()
         if isinstance(v, dict) and isinstance(v.get("text"), str) and v["text"].strip()
     }
-    out = {"log": log, "held": held}
+    off = {k: v for k, v in (raw.get("off") or {}).items() if isinstance(v, dict)}
+    out = {"log": log, "held": held, "off": off}
     with _lock:
         _cache[str(path)] = (stamp, out)
     return out
@@ -116,7 +123,11 @@ def record_sent(name: str, row: dict, text: Optional[str] = None) -> None:
     """Log one send; a delivered one with ``text`` is also held."""
     with _lock:
         data = _load(name)
-        data = {"log": (data["log"] + [row])[-LOG_LIMIT:], "held": dict(data["held"])}
+        off = dict(data["off"])
+        if row.get("delivered"):
+            off.pop(row.get("pack"), None)
+        data = {"log": (data["log"] + [row])[-LOG_LIMIT:], "held": dict(data["held"]),
+                "off": off}
         if text and row.get("delivered"):
             data["held"][row["pack"]] = {
                 "text": text.strip(), "text_id": row.get("text_id"),
@@ -125,15 +136,55 @@ def record_sent(name: str, row: dict, text: Optional[str] = None) -> None:
         _save(name, data)
 
 
-def drop(name: str, pack_id: str) -> bool:
-    """Stop holding ``pack_id`` for ``name``; False when it was not held."""
+def drop(name: str, pack_id: str, *, given: bool = False) -> bool:
+    """Stop holding ``pack_id`` for ``name``; False when nothing changed.
+
+    ``given``: the opening carried the pack. It is not held, so the drop
+    records an off mark instead (cleared by the next delivered send).
+    """
     with _lock:
         data = _load(name)
-        if pack_id not in data["held"]:
+        held_now = pack_id in data["held"]
+        mark = given and pack_id not in data["off"]
+        if not held_now and not mark:
             return False
         rest = {k: v for k, v in data["held"].items() if k != pack_id}
-        _save(name, {"log": list(data["log"]), "held": rest})
+        off = dict(data["off"])
+        if mark:
+            off[pack_id] = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        _save(name, {"log": list(data["log"]), "held": rest, "off": off})
         return True
+
+
+def off(name: str) -> Dict[str, dict]:
+    """Packs the opening carried that a person turned off: id -> {at}."""
+    return dict(_load(name)["off"])
+
+
+#: The pack the thread reporting mode is 1:1 with (claunch-4bm7l).
+THREAD_REPORTING = "thread-reporting"
+
+
+def pack_state(name: str, sdef, pack_id: str) -> dict:
+    """``{"on": bool, "why": ...}`` for one pack of one session.
+
+    ``why`` is ``opening`` (the opening carried it), ``sent`` (held after a
+    send), ``off`` (the opening carried it and a person turned it off) or
+    ``absent``. Read from the records alone: there is no second flag.
+    """
+    data = _load(name)
+    if pack_id in data["held"]:
+        return {"on": True, "why": "sent"}
+    if any(r.get("id") == pack_id for r in _given(sdef)):
+        if pack_id in data["off"]:
+            return {"on": False, "why": "off"}
+        return {"on": True, "why": "opening"}
+    return {"on": False, "why": "absent"}
+
+
+def thread_reporting(name: str, sdef) -> dict:
+    """The thread reporting mode of ``name``: :func:`pack_state` of its pack."""
+    return pack_state(name, sdef, THREAD_REPORTING)
 
 
 def _workspace(manager, name: str):
@@ -203,6 +254,7 @@ def view(name: str, *, manager) -> dict:
         "given": given,
         "available": available,
         "sent": list(reversed(sent(name))),
+        "thread_reporting": thread_reporting(name, sdef),
     }
 
 

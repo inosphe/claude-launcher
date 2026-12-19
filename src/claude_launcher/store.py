@@ -877,6 +877,14 @@ DAEMON_DEFAULTS = {
     "shell_activity_nudge": True,
     "shell_activity_nudge_cooldown": 15.0,
     "qa_nudge": False,
+    # Thread reporting mode's nudge (daemon/thread_report_nudge.py,
+    # claunch-4bm7l): a session with the thread-reporting prompt pack whose
+    # ended turn left a report of at least ..._min_chars characters only in
+    # the terminal (no thread_reply/thread_open/thread_work_report in the
+    # turn) gets one nudge, at most one per ..._interval seconds. Read live.
+    "thread_report_nudge": True,
+    "thread_report_nudge_min_chars": 400,
+    "thread_report_nudge_interval": 600.0,
     "qa_nudge_min_confidence": 0.6,
     "qa_nudge_cooldown": 300.0,
     "qa_nudge_max_chars": 8000,
