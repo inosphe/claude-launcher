@@ -718,6 +718,8 @@ def _relay_base(url: str) -> str:
     if not scheme or not host or parts.username or parts.password:
         return ""
     netloc = f"[{host}]" if ":" in host else host
+    if port == {"https": 443, "http": 80}[scheme]:
+        port = None
     return f"{scheme}://{netloc}" + (f":{port}" if port else "")
 
 
@@ -733,13 +735,13 @@ def relay_addresses(server: str, relays) -> List[dict]:
         return []
     if parts.username or parts.password or parts.query or parts.fragment:
         return []
-    own = f"{parts.scheme}://{parts.netloc}".lower()
+    own = _relay_base(f"{parts.scheme}://{parts.netloc}") if parts.scheme in ("http", "https") else ""
     path = parts.path
     if not path.startswith("/t/") or len(path) <= 3:
         return []
     roots = [_relay_base(r.get("url")) for r in relays or [] if isinstance(r, dict)]
     roots = [r for r in roots if r]
-    if own not in (r.lower() for r in roots):
+    if not own or own not in roots:
         return []
     return addresses_of([{"name": _address_name(r), "url": r + path} for r in roots])
 

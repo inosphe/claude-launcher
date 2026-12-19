@@ -60,6 +60,9 @@ def test_a_relay_page_server_is_offered_at_every_configured_relay():
     assert planner_http.public_addresses("http://lan.example:8080/t/gds6", {}, ws) == [
         {"name": "lan.example", "url": "http://lan.example:8080/t/gds6"},
         {"name": "relay.inosphe.work", "url": "https://relay.inosphe.work/t/gds6"}]
+    assert [a["url"] for a in planner_http.public_addresses(
+        "https://relay.inosphe.work:443/t/gds6", {}, RELAYS)][1:] == [
+        "https://relay.inosphe.work/t/gds6", "https://yusanghyun-d06:8443/t/gds6"]
 
 
 def test_table_entries_come_first_and_a_relay_url_already_listed_is_not_repeated():
