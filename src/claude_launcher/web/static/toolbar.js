@@ -395,26 +395,33 @@ globalThis.Toolbar = (() => {
       ...ROW_LAST.map(k => movable.find(el => key(el) === k)).filter(Boolean)];
     const slack = measure().room;
     if (slack < -0.5) {
-      // 1. Squeeze. The row's room is linear in the squeeze — the column gap,
-      // every control's side padding and the lane's reserve all shrink in
-      // step with it — so its widest and its tightest state describe every
-      // state between them, and the least squeeze that fits is arithmetic.
-      // The bisection this replaces measured twelve more times for the same
-      // answer (claunch-xi94z: each of those was a style recalculation and a
-      // layout of the whole page, and a fit's cost was mostly that).
+      // 1. Squeeze. The row's room is roughly linear in the squeeze — the
+      // column gap, every control's side padding and the lane's reserve all
+      // shrink in step with it — so its widest and its tightest state
+      // describe every state between them, and the least squeeze that fits
+      // is arithmetic (claunch-xi94z: the bisection this replaced measured
+      // twelve more times for the same answer, each step a style
+      // recalculation and a layout of the whole page).
       setSqueeze(1);
       const tight = measure();
       if (tight.room >= -0.5) {
-        // room(t) = slack + (tight - slack) * t. Solve for half a pixel of
-        // room: the test the row must pass allows the row half a pixel over
-        // (it is a subpixel of rounding), and aiming at that boundary makes
-        // every fit land on the wrong side of it by whichever way the cell
-        // rounding went — that fallback cost the whole saving.
-        setSqueeze(Math.max(0, Math.min(1, (0.5 - slack) / (tight.room - slack))));
+        // room(t) is solved at two pixels of spare room rather than at the
+        // fit test's own edge (minus half a pixel). The curve is not quite
+        // the straight line between its two ends: a control whose width is
+        // clamped (a max-width), a ceil() in the lane's reserve and the
+        // pixel rounding of each width make it a stair-step a pixel or two
+        // below the line, so a solve aimed at the edge landed short and
+        // fell into the twelve-step bisection below. On a loaded dashboard
+        // that fallback ran on every fit in the squeezed band and each pass
+        // is a style recalculation of the whole page — ~390 ms of main
+        // thread per fit, and the keystrokes that arrived in it waited
+        // (claunch-lz530). Aimed inside the curve by two pixels the one
+        // arithmetic solve fits in every column of a 1 px sweep, and the
+        // squeeze it lands on is a few hundredths of a pixel tighter than
+        // the minimum. The bisection stays as the fallback for a row whose
+        // curve bends more than that.
+        setSqueeze(Math.max(0, Math.min(1, (2 - slack) / (tight.room - slack))));
         if (!fits()) {
-          // The lane's reserve is a ceil(), so the model can land up to a
-          // pixel short. Settle the remainder the old way — this path is the
-          // exception, not the cost.
           let lo = squeeze;
           let hi = 1;
           for (let i = 0; i < 12; i++) {
