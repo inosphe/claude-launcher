@@ -757,6 +757,56 @@ def test_the_worker_prunes_after_each_scope_and_before_it_stops():
         .replace("`--force` 로 다시 지우지 않는다", "")
 
 
+def test_the_scope_run_uses_the_workers_fixed_checkout_and_stops_on_a_refusal():
+    """claunch-xneb1.2: the rebase step opens sc/w-<worker> under the same
+    name scope-prune defaults to, names both refusals by their exit codes and
+    reports them instead of mending the checkout; the old scratch placement
+    is gone."""
+    rebase = str(frontend.compile_file(WORKFLOWS / "milestone-scope-v2.yaml")
+                 .nodes["rebase"].props.get("prompt"))
+    flat = " ".join(rebase.split())
+    assert '--worker "$CLAUNCH_SESSION"' in flat
+    assert "sc/w-<워커>" in flat
+    assert f"종료 코드 {milestone.EXIT_SCOPE_DIRTY}" in flat
+    assert f"종료 코드 {milestone.EXIT_SCOPE_UNPUBLISHED}" in flat
+    assert "SCOPE CHECKOUT REFUSED" in flat
+    assert "커밋·stash·clean·reset 하지 않는다" in flat
+    assert "$CLAUNCH_SCRATCH/scope-" not in _text("milestone-scope-v2")
+
+
+def test_the_prune_default_worker_is_the_session_the_checkout_names():
+    """The checkout passes $CLAUNCH_SESSION and the prune passes no --worker,
+    so both reach one sc/w-<worker>: the prune's default must stay the
+    session (cli_milestone)."""
+    import argparse
+
+    from claude_launcher import cli_milestone
+
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    args = p.parse_args(["milestone", "scope-prune", "--spec", "x"])
+    assert args.worker is None, "None reads $CLAUNCH_SESSION in _cmd_scope_prune"
+    report = str(frontend.compile_file(WORKFLOWS / "milestone-worker-v2.yaml")
+                 .nodes["report"].props.get("prompt"))
+    flat = " ".join(report.split())
+    assert "`--worker` 는 주지 않는다" in flat
+    for word in ("fixed", "released", "adopted", "고정 체크아웃은 지우지 않는다"):
+        assert word in flat, word
+
+
+def test_the_build_step_carries_only_the_generic_incremental_build_line():
+    """The package says what any repository's worker does with a kept build;
+    an engine's own steps belong to the workspace's copy of the pack."""
+    chart = frontend.compile_file(WORKFLOWS / "milestone-scope-v2.yaml")
+    build = str(chart.nodes["build"].props.get("prompt"))
+    assert "milestone-build#incremental-build" in chart.meta["packs"]
+    assert "정리 빌드를 한 번 돌린다" in build and "처음의 실패를 보고한다" in build
+    pack = (WORKFLOWS.parents[1] / "prompt_packs" / "milestone-build.md").read_text(encoding="utf-8")
+    for text in (build, pack):
+        for word in ("-Clean", "gen_dts", "UBT", "Unreal", "UE ", ".uproject"):
+            assert word not in text, word
+
+
 def test_the_commands_take_the_repo_and_branch_from_the_planner(repo, monkeypatch, capsys):
     import argparse
 

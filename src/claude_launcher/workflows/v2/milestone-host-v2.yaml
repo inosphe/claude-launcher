@@ -74,7 +74,7 @@ nodes:
            w 노드 기본값과 같다 — claunch-po8mi), 그리고 시작 입력
            workspace 「${data.inputs.workspace}」가 있으면 `workspace` 로 준다(워커는 그
            디렉터리에서 브랜치를 바꾸지 않는다 — 범위 런이 `claunch milestone scope-checkout`
-           으로 자기 워크트리를 만든다, claunch-l3pur.1). spawn 은 승인 대기로 돌아올 수 있다: 블록이 와서
+           으로 그 워커의 고정 워크트리 `sc/w-<워커>` 를 연다, claunch-l3pur.1, claunch-xneb1). spawn 은 승인 대기로 돌아올 수 있다: 블록이 와서
            이름이 서기 전에는 그 자식에게 보내지 않는다. 자리가 없으면 스케줄러에게 「자리
            없음」으로 돌려보낸다.
          · 워커에게 배정 메시지를 그대로 보내고 `repo: ${data.inputs.repo}` 한 줄을 붙인다.
