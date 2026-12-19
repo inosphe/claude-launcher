@@ -84,8 +84,8 @@ const localStorage = {
 };
 let refreshed = 0;
 const sections = [
-  "sessFlags", "sessNote", "sessReminderNote", "sessTask", "sessPromptPacks",
-  "sessBriefSection", "sessInputJournal",
+  "sessFlags", "sessNote", "sessReminderNote", "sessThreadReporting", "sessTask",
+  "sessPromptPacks", "sessBriefSection", "sessInputJournal",
   "sessHandoff", "sessSend", "sessMeshesSection", "sessBeads", "sessCommits",
   "sessReborrow", "sessPerms", "sessSandbox", "sessCompact", "sessToolSearch",
   "sessMigrate",
@@ -228,8 +228,8 @@ check("seven sub-tabs, All first",
 }
 
 /* ---- what each sub-tab draws -------------------------------------------- */
-const OVERVIEW = ["sess-meta", "sessFlags", "sessNote", "sessReminderNote", "sessTask",
-                  "sessPromptPacks", "sessBriefSection"];
+const OVERVIEW = ["sess-meta", "sessFlags", "sessNote", "sessReminderNote",
+                  "sessThreadReporting", "sessTask", "sessPromptPacks", "sessBriefSection"];
 const MESSAGES = ["sessInputJournal", "sessHandoff", "sessSend", "sessQueued"];
 const MESH = ["sessMeshesSection"];
 const WORK = ["sessBeads", "sessCommits", "roleQuickJob"];
@@ -245,7 +245,7 @@ check("no stored choice is All", renderWith(undefined)[3], "#Overview");
 check("Overview draws its group alone, with no head",
       renderWith("overview"), [...TOP, ...OVERVIEW]);
 check("...and builds nothing else",
-      built.filter((b) => !["sessFlags", "sessNote", "sessReminderNote", "sessTask",
+      built.filter((b) => !["sessFlags", "sessNote", "sessReminderNote", "sessThreadReporting", "sessTask",
                             "sessPromptPacks", "sessBriefSection"].includes(b)), []);
 check("Messages draws its group alone", renderWith("messages"),
       [...TOP, ...MESSAGES]);
