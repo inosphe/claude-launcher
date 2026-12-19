@@ -25,7 +25,8 @@ dispatcher, :func:`cflow2.reply_schema.normalize_call`).
 
 Skipped: a turn opened by input a person typed into the terminal (daemon
 input starts with the ``[claunch delivered`` stamp; harness notices such as
-a background task's are not a person either), a turn opened by this nudge, a
+a background task's, and a compaction summary, are not a person either), a
+turn opened by this nudge, a
 session whose mode is off, and a session whose transcript cannot be read this
 way (every harness but claude). At most one nudge per turn, and at most one
 per ``thread_report_nudge_interval`` seconds per session.
@@ -141,7 +142,10 @@ def opened_by(text: str, record: Optional[dict] = None) -> str:
     body = _PASTED.sub("", text, count=1).lstrip()
     if body.startswith(STAMP):
         return "nudge" if HEADER in body[:600] else "daemon"
-    if body.startswith(HARNESS_PREFIXES) or (record or {}).get("isMeta"):
+    rec = record or {}
+    # A compaction summary opens the turn after /compact or an automatic
+    # compaction: the harness wrote it, no person did.
+    if body.startswith(HARNESS_PREFIXES) or rec.get("isMeta") or rec.get("isCompactSummary"):
         return "harness"
     return "person"
 

@@ -210,6 +210,22 @@ def test_the_cli_calls_the_packs_route(monkeypatch, capsys, argv, call):
     assert "w1: thread reporting" in capsys.readouterr().out
 
 
+def test_an_on_that_was_not_delivered_exits_1(monkeypatch, capsys):
+    import argparse
+
+    client = _Client()
+    client.post = lambda path, body=None, **kw: {
+        "delivered": False, "thread_reporting": {"on": False, "why": "absent"}}
+    monkeypatch.setattr(cli_threads.daemon_client, "connect_with_diagnosis",
+                        lambda: (client, None))
+    p = argparse.ArgumentParser()
+    cli_threads.register(p.add_subparsers(dest="command"))
+    args = p.parse_args(["thread", "reporting", "w1", "--on"])
+    assert args.func(args) == 1
+    out = capsys.readouterr()
+    assert "not delivered" in out.err and "w1: thread reporting off" in out.out
+
+
 def test_the_cli_refuses_on_and_off_together():
     import argparse
 

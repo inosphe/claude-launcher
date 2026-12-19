@@ -104,6 +104,13 @@ def test_who_opened_the_turn(text, who):
     assert N.opened_by(text) == who
 
 
+def test_a_compaction_summary_is_not_a_person():
+    summary = user("This session is being continued from a previous conversation...",
+                   isCompactSummary=True)
+    turn = N.read_turn([summary, said(LONG)])
+    assert turn.opened_by == "harness" and N.judge(turn, 400) is None
+
+
 def test_a_person_or_the_nudge_opening_the_turn_means_no_nudge():
     assert N.judge(N.read_turn([user("go on"), said(LONG)]), 400) == "person_input"
     nudge = user(f"{STAMP}\n{N.nudge_text('w1')}")

@@ -51,7 +51,9 @@ async function api(raw, opts = {}) {
   let result;
   if (url.pathname === '/api/sessions/w1/rebrief') result = {block: 'brief'};
   else if (url.pathname === '/api/sessions/w1/packs' && method === 'GET') {
-    result = {session: 'w1', given: [], available: [], sent: [], thread_reporting: state()};
+    const available = given ? [] : [{id: 'thread-reporting', kind: 'sent', source: 'package', lines: 30,
+                                      text_id: 'ttt', ...(held ? {held: {text_id: 'ttt'}} : {})}];
+    result = {session: 'w1', given: [], available, sent: [], thread_reporting: state()};
   } else if (url.pathname === '/api/sessions/w1/packs' && method === 'POST') {
     assert.strictEqual(body.pack, 'thread-reporting');
     if (given) off = false; else held = true;
@@ -138,6 +140,17 @@ function panelButton(box) { return find(box, e => e.tag === 'button'); }
   assert.strictEqual(paneLine(h2).dataset.reporting, 'on');
   assert.ok(text(paneLine(h2)).includes('sent and is held'));
   assert.strictEqual(panel().dataset.reporting, 'on');
+
+  // The pane's generic per-pack send also announces a change, so the panel
+  // does not wait for the next poll when that pack is the thread-reporting one.
+  const r3 = refreshes;
+  const row = find(h2, e => e.tag === 'li' && e.dataset.pack === 'thread-reporting');
+  assert.ok(row, 'the pack is listed in the pane');
+  await find(row, e => e.tag === 'button' && e.textContent === 'drop').onclick();
+  await flush();
+  assert.ok(refreshes > r3, 'a generic drop is announced');
+  assert.strictEqual(held, false);
+  assert.strictEqual(panel().dataset.reporting, 'off');
 
   ctx.PacksPane.unmount();
   console.log('threadreporting_check ok');

@@ -111,8 +111,15 @@ function makePacksPane({root, session}) {
       notice = out.empty ? "nothing to re-brief: the briefing is empty"
         : out.delivered === false ? "the session did not take it: it is not running or not reading input"
         : `${what} sent`;
+      if (key !== "briefing") packsChanged();
     } catch (exc) { error = exc.message; }
     finally { busy = ""; await load(); }
+  }
+
+  // Any pack this pane sends or drops may be the thread-reporting one: the
+  // detail panel re-reads its rows (claunch-4bm7l).
+  function packsChanged() {
+    globalThis.dispatchEvent?.(new CustomEvent(THREAD_REPORTING_EVENT, {detail: {session}}));
   }
 
   async function drop(key) {
@@ -124,6 +131,7 @@ function makePacksPane({root, session}) {
     try {
       await packsRequest(base + "/packs?pack=" + encodeURIComponent(key), "DELETE");
       notice = `prompt pack ${key} dropped`;
+      packsChanged();
     } catch (exc) { error = exc.message; }
     finally { busy = ""; await load(); }
   }
@@ -241,7 +249,7 @@ function makePacksPane({root, session}) {
   // The detail panel's toggle changed it: read again (this pane's own
   // change reloads in setReporting).
   const onChanged = (ev) => {
-    if (busy === THREAD_REPORTING_PACK) return;
+    if (busy) return;
     if (!ev.detail || ev.detail.session === session) load();
   };
   globalThis.addEventListener?.(THREAD_REPORTING_EVENT, onChanged);

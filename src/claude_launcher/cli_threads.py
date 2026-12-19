@@ -75,8 +75,10 @@ def _cmd_reporting(args) -> int:
         if args.on:
             res = client.post(base, {"pack": THREAD_REPORTING})
             if not (res or {}).get("delivered"):
-                print(f"{name}: the pack was not delivered (the session did not take input)",
-                      file=sys.stderr)
+                print(f"{name}: the pack was not delivered (the session did not take input); "
+                      "thread reporting is unchanged", file=sys.stderr)
+                print(_state_line(name, (res or {}).get("thread_reporting") or {}))
+                return 1
         elif args.off:
             res = client.delete(f"{base}?pack={THREAD_REPORTING}")
         else:
