@@ -413,6 +413,108 @@ def test_an_anchored_clone_with_work_stays_and_says_why(tmp_path, change, code):
     assert clone.is_dir() and (clone / ".git").is_dir()
 
 
+def _tagged_remote(tmp_path: Path) -> Path:
+    """A bare remote like googletest's origin (claunch-cy8jk): master, and
+    release tags -- annotated and lightweight -- on commits no branch of
+    the remote reaches (the side branch they were made on is gone)."""
+    remote = tmp_path / "tagged.git"
+    seed = tmp_path / "tagged.seed"
+    _anchored_clone(tmp_path / "unused", remote, seed=seed)
+    git("checkout", "-q", "-b", "side", cwd=seed)
+    for i in (1, 2):
+        (seed / "rel.txt").write_text(f"{i}\n", encoding="utf-8")
+        git("add", "rel.txt", cwd=seed)
+        git("commit", "-q", "-m", f"release {i}", cwd=seed)
+    git("tag", "-a", "-m", "r", "release-1.7.0", cwd=seed)
+    git("tag", "v1.14.0", "HEAD~1", cwd=seed)
+    git("push", "-q", "origin", "--tags", cwd=seed)
+    git("checkout", "-q", "master", cwd=seed)
+    git("branch", "-q", "-D", "side", cwd=seed)
+    return remote
+
+
+def _googletest_clone(at: Path, remote: Path) -> Path:
+    """What CMake FetchContent leaves: a clone with detached HEAD at a
+    fetched tag, every tag in packed-refs, no loose tag, no FETCH_HEAD."""
+    clone = _anchored_clone(at, remote)
+    git("-c", "advice.detachedHead=false", "checkout", "-q", "v1.14.0", cwd=clone)
+    assert not [f for f in (clone / ".git" / "refs" / "tags").rglob("*") if f.is_file()]
+    assert "refs/tags/v1.14.0" in (clone / ".git" / "packed-refs").read_text(encoding="utf-8")
+    assert not (clone / ".git" / "FETCH_HEAD").exists()
+    return clone
+
+
+def test_a_fetchcontent_clone_whose_only_extra_commits_are_fetched_tags_goes(tmp_path):
+    """claunch-cy8jk: 24 of 46 shelter-zero-2 scope checkouts were left
+    partial on Tests/build/_deps/googletest-src, kept as unpushed because
+    rev-list --all counted the commits of its release tags."""
+    top = _session(tmp_path)
+    clone = _googletest_clone(top / "Tests" / "build" / "_deps" / "googletest-src",
+                              _tagged_remote(tmp_path))
+    assert git("rev-list", "--all", "--not", "--remotes", cwd=clone).strip(), \
+        "the old rule's question still finds the tagged commits"
+    assert worktree_remove.clone_verdict(str(clone), top) == ("", "")
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is True and done["kept_clones"] == [], done
+    assert not clone.exists()
+
+
+@pytest.mark.parametrize("work", ["branch", "detached", "local-tag", "notes", "original"])
+def test_a_tagged_clone_with_a_commit_of_its_own_stays(tmp_path, work):
+    """A real local commit keeps the clone wherever it is reached from: a
+    local branch, a detached HEAD, or a tag made in the clone."""
+    top = _session(tmp_path)
+    clone = _googletest_clone(top / "deps" / "googletest-src", _tagged_remote(tmp_path))
+    if work == "branch":
+        git("checkout", "-q", "-b", "mine", cwd=clone)
+    (clone / "w.txt").write_text("w\n", encoding="utf-8")
+    git("add", "w.txt", cwd=clone)
+    git("commit", "-q", "-m", "local", cwd=clone)
+    if work == "local-tag":
+        git("tag", "kept-here", cwd=clone)
+    elif work in ("notes", "original"):
+        # s1433-bl: a commit held only by another local ref (refs/notes,
+        # filter-branch's refs/original) is the clone's own too.
+        git("update-ref", f"refs/{'notes/keep' if work == 'notes' else 'original/refs/heads/x'}",
+            "HEAD", cwd=clone)
+    if work in ("local-tag", "notes", "original"):
+        git("-c", "advice.detachedHead=false", "checkout", "-q", "v1.14.0", cwd=clone)
+    code, why = worktree_remove.clone_verdict(str(clone), top)
+    assert code == "unpushed", (code, why)
+    assert ("refs/tags/kept-here" in why) == (work == "local-tag"), why
+    done = worktree_remove.delete_directory(top)
+    assert done["removed"] is False and [r["code"] for r in done["kept_clones"]] == ["unpushed"]
+    assert clone.is_dir()
+
+
+def test_a_local_tag_on_a_fetched_commit_loses_nothing(tmp_path):
+    top = _session(tmp_path)
+    clone = _googletest_clone(top / "deps" / "googletest-src", _tagged_remote(tmp_path))
+    git("tag", "also-here", "release-1.7.0^{}", cwd=clone)
+    git("tag", "on-master", "origin/master", cwd=clone)
+    assert worktree_remove.clone_verdict(str(clone), top) == ("", "")
+
+
+def test_an_anchored_clone_with_an_unborn_head_goes(tmp_path):
+    """Cloned from an empty remote: no commit at all, nothing to lose (the
+    --all question answers nothing; a HEAD question would fail)."""
+    top = _session(tmp_path)
+    remote = tmp_path / "empty.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    clone = top / "deps" / "empty"
+    clone.parent.mkdir(parents=True)
+    git("clone", "-q", str(remote), str(clone), cwd=clone.parent)
+    assert worktree_remove.clone_verdict(str(clone), top) == ("", "")
+
+
+def test_a_reftable_clone_keeps_the_old_rule(tmp_path, monkeypatch):
+    """No loose/packed split to read: every ref counts, as before."""
+    top = _session(tmp_path)
+    clone = _googletest_clone(top / "deps" / "googletest-src", _tagged_remote(tmp_path))
+    monkeypatch.setattr(worktree_remove, "_tag_refs", lambda git_dir: None)
+    assert worktree_remove.clone_verdict(str(clone), top)[0] == "unpushed"
+
+
 def test_an_anchored_clone_under_a_test_path_is_still_judged_by_git(tmp_path):
     """Shape does not decide an anchored clone (s1433 condition 3)."""
     top = _session(tmp_path)
