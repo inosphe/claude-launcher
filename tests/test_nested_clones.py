@@ -459,7 +459,7 @@ def test_a_fetchcontent_clone_whose_only_extra_commits_are_fetched_tags_goes(tmp
     assert not clone.exists()
 
 
-@pytest.mark.parametrize("work", ["branch", "detached", "local-tag"])
+@pytest.mark.parametrize("work", ["branch", "detached", "local-tag", "notes", "original"])
 def test_a_tagged_clone_with_a_commit_of_its_own_stays(tmp_path, work):
     """A real local commit keeps the clone wherever it is reached from: a
     local branch, a detached HEAD, or a tag made in the clone."""
@@ -472,6 +472,12 @@ def test_a_tagged_clone_with_a_commit_of_its_own_stays(tmp_path, work):
     git("commit", "-q", "-m", "local", cwd=clone)
     if work == "local-tag":
         git("tag", "kept-here", cwd=clone)
+    elif work in ("notes", "original"):
+        # s1433-bl: a commit held only by another local ref (refs/notes,
+        # filter-branch's refs/original) is the clone's own too.
+        git("update-ref", f"refs/{'notes/keep' if work == 'notes' else 'original/refs/heads/x'}",
+            "HEAD", cwd=clone)
+    if work in ("local-tag", "notes", "original"):
         git("-c", "advice.detachedHead=false", "checkout", "-q", "v1.14.0", cwd=clone)
     code, why = worktree_remove.clone_verdict(str(clone), top)
     assert code == "unpushed", (code, why)
@@ -486,6 +492,18 @@ def test_a_local_tag_on_a_fetched_commit_loses_nothing(tmp_path):
     clone = _googletest_clone(top / "deps" / "googletest-src", _tagged_remote(tmp_path))
     git("tag", "also-here", "release-1.7.0^{}", cwd=clone)
     git("tag", "on-master", "origin/master", cwd=clone)
+    assert worktree_remove.clone_verdict(str(clone), top) == ("", "")
+
+
+def test_an_anchored_clone_with_an_unborn_head_goes(tmp_path):
+    """Cloned from an empty remote: no commit at all, nothing to lose (the
+    --all question answers nothing; a HEAD question would fail)."""
+    top = _session(tmp_path)
+    remote = tmp_path / "empty.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    clone = top / "deps" / "empty"
+    clone.parent.mkdir(parents=True)
+    git("clone", "-q", str(remote), str(clone), cwd=clone.parent)
     assert worktree_remove.clone_verdict(str(clone), top) == ("", "")
 
 

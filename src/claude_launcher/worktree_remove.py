@@ -412,43 +412,40 @@ def _tag_refs(git_dir: str) -> Optional[Tuple[List[str], List[str]]]:
 def _unpushed(clone_dir: str) -> Tuple[str, str]:
     """``(UNPUSHED_CLONE, why)`` when the clone has commits that removing it
     would lose, ``(UNREADABLE_CLONE, why)`` when git cannot say, else
-    ``("", "")``. Lost means reachable from a local branch, ``HEAD``
-    (detached included) or a tag made here, and from no remote-tracking ref
-    and no tag fetched with the clone (:func:`_tag_refs`). A fetched tag is
-    the remote's: a FetchContent clone of googletest has release tags on
-    commits no branch of origin reaches, and nothing of them is lost
-    (claunch-cy8jk; before, ``rev-list --all --not --remotes`` counted
-    them). The refs go to git on stdin: a clone may hold many tags."""
+    ``("", "")``. Lost means reachable from any ref of the clone (``--all``:
+    branches, ``HEAD``, a tag made here, ``refs/notes``, ``refs/original``,
+    any other) and from no remote-tracking ref and no tag fetched with the
+    clone (:func:`_tag_refs`) -- the fetched tags stand on the ``--not``
+    side. A fetched tag is the remote's: a FetchContent clone of googletest
+    has release tags on commits no branch of origin reaches, and nothing of
+    them is lost (claunch-cy8jk; before, ``rev-list --all --not --remotes``
+    counted them). The refs go to git on stdin (a clone may hold many tags;
+    ``--not`` and ``--all`` on stdin need git 2.x, which this host has)."""
     tags = _tag_refs(os.path.join(clone_dir, ".git"))
+    fetched, local = tags if tags is not None else ([], [])
 
-    def ask(mine: List[str], theirs: List[str]):
+    def ask(mine: List[str]):
         r = _clone_git(clone_dir, "rev-list", "--max-count=1", "--stdin",
-                       stdin="\n".join([*mine, "--not", "--remotes", *theirs]) + "\n")
+                       stdin="\n".join([*mine, "--not", "--remotes", *fetched]) + "\n")
         if r.returncode != 0:
             return None, "git rev-list failed: " + (r.stderr or "").strip()[:200]
         return bool((r.stdout or "").strip()), ""
 
-    if tags is None:
-        hit, err = ask(["--all"], [])
-        if hit is None:
-            return UNREADABLE_CLONE, err
-        return (UNPUSHED_CLONE, "has commits reachable from no remote-tracking ref") if hit else ("", "")
-    fetched, local = tags
-    hit, err = ask(["--branches", "HEAD"], fetched)
+    hit, err = ask(["--all"])
     if hit is None:
         return UNREADABLE_CLONE, err
-    if hit:
-        return UNPUSHED_CLONE, ("has commits on a local branch or HEAD reachable from no "
-                                "remote-tracking ref or fetched tag")
+    if not hit:
+        return "", ""
+    # Which refs hold it, for the reason only: a tag made here, or another.
     if local:
-        hit, err = ask(local, fetched)
-        if hit is None:
-            return UNREADABLE_CLONE, err
-        if hit:
+        by_tag, _ = ask(local)
+        if by_tag:
             shown = ", ".join(local[:3]) + (f" (+{len(local) - 3})" if len(local) > 3 else "")
-            return UNPUSHED_CLONE, (f"a tag made here ({shown}) reaches commits on no "
-                                    "remote-tracking ref or fetched tag")
-    return "", ""
+            return UNPUSHED_CLONE, (f"a tag made here ({shown}) or another local ref reaches "
+                                    "commits on no remote-tracking ref or fetched tag")
+    return UNPUSHED_CLONE, ("has commits reachable from no remote-tracking ref or fetched tag"
+                            if tags is not None else
+                            "has commits reachable from no remote-tracking ref")
 
 
 def clone_verdict(clone_dir: str, top, is_basetemp=None) -> Tuple[str, str]:
