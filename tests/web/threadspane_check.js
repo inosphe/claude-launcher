@@ -691,6 +691,12 @@ const bubbleFire = (node, type = "click") => {
   assert.equal(store.get(P.FOLD_KEY), "0");
   assert.ok(/\.th-pane\.th-folded \.th-side \{ display: none; \}/.test(css), "a folded pane hides the list column");
   assert.ok(!/\.th-msg \{[^}]*760px/.test(css), "a bubble has no fixed width cap");
+  // claunch-dxodu: the loading skeletons are styled, animate with a shimmer,
+  // and stop that animation when the reader asked for reduced motion.
+  assert.ok(/\.th-skel \{[^}]*animation: th-skel-shimmer/.test(css), "the skeleton bars shimmer");
+  assert.ok(/@keyframes th-skel-shimmer/.test(css), "the shimmer keyframes exist");
+  assert.ok(/@media \(prefers-reduced-motion: reduce\) \{ \.th-skel \{ animation: none; \} \}/.test(css),
+            "reduced motion stops the shimmer");
 
   // width (claunch-46lbf): the bar between the halves moves the list's edge
   assert.equal(P.clampSideW(NaN), NaN, "nothing stored: the stylesheet's width");
